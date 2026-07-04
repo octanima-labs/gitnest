@@ -1,16 +1,195 @@
-from argparse import ArgumentParser
+from __future__ import annotations
 
-from .config import CONF
+import csv
+from argparse import SUPPRESS, ArgumentParser, Namespace
+from collections.abc import Sequence
+from dataclasses import asdict, is_dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .remotes import CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, TagInfo
+from .utils import InstallInfo, install
 
 
-def _parse_args() -> object:
-    parser = ArgumentParser()
-    return parser.parse_args()
+def _model(value: Any) -> Any:
+    if is_dataclass(value) and not isinstance(value, type):
+        return {key: _model(item) for key, item in asdict(value).items() if key != "raw"}
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, tuple | list):
+        return [_model(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _model(item) for key, item in value.items() if key != "raw"}
+    return value
 
 
-def main() -> None:
-    args = _parse_args()
-    CONF.load_sources(args)
+def _print_yaml(value: Any) -> None:
+    print(yaml.safe_dump(_model(value), sort_keys=False).rstrip())
+
+
+def _print_commits(commits: Sequence[CommitInfo], *, yaml_output: bool) -> None:
+    if yaml_output:
+        _print_yaml(commits)
+        return
+    for commit in commits:
+        print(commit)
+
+
+def _print_tags(tags: Sequence[TagInfo], *, yaml_output: bool) -> None:
+    if yaml_output:
+        _print_yaml(tags)
+        return
+    for tag in tags:
+        print(f"{tag.name} {tag.sha}")
+
+
+def _print_releases(releases: Sequence[ReleaseInfo], *, yaml_output: bool) -> None:
+    if yaml_output:
+        _print_yaml(releases)
+        return
+    for release in releases:
+        print(f"{release.tag_name} {release.classification} {release.name or ''}".rstrip())
+
+
+def _print_download(download: DownloadInfo, *, yaml_output: bool) -> None:
+    if yaml_output:
+        _print_yaml(download)
+        return
+    print(f"Downloaded {download.filename} to {download.path}")
+
+
+def _print_install(info: InstallInfo, *, yaml_output: bool) -> None:
+    if yaml_output:
+        _print_yaml(info)
+        return
+    print(f"Installed {info.source_path.name} into {info.destination}")
+
+
+def _write_commit_csv(path: Path, commits: Sequence[CommitInfo]) -> None:
+    with path.open("w", newline="") as file_obj:
+        writer = csv.DictWriter(file_obj, fieldnames=["sha", "message", "date"])
+        writer.writeheader()
+        for commit in commits:
+            writer.writerow({"sha": commit.sha, "message": commit.message, "date": commit.date})
+
+
+def _github(args: Namespace) -> Github:
+    return Github(owner=args.owner, repo=args.repo)
+
+
+def _track(args: Namespace) -> None:
+    if (args.owner is None) != (args.repo is None):
+        raise ValueError("--owner and --repo must be provided together")
+
+    if args.owner and args.repo:
+        commits = Github(owner=args.owner, repo=args.repo).track_commit(*args.commits)
+    else:
+        commits = []
+        for url in args.commits:
+            commits.extend(Remote.track_commit_url(url))
+
+    if args.output:
+        _write_commit_csv(Path(args.output), commits)
+    _print_commits(commits, yaml_output=args.yaml)
+
+
+def _tag(args: Namespace) -> None:
+    github = _github(args)
+    if args.tag_command == "list":
+        _print_tags(github.list_tags(), yaml_output=args.yaml)
+    elif args.tag_command == "latest":
+        _print_tags([github.get_latest_tag()], yaml_output=args.yaml)
+    elif args.tag_command == "get":
+        _print_tags([github.get_tag(args.tag)], yaml_output=args.yaml)
+
+
+def _release(args: Namespace) -> None:
+    github = _github(args)
+    if args.release_command == "list":
+        _print_releases(github.list_releases(), yaml_output=args.yaml)
+    elif args.release_command == "latest":
+        _print_releases([github.get_latest_release()], yaml_output=args.yaml)
+    elif args.release_command == "get":
+        _print_releases([github.get_release(args.tag)], yaml_output=args.yaml)
+
+
+def _download(args: Namespace) -> None:
+    download = _github(args).download_asset(args.tag, args.ext)
+    _print_download(download, yaml_output=args.yaml)
+
+
+def _install(args: Namespace) -> None:
+    info = install(args.path, cleanup=args.cleanup)
+    _print_install(info, yaml_output=args.yaml)
+
+
+def _add_repo_args(parser: ArgumentParser) -> None:
+    parser.add_argument("--owner", required=True)
+    parser.add_argument("--repo", required=True)
+
+
+def _parser() -> ArgumentParser:
+    parser = ArgumentParser(prog="gtr")
+    parser.add_argument("--yaml", action="store_true", help="print structured YAML output")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    track = subparsers.add_parser("track")
+    track.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
+    track.add_argument("--owner")
+    track.add_argument("--repo")
+    track.add_argument("--output", help="write tracked commits to a CSV file")
+    track.add_argument("commits", nargs="+")
+    track.set_defaults(func=_track)
+
+    tag = subparsers.add_parser("tag")
+    tag.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
+    tag_subparsers = tag.add_subparsers(dest="tag_command", required=True)
+    tag_list = tag_subparsers.add_parser("list")
+    _add_repo_args(tag_list)
+    tag_list.set_defaults(func=_tag)
+    tag_latest = tag_subparsers.add_parser("latest")
+    _add_repo_args(tag_latest)
+    tag_latest.set_defaults(func=_tag)
+    tag_get = tag_subparsers.add_parser("get")
+    _add_repo_args(tag_get)
+    tag_get.add_argument("tag")
+    tag_get.set_defaults(func=_tag)
+
+    release = subparsers.add_parser("release")
+    release.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
+    release_subparsers = release.add_subparsers(dest="release_command", required=True)
+    release_list = release_subparsers.add_parser("list")
+    _add_repo_args(release_list)
+    release_list.set_defaults(func=_release)
+    release_latest = release_subparsers.add_parser("latest")
+    _add_repo_args(release_latest)
+    release_latest.set_defaults(func=_release)
+    release_get = release_subparsers.add_parser("get")
+    _add_repo_args(release_get)
+    release_get.add_argument("tag")
+    release_get.set_defaults(func=_release)
+
+    download = subparsers.add_parser("download")
+    download.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
+    _add_repo_args(download)
+    download.add_argument("--tag")
+    download.add_argument("--ext", required=True)
+    download.set_defaults(func=_download)
+
+    install_parser = subparsers.add_parser("install")
+    install_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
+    install_parser.add_argument("--keep-archive", action="store_false", dest="cleanup")
+    install_parser.add_argument("path")
+    install_parser.set_defaults(cleanup=True, func=_install)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = _parser().parse_args(argv)
+    args.func(args)
 
 
 if __name__ == "__main__":

@@ -24,8 +24,13 @@ classifiers = [
 ]
 dependencies = [
   "2ning",
+  "PyYAML",
   "requests",
 ]
+
+
+[project.scripts]
+gtr = "gtr.__main__:main"
 
 
 [project.urls]
@@ -40,6 +45,7 @@ dev = [
   "pytest",
   "responses",
   "ruff",
+  "types-PyYAML",
   "types-requests",
 ]
 docs = [
@@ -70,6 +76,7 @@ dependencies = [
   "pytest",
   "responses",
   "ruff",
+  "types-PyYAML",
   "types-requests",
   "confease @ file:///home/redwing/Apps/.dev/confease/public/dist/confease-0.1.0-py3-none-any.whl",
 ]

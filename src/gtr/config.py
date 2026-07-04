@@ -13,6 +13,13 @@ DEFAULT_APP_DIR = "~/Apps"
 CONF = Confease(
     f"~/.config/{APP_NAME}/conf.yaml",
     APP_DIR=DEFAULT_APP_DIR,
+    github={'token': None},
+    gitlab={'token': None},
+    gitea={'token': None},
+    custom_repo={
+        'url': 'https://ab.dominus.local/owner/provider',
+        'provider': 'gitea'
+    }
 )
 
 

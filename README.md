@@ -24,49 +24,38 @@ Remotes:
 ### Library usage
 
 ```python
-from remotes import GitHub
-import utils as ut
+from gtr import Github, Remote, install
 
 
-my_repo = GitHub(owner='owner', repo='repo')
+my_repo = Github(owner='owner', repo='repo')
 
-remote = Remote.parse(url) # Deduce provider, owner, and repo from url. Return corresponding Github, Gitlab, Gitea instance
+remote = Remote.parse_url(url) # Deduce provider, owner, and repo.
 
-my_repo.get_releases()
-my_repo.get_assets(tag_id)
-asset = my_repo.download_asset(tag)
-ut.install(asset)
+my_repo.list_releases()
+my_repo.list_tags()
+download = my_repo.download_asset(tag=None, ext='.tar.gz')
+install(download)
 ```
 
 ### CLI usage
 
 ```text
-gtr track -p|--provider PROVIDER URL [URL ...] -e|--export PATH 		Track those commits. The url must include the commit ID. The provider will be deduced from the url (github, gitlab, gitea, ...). The param `-e` (optional) allows to export results to file (excel format)
+gtr track URL [URL ...]
+gtr track --owner OWNER --repo REPO SHA [SHA ...]
+gtr track --output commits.csv URL [URL ...]
 
-`-p` allows to force a specific provider (github, gitlab, gitea). If not provided, try to obtain from the url, else from `CONF.known_hosts` else raise an error.
+gtr tag list --owner OWNER --repo REPO
+gtr tag latest --owner OWNER --repo REPO
+gtr tag get --owner OWNER --repo REPO TAG
 
-gtr tags -p|--provider PROVIDER -u|--url URL --owner OWNER -r|--repo REPO
-gtr assets -p|--provider PROVIDER -u|--url URL -t|--tag TAG_ID -o|--owner OWNER -r|--repo REPO
+gtr release list --owner OWNER --repo REPO
+gtr release latest --owner OWNER --repo REPO
+gtr release get --owner OWNER --repo REPO TAG
 
-If `-u` provided, `owner` and `repo` will be deduced from the url using to the specific provider class (github, gitlab, gitea, ...). Else use fallback params (`-t`, `-o`, `-r`)
+gtr download --owner OWNER --repo REPO --ext .tar.gz [--tag TAG]
+gtr install [--keep-archive] PATH
 
-gtr install -p|--provider PROVIDER -u|--url URL -t|--tag TAG_ID -o|--owner OWNER -r|--repo REPO -e|--extension EXT
-
-If `-u` provided, The provider will be deduced from the url (github, gitlab, gitea, ...). Else use fallback params (`-t`, `-o`, `-r`, `-e)
-
-gtr conf
-
-Opens with a terminal text editor the conf file (create it if dos not exist). The default config file has this structure (yaml):
-
-github:
-  token:
-gitlab:
-  token:
-gitea:
-  token:
-custom_repo:
-  url: https://punki.dominus.local/owner/provider
-  provider: gitea # github or gitlab, one of the declared providers
+Add `--yaml` for structured YAML output.
 ```
 
 ## Configuration
