@@ -15,6 +15,9 @@ GITLAB = "gitlab"
 GITEA = "gitea"
 
 PROVIDERS: list[str] = [GITHUB, GITLAB, GITEA]
+RELEASE_DRAFT = "draft"
+RELEASE_PRERELEASE = "prerelease"
+RELEASE_STABLE = "stable"
 
 
 @dataclass(frozen=True)
@@ -31,6 +34,39 @@ class CommitInfo:
 class CommitTarget:
     remote: Remote
     commit_id: str
+
+
+@dataclass(frozen=True)
+class TagInfo:
+    name: str
+    sha: str
+    url: str
+    raw: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class AssetInfo:
+    id: int
+    name: str
+    size: int
+    download_url: str
+    content_type: str | None
+    created_at: str | None
+    updated_at: str | None
+    raw: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class ReleaseInfo:
+    id: int
+    tag_name: str
+    name: str | None
+    url: str
+    created_at: str | None
+    published_at: str | None
+    classification: str
+    assets: tuple[AssetInfo, ...]
+    raw: Mapping[str, Any]
 
 
 class Remote:
@@ -120,15 +156,24 @@ class Remote:
     def list_commits(self) -> list[CommitInfo]:
         raise NotImplementedError
 
-    def list_tags(self) -> list[str]:
+    def list_tags(self) -> list[TagInfo]:
         raise NotImplementedError
 
-    def get_latest_tag(self) -> str | None:
+    def get_latest_tag(self) -> TagInfo:
         raise NotImplementedError
 
-    def get_tag(self, tag: str | None) -> str | None:
+    def get_tag(self, tag: str | None) -> TagInfo:
         if tag is None:
             return self.get_latest_tag()
+        raise NotImplementedError
+
+    def list_releases(self) -> list[ReleaseInfo]:
+        raise NotImplementedError
+
+    def get_latest_release(self) -> ReleaseInfo:
+        raise NotImplementedError
+
+    def get_release(self, tag: str) -> ReleaseInfo:
         raise NotImplementedError
 
     def download_asset(self, tag: str | None, ext: str) -> str | None:
@@ -173,6 +218,60 @@ class Github(Remote):
             date=str(author["date"]),
         )
 
+    @staticmethod
+    def _tag_info(tag: Mapping[str, Any]) -> TagInfo:
+        commit = tag["commit"]
+        return TagInfo(
+            name=str(tag["name"]),
+            sha=str(commit["sha"]),
+            url=str(commit["url"]),
+            raw=tag,
+        )
+
+    @staticmethod
+    def _tag_info_from_ref(tag: str, ref: Mapping[str, Any]) -> TagInfo:
+        ref_object = ref["object"]
+        return TagInfo(
+            name=tag,
+            sha=str(ref_object["sha"]),
+            url=str(ref_object["url"]),
+            raw=ref,
+        )
+
+    @staticmethod
+    def _asset_info(asset: Mapping[str, Any]) -> AssetInfo:
+        return AssetInfo(
+            id=int(asset["id"]),
+            name=str(asset["name"]),
+            size=int(asset["size"]),
+            download_url=str(asset["browser_download_url"]),
+            content_type=str(asset["content_type"]) if asset.get("content_type") is not None else None,
+            created_at=str(asset["created_at"]) if asset.get("created_at") is not None else None,
+            updated_at=str(asset["updated_at"]) if asset.get("updated_at") is not None else None,
+            raw=asset,
+        )
+
+    @classmethod
+    def _release_info(cls, release: Mapping[str, Any]) -> ReleaseInfo:
+        if release.get("draft"):
+            classification = RELEASE_DRAFT
+        elif release.get("prerelease"):
+            classification = RELEASE_PRERELEASE
+        else:
+            classification = RELEASE_STABLE
+
+        return ReleaseInfo(
+            id=int(release["id"]),
+            tag_name=str(release["tag_name"]),
+            name=str(release["name"]) if release.get("name") is not None else None,
+            url=str(release.get("html_url") or release["url"]),
+            created_at=str(release["created_at"]) if release.get("created_at") is not None else None,
+            published_at=str(release["published_at"]) if release.get("published_at") is not None else None,
+            classification=classification,
+            assets=tuple(cls._asset_info(asset) for asset in release.get("assets", ())),
+            raw=release,
+        )
+
     def track_commit(self, *commit_ids: str) -> list[CommitInfo]:
         if not commit_ids:
             raise ValueError("At least one commit ID is required")
@@ -193,24 +292,45 @@ class Github(Remote):
         url = f"https://api.github.com/repos/{owner}/{repo}/commits"
         return [self._commit_info(commit) for commit in self._get(url).json()]
 
-    def get_latest_tag(self) -> str | None:
+    def list_tags(self) -> list[TagInfo]:
         owner, repo = self._repo_path()
-        try:
-            data = self._get(
-                f"https://api.github.com/repos/{owner}/{repo}/releases/latest",
-            ).json()
-        except requests.RequestException:
-            return None
+        url = f"https://api.github.com/repos/{owner}/{repo}/tags"
+        return [self._tag_info(tag) for tag in self._get(url).json()]
 
-        tag = data.get("tag_name") if isinstance(data, Mapping) else None
-        if not isinstance(tag, str):
-            return None
-        return tag.lstrip("v")
+    def get_latest_tag(self) -> TagInfo:
+        tags = self.list_tags()
+        if not tags:
+            raise ValueError("Repository has no tags")
+        return tags[0]
+
+    def get_tag(self, tag: str | None) -> TagInfo:
+        if tag is None:
+            return self.get_latest_tag()
+        if not tag:
+            raise ValueError("Tag cannot be empty")
+        owner, repo = self._repo_path()
+        url = f"https://api.github.com/repos/{owner}/{repo}/git/ref/tags/{tag}"
+        return self._tag_info_from_ref(tag, self._get(url).json())
+
+    def list_releases(self) -> list[ReleaseInfo]:
+        owner, repo = self._repo_path()
+        url = f"https://api.github.com/repos/{owner}/{repo}/releases"
+        return [self._release_info(release) for release in self._get(url).json()]
+
+    def get_latest_release(self) -> ReleaseInfo:
+        owner, repo = self._repo_path()
+        url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
+        return self._release_info(self._get(url).json())
+
+    def get_release(self, tag: str) -> ReleaseInfo:
+        if not tag:
+            raise ValueError("Tag cannot be empty")
+        owner, repo = self._repo_path()
+        url = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}"
+        return self._release_info(self._get(url).json())
 
     def download_asset(self, tag: str | None, ext: str) -> str | None:
         owner, repo = self._repo_path()
-        version = tag or self.get_latest_tag()
-        if version is None:
-            return None
+        version = tag or self.get_latest_release().tag_name
         # TODO: download asset and save it into CONF.APP_DIR.
         return f"https://github.com/{owner}/{repo}/archive/refs/tags/v{version}{ext}"

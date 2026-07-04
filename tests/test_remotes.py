@@ -2,7 +2,7 @@ import pytest
 import requests
 import responses
 
-from gtr import CommitInfo, Github, Remote
+from gtr import AssetInfo, CommitInfo, Github, ReleaseInfo, Remote, TagInfo
 from gtr import remotes
 from gtr.config import CustomRepoConfig, GtrConfig, ProviderConfig
 from gtr.sessions import clear_provider_sessions, get_provider_session
@@ -185,3 +185,211 @@ def test_track_commit_raises_for_missing_commit_id() -> None:
         github.track_commit()
     with pytest.raises(ValueError):
         github.track_commit("")
+
+
+@responses.activate
+def test_list_tags_returns_tag_info(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    tag_payload = {
+        "name": "v1.0.0",
+        "commit": {
+            "sha": "abc123",
+            "url": "https://api.github.com/repos/apple/swift-protobuf/commits/abc123",
+        },
+        "zipball_url": "https://api.github.com/repos/apple/swift-protobuf/zipball/refs/tags/v1.0.0",
+    }
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/tags",
+        json=[tag_payload],
+        status=200,
+    )
+
+    result = Github(owner="apple", repo="swift-protobuf").list_tags()
+
+    assert result == [
+        TagInfo(
+            name="v1.0.0",
+            sha="abc123",
+            url="https://api.github.com/repos/apple/swift-protobuf/commits/abc123",
+            raw=tag_payload,
+        )
+    ]
+
+
+@responses.activate
+def test_get_latest_tag_returns_first_github_tag(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/tags",
+        json=[
+            {
+                "name": "v2.0.0",
+                "commit": {"sha": "def456", "url": "https://example.test/def456"},
+            },
+            {
+                "name": "v1.0.0",
+                "commit": {"sha": "abc123", "url": "https://example.test/abc123"},
+            },
+        ],
+        status=200,
+    )
+
+    result = Github(owner="apple", repo="swift-protobuf").get_latest_tag()
+
+    assert result.name == "v2.0.0"
+    assert result.sha == "def456"
+
+
+@responses.activate
+def test_get_tag_uses_exact_git_ref_and_raises_http_errors(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/git/ref/tags/v1.0.0",
+        json={
+            "ref": "refs/tags/v1.0.0",
+            "object": {"sha": "abc123", "url": "https://example.test/abc123"},
+        },
+        status=200,
+    )
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/git/ref/tags/missing",
+        json={"message": "Not Found"},
+        status=404,
+    )
+    github = Github(owner="apple", repo="swift-protobuf")
+
+    assert github.get_tag("v1.0.0") == TagInfo(
+        name="v1.0.0",
+        sha="abc123",
+        url="https://example.test/abc123",
+        raw={
+            "ref": "refs/tags/v1.0.0",
+            "object": {"sha": "abc123", "url": "https://example.test/abc123"},
+        },
+    )
+    with pytest.raises(requests.HTTPError):
+        github.get_tag("missing")
+
+
+def test_get_tag_raises_for_empty_tag() -> None:
+    with pytest.raises(ValueError):
+        Github(owner="apple", repo="swift-protobuf").get_tag("")
+
+
+def test_get_latest_tag_raises_for_empty_tag_list(monkeypatch) -> None:
+    monkeypatch.setattr(Github, "list_tags", lambda self: [])
+
+    with pytest.raises(ValueError):
+        Github(owner="apple", repo="swift-protobuf").get_latest_tag()
+
+
+def _release_payload(*, draft: bool = False, prerelease: bool = False) -> dict[str, object]:
+    return {
+        "id": 42,
+        "tag_name": "v1.0.0",
+        "name": "Version 1",
+        "url": "https://api.github.com/repos/apple/swift-protobuf/releases/42",
+        "html_url": "https://github.com/apple/swift-protobuf/releases/tag/v1.0.0",
+        "created_at": "2026-07-03T00:00:00Z",
+        "published_at": "2026-07-04T00:00:00Z",
+        "draft": draft,
+        "prerelease": prerelease,
+        "assets": [
+            {
+                "id": 7,
+                "name": "tool.tar.gz",
+                "size": 1234,
+                "browser_download_url": "https://example.test/tool.tar.gz",
+                "content_type": "application/gzip",
+                "created_at": "2026-07-03T00:00:00Z",
+                "updated_at": "2026-07-04T00:00:00Z",
+            }
+        ],
+    }
+
+
+def _expected_release(payload: dict[str, object], classification: str) -> ReleaseInfo:
+    return ReleaseInfo(
+        id=42,
+        tag_name="v1.0.0",
+        name="Version 1",
+        url="https://github.com/apple/swift-protobuf/releases/tag/v1.0.0",
+        created_at="2026-07-03T00:00:00Z",
+        published_at="2026-07-04T00:00:00Z",
+        classification=classification,
+        assets=(
+            AssetInfo(
+                id=7,
+                name="tool.tar.gz",
+                size=1234,
+                download_url="https://example.test/tool.tar.gz",
+                content_type="application/gzip",
+                created_at="2026-07-03T00:00:00Z",
+                updated_at="2026-07-04T00:00:00Z",
+                raw=payload["assets"][0],  # type: ignore[index]
+            ),
+        ),
+        raw=payload,
+    )
+
+
+@responses.activate
+def test_list_releases_classifies_release_metadata(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    stable = _release_payload()
+    prerelease = _release_payload(prerelease=True)
+    draft = _release_payload(draft=True)
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases",
+        json=[stable, prerelease, draft],
+        status=200,
+    )
+
+    result = Github(owner="apple", repo="swift-protobuf").list_releases()
+
+    assert result == [
+        _expected_release(stable, "stable"),
+        _expected_release(prerelease, "prerelease"),
+        _expected_release(draft, "draft"),
+    ]
+
+
+@responses.activate
+def test_get_latest_release_uses_github_latest_release(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    payload = _release_payload()
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/latest",
+        json=payload,
+        status=200,
+    )
+
+    result = Github(owner="apple", repo="swift-protobuf").get_latest_release()
+
+    assert result == _expected_release(payload, "stable")
+
+
+@responses.activate
+def test_get_release_uses_exact_release_tag_and_raises_http_errors(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    payload = _release_payload()
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/tags/v1.0.0",
+        json=payload,
+        status=200,
+    )
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/tags/missing",
+        json={"message": "Not Found"},
+        status=404,
+    )
+    github = Github(owner="apple", repo="swift-protobuf")
+
+    assert github.get_release("v1.0.0") == _expected_release(payload, "stable")
+    with pytest.raises(requests.HTTPError):
+        github.get_release("missing")
+
+
+def test_get_release_raises_for_empty_tag() -> None:
+    with pytest.raises(ValueError):
+        Github(owner="apple", repo="swift-protobuf").get_release("")
