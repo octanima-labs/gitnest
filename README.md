@@ -60,16 +60,23 @@ Add `--yaml` for structured YAML output.
 
 ## Configuration
 
-User can save some configuration values in a runtime configuration file. `token` may be null, if a certain provider API requires a token let the API call fail clearly; but sometimes no token is required, so do always try to do the requests even if no token is configured.
+User can save configuration values in `~/.config/gtr/conf.yaml`. `token` may be null; unauthenticated GitHub requests are still attempted when possible.
 
 ```yaml
+APP_DIR: ~/Apps
 github:
   token:
 gitlab:
   token:
 gitea:
   token:
+
+punki:
+  url: https://punki.dominus.local/owner/provider
+  provider: gitea
 ```
+
+Custom providers are arbitrary top-level entries with `url` and `provider` keys.
 
 ## Documentation
 

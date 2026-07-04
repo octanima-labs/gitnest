@@ -4,8 +4,30 @@ import responses
 
 from gtr import AssetInfo, CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, TagInfo
 from gtr import remotes
-from gtr.config import CustomRepoConfig, GtrConfig, ProviderConfig
 from gtr.sessions import clear_provider_sessions, get_provider_session
+
+
+class _ConfEntry:
+    def __init__(self, key: str) -> None:
+        self.key = key
+
+
+class _Conf:
+    def __init__(self, **values: object) -> None:
+        self._values = {
+            "APP_DIR": "~/Apps",
+            "github.token": None,
+            "gitlab.token": None,
+            "gitea.token": None,
+        } | values
+        self._entries = [_ConfEntry(key) for key in self._values]
+
+    def get(self, key: str) -> object:
+        return self._values.get(key)
+
+
+def _conf(**values: object) -> _Conf:
+    return _Conf(**values)
 
 
 def setup_function() -> None:
@@ -27,16 +49,8 @@ def test_parse_github_url_returns_github_remote() -> None:
 def test_parse_custom_repo_url_uses_config(monkeypatch) -> None:
     monkeypatch.setattr(
         remotes,
-        "get_config",
-        lambda: GtrConfig(
-            custom_repos=(
-                CustomRepoConfig(
-                    name="internal",
-                    url="https://git.example.test",
-                    provider="gitea",
-                ),
-            )
-        ),
+        "CONF",
+        _conf(**{"internal.url": "https://git.example.test", "internal.provider": "gitea"}),
     )
 
     remote = Remote.parse_url("https://git.example.test/owner/repo/commit/abc123")
@@ -73,8 +87,8 @@ def test_parse_commit_url_raises_for_invalid_or_unsupported_urls(url: str) -> No
 def test_github_instances_share_provider_session(monkeypatch) -> None:
     monkeypatch.setattr(
         remotes,
-        "get_config",
-        lambda: GtrConfig(github=ProviderConfig(token="secret")),
+        "CONF",
+        _conf(**{"github.token": "secret"}),
     )
 
     first = Github(owner="apple", repo="swift-protobuf")
@@ -86,7 +100,7 @@ def test_github_instances_share_provider_session(monkeypatch) -> None:
 
 
 def test_github_session_omits_auth_header_without_token(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    monkeypatch.setattr(remotes, "CONF", _conf())
 
     session = Github(owner="apple", repo="swift-protobuf")._session()
 
@@ -96,7 +110,7 @@ def test_github_session_omits_auth_header_without_token(monkeypatch) -> None:
 
 @responses.activate
 def test_track_commit_returns_typed_commit_info_list(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    monkeypatch.setattr(remotes, "CONF", _conf())
     responses.get(
         "https://api.github.com/repos/apple/swift-protobuf/commits/abc123",
         json={
@@ -123,7 +137,7 @@ def test_track_commit_returns_typed_commit_info_list(monkeypatch) -> None:
 
 @responses.activate
 def test_track_commit_returns_list_for_multiple_commits(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    monkeypatch.setattr(remotes, "CONF", _conf())
     for sha in ("abc123", "def456"):
         responses.get(
             f"https://api.github.com/repos/apple/swift-protobuf/commits/{sha}",
@@ -147,7 +161,7 @@ def test_track_commit_returns_list_for_multiple_commits(monkeypatch) -> None:
 
 @responses.activate
 def test_track_commit_url_tracks_parsed_github_commit(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    monkeypatch.setattr(remotes, "CONF", _conf())
     responses.get(
         "https://api.github.com/repos/apple/swift-protobuf/commits/abc123",
         json={
@@ -167,7 +181,7 @@ def test_track_commit_url_tracks_parsed_github_commit(monkeypatch) -> None:
 
 @responses.activate
 def test_track_commit_raises_for_http_errors(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    monkeypatch.setattr(remotes, "CONF", _conf())
     responses.get(
         "https://api.github.com/repos/apple/swift-protobuf/commits/missing",
         json={"message": "Not Found"},
@@ -189,7 +203,7 @@ def test_track_commit_raises_for_missing_commit_id() -> None:
 
 @responses.activate
 def test_list_tags_returns_tag_info(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    monkeypatch.setattr(remotes, "CONF", _conf())
     tag_payload = {
         "name": "v1.0.0",
         "commit": {
@@ -218,7 +232,7 @@ def test_list_tags_returns_tag_info(monkeypatch) -> None:
 
 @responses.activate
 def test_get_latest_tag_returns_first_github_tag(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    monkeypatch.setattr(remotes, "CONF", _conf())
     responses.get(
         "https://api.github.com/repos/apple/swift-protobuf/tags",
         json=[
@@ -242,7 +256,7 @@ def test_get_latest_tag_returns_first_github_tag(monkeypatch) -> None:
 
 @responses.activate
 def test_get_tag_uses_exact_git_ref_and_raises_http_errors(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    monkeypatch.setattr(remotes, "CONF", _conf())
     responses.get(
         "https://api.github.com/repos/apple/swift-protobuf/git/ref/tags/v1.0.0",
         json={
@@ -335,7 +349,7 @@ def _expected_release(payload: dict[str, object], classification: str) -> Releas
 
 @responses.activate
 def test_list_releases_classifies_release_metadata(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    monkeypatch.setattr(remotes, "CONF", _conf())
     stable = _release_payload()
     prerelease = _release_payload(prerelease=True)
     draft = _release_payload(draft=True)
@@ -356,7 +370,7 @@ def test_list_releases_classifies_release_metadata(monkeypatch) -> None:
 
 @responses.activate
 def test_get_latest_release_uses_github_latest_release(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    monkeypatch.setattr(remotes, "CONF", _conf())
     payload = _release_payload()
     responses.get(
         "https://api.github.com/repos/apple/swift-protobuf/releases/latest",
@@ -371,7 +385,7 @@ def test_get_latest_release_uses_github_latest_release(monkeypatch) -> None:
 
 @responses.activate
 def test_get_release_uses_exact_release_tag_and_raises_http_errors(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
+    monkeypatch.setattr(remotes, "CONF", _conf())
     payload = _release_payload()
     responses.get(
         "https://api.github.com/repos/apple/swift-protobuf/releases/tags/v1.0.0",
@@ -397,7 +411,7 @@ def test_get_release_raises_for_empty_tag() -> None:
 
 @responses.activate
 def test_download_asset_prefers_release_asset_by_content_type(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig(app_dir=tmp_path))
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     payload = _release_payload()
     payload["assets"] = [
         {
@@ -433,7 +447,7 @@ def test_download_asset_prefers_release_asset_by_content_type(monkeypatch, tmp_p
 
 @responses.activate
 def test_download_asset_matches_asset_by_suffix_when_content_type_does_not_match(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig(app_dir=tmp_path))
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     payload = _release_payload()
     payload["assets"] = [
         {
@@ -464,7 +478,7 @@ def test_download_asset_matches_asset_by_suffix_when_content_type_does_not_match
 
 @responses.activate
 def test_download_asset_falls_back_to_source_archive(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig(app_dir=tmp_path))
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     payload = _release_payload()
     payload["assets"] = []
     responses.get(
@@ -489,7 +503,7 @@ def test_download_asset_falls_back_to_source_archive(monkeypatch, tmp_path) -> N
 
 @responses.activate
 def test_download_asset_raises_when_multiple_assets_match(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig(app_dir=tmp_path))
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     payload = _release_payload()
     payload["assets"] = [
         {
@@ -523,7 +537,7 @@ def test_download_asset_raises_when_multiple_assets_match(monkeypatch, tmp_path)
 
 @responses.activate
 def test_download_asset_fails_if_destination_exists(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig(app_dir=tmp_path))
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     payload = _release_payload()
     (tmp_path / "tool.tar.gz").write_bytes(b"existing")
     responses.get(
@@ -538,7 +552,7 @@ def test_download_asset_fails_if_destination_exists(monkeypatch, tmp_path) -> No
 
 @responses.activate
 def test_download_asset_raises_when_no_asset_or_archive_matches(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig(app_dir=tmp_path))
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     payload = _release_payload()
     payload["assets"] = []
     responses.get(

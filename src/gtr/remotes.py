@@ -8,7 +8,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 import requests
 
-from .config import get_config
+from .config import CONF
 from .sessions import get_provider_session
 
 GITHUB = "github"
@@ -28,6 +28,7 @@ EXTENSION_CONTENT_TYPES = {
     ".tgz": {"application/gzip", "application/x-gzip", "application/x-gtar"},
     ".zip": {"application/zip", "application/x-zip-compressed"},
 }
+RESERVED_CONFIG_KEYS = {"APP_DIR", GITHUB, GITLAB, GITEA}
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,20 @@ class DownloadInfo:
     asset: AssetInfo | None
 
 
+def _conf_roots() -> set[str]:
+    CONF.get("APP_DIR")
+    return {entry.key.split(".", maxsplit=1)[0] for entry in getattr(CONF, "_entries", ())}
+
+
+def _custom_provider_for_url(base_url: str) -> str | None:
+    for root in _conf_roots() - RESERVED_CONFIG_KEYS:
+        url = CONF.get(f"{root}.url")
+        provider = CONF.get(f"{root}.provider")
+        if isinstance(url, str) and isinstance(provider, str) and url.startswith(base_url):
+            return provider
+    return None
+
+
 class Remote:
     def __init__(
         self,
@@ -122,10 +137,7 @@ class Remote:
         elif "gitea" in split.netloc:
             provider = GITEA
         else:
-            for custom_repo in get_config().custom_repos:
-                if custom_repo.url.startswith(base_url):
-                    provider = custom_repo.provider
-                    break
+            provider = _custom_provider_for_url(base_url)
 
         if provider == GITHUB:
             return Github(base_url=base_url, owner=owner, repo=repo)
@@ -216,7 +228,7 @@ class Github(Remote):
 
     def _configure_session(self) -> requests.Session:
         session = self._session()
-        token = get_config().token_for(GITHUB)
+        token = CONF.get("github.token")
         if token:
             session.headers["Authorization"] = f"token {token}"
         else:
@@ -335,7 +347,7 @@ class Github(Remote):
         asset: AssetInfo | None,
         source: str,
     ) -> DownloadInfo:
-        app_dir = get_config().app_dir
+        app_dir = Path(str(CONF.get("APP_DIR") or "~/Apps")).expanduser()
         path = app_dir / filename
         if path.exists():
             raise FileExistsError(path)

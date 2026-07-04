@@ -9,7 +9,16 @@ import pytest
 
 from gtr import DownloadInfo, InstallInfo, ReleaseInfo, install
 from gtr import utils
-from gtr.config import GtrConfig
+
+
+class _Conf:
+    def __init__(self, app_dir: Path) -> None:
+        self.app_dir = app_dir
+
+    def get(self, key: str) -> object:
+        if key == "APP_DIR":
+            return self.app_dir
+        return None
 
 
 def _tar_archive(path: Path, files: dict[str, bytes]) -> None:
@@ -59,7 +68,7 @@ def test_install_tar_strips_single_root_and_cleans_up(monkeypatch, tmp_path) -> 
     app_dir = tmp_path / "apps"
     archive_path = tmp_path / "tool.tar.gz"
     _tar_archive(archive_path, {"tool/bin/run": b"run", "tool/README.md": b"docs"})
-    monkeypatch.setattr(utils, "get_config", lambda: GtrConfig(app_dir=app_dir))
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     result = install(archive_path)
 
@@ -78,7 +87,7 @@ def test_install_zip_accepts_download_info_and_can_keep_archive(monkeypatch, tmp
     app_dir = tmp_path / "apps"
     archive_path = tmp_path / "tool.zip"
     _zip_archive(archive_path, {"tool/bin/run": b"run"})
-    monkeypatch.setattr(utils, "get_config", lambda: GtrConfig(app_dir=app_dir))
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     result = install(_download_info(archive_path), cleanup=False)
 
@@ -96,7 +105,7 @@ def test_install_fails_if_target_exists(monkeypatch, tmp_path) -> None:
     (app_dir / "bin").mkdir(parents=True)
     (app_dir / "bin" / "run").write_bytes(b"existing")
     _zip_archive(archive_path, {"tool/bin/run": b"new"})
-    monkeypatch.setattr(utils, "get_config", lambda: GtrConfig(app_dir=app_dir))
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     with pytest.raises(FileExistsError):
         install(archive_path)
@@ -109,7 +118,7 @@ def test_install_rejects_zip_path_traversal(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     archive_path = tmp_path / "evil.zip"
     _zip_archive(archive_path, {"../evil.txt": b"evil"})
-    monkeypatch.setattr(utils, "get_config", lambda: GtrConfig(app_dir=app_dir))
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     with pytest.raises(ValueError, match="Unsafe archive member path"):
         install(archive_path)
@@ -126,7 +135,7 @@ def test_install_rejects_tar_links(monkeypatch, tmp_path) -> None:
         info.type = tarfile.SYMTYPE
         info.linkname = "../outside"
         archive.addfile(info)
-    monkeypatch.setattr(utils, "get_config", lambda: GtrConfig(app_dir=app_dir))
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     with pytest.raises(ValueError, match="Archive links are not supported"):
         install(archive_path)

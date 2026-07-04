@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from .config import get_config
+from .config import CONF
 from .remotes import DownloadInfo
 
 
@@ -99,7 +99,7 @@ def install(source: DownloadInfo | str | Path, *, cleanup: bool = True) -> Insta
 
 def install_tar(source: DownloadInfo | str | Path, *, cleanup: bool = True) -> InstallInfo:
     path = _install_path(source)
-    destination = get_config().app_dir
+    destination = Path(str(CONF.get("APP_DIR") or "~/Apps")).expanduser()
     with tarfile.open(path, "r:*") as archive:
         tar_members = archive.getmembers()
         members: list[_ArchiveMember] = []
@@ -145,7 +145,7 @@ def install_tar(source: DownloadInfo | str | Path, *, cleanup: bool = True) -> I
 
 def install_zip(source: DownloadInfo | str | Path, *, cleanup: bool = True) -> InstallInfo:
     path = _install_path(source)
-    destination = get_config().app_dir
+    destination = Path(str(CONF.get("APP_DIR") or "~/Apps")).expanduser()
     with zipfile.ZipFile(path) as archive:
         zip_members = archive.infolist()
         members = [
