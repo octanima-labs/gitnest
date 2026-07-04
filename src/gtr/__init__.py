@@ -1,3 +1,3 @@
-from .remotes import CommitInfo, Github, Remote
+from .remotes import CommitInfo, CommitTarget, Github, Remote
 
-__all__ = ["CommitInfo", "Github", "Remote"]
+__all__ = ["CommitInfo", "CommitTarget", "Github", "Remote"]

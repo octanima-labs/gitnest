@@ -27,6 +27,12 @@ class CommitInfo:
         return f"({self.sha}) {self.message} ({self.date})"
 
 
+@dataclass(frozen=True)
+class CommitTarget:
+    remote: Remote
+    commit_id: str
+
+
 def _conf_value(*keys: str) -> Any | None:
     value: Any = CONF
     for key in keys:
@@ -98,6 +104,27 @@ class Remote:
             return Remote(base_url=base_url, provider=provider, owner=owner, repo=repo)
         return None
 
+    @staticmethod
+    def parse_commit_url(url: str) -> CommitTarget:
+        split = urlsplit(url)
+        path_parts = split.path.strip("/").split("/")
+        if not split.scheme or not split.netloc or len(path_parts) < 4:
+            raise ValueError(f"Invalid commit URL: {url}")
+        if path_parts[2] != "commit" or not path_parts[3]:
+            raise ValueError(f"Invalid commit URL: {url}")
+
+        remote = Remote.parse_url(url)
+        if remote is None:
+            raise ValueError(f"Unknown provider for URL: {url}")
+        if not isinstance(remote, Github):
+            raise ValueError(f"Commit tracking is not implemented for provider: {remote.provider}")
+        return CommitTarget(remote=remote, commit_id=path_parts[3])
+
+    @staticmethod
+    def track_commit_url(url: str) -> list[CommitInfo]:
+        target = Remote.parse_commit_url(url)
+        return target.remote.track_commit(target.commit_id)
+
     @property
     def provider(self) -> str | None:
         return self._provider
@@ -116,7 +143,7 @@ class Remote:
             raise ValueError("Remote requires a provider")
         return get_provider_session(self._provider)
 
-    def track_commit(self, *commit_ids: str) -> CommitInfo | list[CommitInfo]:
+    def track_commit(self, *commit_ids: str) -> list[CommitInfo]:
         raise NotImplementedError
 
     def list_commits(self) -> list[CommitInfo]:
@@ -175,16 +202,19 @@ class Github(Remote):
             date=str(author["date"]),
         )
 
-    def track_commit(self, *commit_ids: str) -> CommitInfo | list[CommitInfo]:
+    def track_commit(self, *commit_ids: str) -> list[CommitInfo]:
+        if not commit_ids:
+            raise ValueError("At least one commit ID is required")
+
         owner, repo = self._repo_path()
         commits: list[CommitInfo] = []
 
         for commit_id in commit_ids:
+            if not commit_id:
+                raise ValueError("Commit ID cannot be empty")
             url = f"https://api.github.com/repos/{owner}/{repo}/commits/{commit_id}"
             commits.append(self._commit_info(self._get(url).json()))
 
-        if len(commits) == 1:
-            return commits[0]
         return commits
 
     def list_commits(self) -> list[CommitInfo]:
