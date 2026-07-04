@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import requests
 
@@ -18,6 +19,15 @@ PROVIDERS: list[str] = [GITHUB, GITLAB, GITEA]
 RELEASE_DRAFT = "draft"
 RELEASE_PRERELEASE = "prerelease"
 RELEASE_STABLE = "stable"
+DOWNLOAD_SOURCE_ASSET = "asset"
+DOWNLOAD_SOURCE_ARCHIVE = "archive"
+ARCHIVE_EXTENSIONS = {".zip", ".tar.gz", ".tgz"}
+EXTENSION_CONTENT_TYPES = {
+    ".tar": {"application/x-tar"},
+    ".tar.gz": {"application/gzip", "application/x-gzip", "application/x-gtar"},
+    ".tgz": {"application/gzip", "application/x-gzip", "application/x-gtar"},
+    ".zip": {"application/zip", "application/x-zip-compressed"},
+}
 
 
 @dataclass(frozen=True)
@@ -67,6 +77,18 @@ class ReleaseInfo:
     classification: str
     assets: tuple[AssetInfo, ...]
     raw: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class DownloadInfo:
+    path: Path
+    source_url: str
+    filename: str
+    tag_name: str
+    source: str
+    size: int
+    release: ReleaseInfo
+    asset: AssetInfo | None
 
 
 class Remote:
@@ -176,7 +198,7 @@ class Remote:
     def get_release(self, tag: str) -> ReleaseInfo:
         raise NotImplementedError
 
-    def download_asset(self, tag: str | None, ext: str) -> str | None:
+    def download_asset(self, tag: str | None, ext: str) -> DownloadInfo:
         """
         :param tag: tag to be downloaded. If None, try to get last tag.
         :param ext: File extension to be downloaded. Usual '.tar.gz', '.exe', '.zip'
@@ -272,6 +294,66 @@ class Github(Remote):
             raw=release,
         )
 
+    @staticmethod
+    def _normalize_ext(ext: str) -> str:
+        if not ext:
+            raise ValueError("Extension cannot be empty")
+        return ext if ext.startswith(".") else f".{ext}"
+
+    @staticmethod
+    def _filename_from_url(url: str) -> str:
+        filename = Path(unquote(urlsplit(url).path)).name
+        if not filename:
+            raise ValueError(f"Could not determine filename from URL: {url}")
+        return filename
+
+    @classmethod
+    def _matching_assets(cls, release: ReleaseInfo, ext: str) -> list[AssetInfo]:
+        content_types = EXTENSION_CONTENT_TYPES.get(ext, set())
+        content_type_matches = [
+            asset
+            for asset in release.assets
+            if asset.content_type is not None and asset.content_type.lower() in content_types
+        ]
+        if content_type_matches:
+            return content_type_matches
+        return [asset for asset in release.assets if asset.name.lower().endswith(ext.lower())]
+
+    @staticmethod
+    def _source_archive_url(owner: str, repo: str, tag: str, ext: str) -> str:
+        archive_ext = ".tar.gz" if ext == ".tgz" else ext
+        if archive_ext not in ARCHIVE_EXTENSIONS:
+            raise ValueError(f"No release asset matches extension: {ext}")
+        return f"https://github.com/{owner}/{repo}/archive/refs/tags/{quote(tag, safe='')}{archive_ext}"
+
+    def _download_to_app_dir(
+        self,
+        *,
+        source_url: str,
+        filename: str,
+        release: ReleaseInfo,
+        asset: AssetInfo | None,
+        source: str,
+    ) -> DownloadInfo:
+        app_dir = get_config().app_dir
+        path = app_dir / filename
+        if path.exists():
+            raise FileExistsError(path)
+
+        response = self._get(source_url)
+        app_dir.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(response.content)
+        return DownloadInfo(
+            path=path,
+            source_url=source_url,
+            filename=filename,
+            tag_name=release.tag_name,
+            source=source,
+            size=path.stat().st_size,
+            release=release,
+            asset=asset,
+        )
+
     def track_commit(self, *commit_ids: str) -> list[CommitInfo]:
         if not commit_ids:
             raise ValueError("At least one commit ID is required")
@@ -329,8 +411,29 @@ class Github(Remote):
         url = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}"
         return self._release_info(self._get(url).json())
 
-    def download_asset(self, tag: str | None, ext: str) -> str | None:
+    def download_asset(self, tag: str | None, ext: str) -> DownloadInfo:
         owner, repo = self._repo_path()
-        version = tag or self.get_latest_release().tag_name
-        # TODO: download asset and save it into CONF.APP_DIR.
-        return f"https://github.com/{owner}/{repo}/archive/refs/tags/v{version}{ext}"
+        normalized_ext = self._normalize_ext(ext)
+        release = self.get_release(tag) if tag is not None else self.get_latest_release()
+        matching_assets = self._matching_assets(release, normalized_ext)
+        if len(matching_assets) > 1:
+            names = ", ".join(asset.name for asset in matching_assets)
+            raise ValueError(f"Multiple release assets match {normalized_ext}: {names}")
+        if matching_assets:
+            asset = matching_assets[0]
+            return self._download_to_app_dir(
+                source_url=asset.download_url,
+                filename=asset.name,
+                release=release,
+                asset=asset,
+                source=DOWNLOAD_SOURCE_ASSET,
+            )
+
+        source_url = self._source_archive_url(owner, repo, release.tag_name, normalized_ext)
+        return self._download_to_app_dir(
+            source_url=source_url,
+            filename=self._filename_from_url(source_url),
+            release=release,
+            asset=None,
+            source=DOWNLOAD_SOURCE_ARCHIVE,
+        )

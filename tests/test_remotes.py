@@ -2,7 +2,7 @@ import pytest
 import requests
 import responses
 
-from gtr import AssetInfo, CommitInfo, Github, ReleaseInfo, Remote, TagInfo
+from gtr import AssetInfo, CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, TagInfo
 from gtr import remotes
 from gtr.config import CustomRepoConfig, GtrConfig, ProviderConfig
 from gtr.sessions import clear_provider_sessions, get_provider_session
@@ -393,3 +393,159 @@ def test_get_release_uses_exact_release_tag_and_raises_http_errors(monkeypatch) 
 def test_get_release_raises_for_empty_tag() -> None:
     with pytest.raises(ValueError):
         Github(owner="apple", repo="swift-protobuf").get_release("")
+
+
+@responses.activate
+def test_download_asset_prefers_release_asset_by_content_type(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig(app_dir=tmp_path))
+    payload = _release_payload()
+    payload["assets"] = [
+        {
+            "id": 8,
+            "name": "tool-linux",
+            "size": 10,
+            "browser_download_url": "https://example.test/tool-linux",
+            "content_type": "application/gzip",
+            "created_at": "2026-07-03T00:00:00Z",
+            "updated_at": "2026-07-04T00:00:00Z",
+        }
+    ]
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/latest",
+        json=payload,
+        status=200,
+    )
+    responses.get("https://example.test/tool-linux", body=b"asset-data", status=200)
+
+    result = Github(owner="apple", repo="swift-protobuf").download_asset(None, ".tar.gz")
+
+    assert isinstance(result, DownloadInfo)
+    assert result.path == tmp_path / "tool-linux"
+    assert result.path.read_bytes() == b"asset-data"
+    assert result.source == "asset"
+    assert result.source_url == "https://example.test/tool-linux"
+    assert result.filename == "tool-linux"
+    assert result.size == len(b"asset-data")
+    assert result.asset is not None
+    assert result.asset.name == "tool-linux"
+    assert result.release.tag_name == "v1.0.0"
+
+
+@responses.activate
+def test_download_asset_matches_asset_by_suffix_when_content_type_does_not_match(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig(app_dir=tmp_path))
+    payload = _release_payload()
+    payload["assets"] = [
+        {
+            "id": 9,
+            "name": "tool.zip",
+            "size": 8,
+            "browser_download_url": "https://example.test/tool.zip",
+            "content_type": "application/octet-stream",
+            "created_at": "2026-07-03T00:00:00Z",
+            "updated_at": "2026-07-04T00:00:00Z",
+        }
+    ]
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/tags/v1.0.0",
+        json=payload,
+        status=200,
+    )
+    responses.get("https://example.test/tool.zip", body=b"zip-data", status=200)
+
+    result = Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", "zip")
+
+    assert result.path == tmp_path / "tool.zip"
+    assert result.path.read_bytes() == b"zip-data"
+    assert result.source == "asset"
+    assert result.asset is not None
+    assert result.asset.name == "tool.zip"
+
+
+@responses.activate
+def test_download_asset_falls_back_to_source_archive(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig(app_dir=tmp_path))
+    payload = _release_payload()
+    payload["assets"] = []
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/tags/v1.0.0",
+        json=payload,
+        status=200,
+    )
+    responses.get(
+        "https://github.com/apple/swift-protobuf/archive/refs/tags/v1.0.0.zip",
+        body=b"archive-data",
+        status=200,
+    )
+
+    result = Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", ".zip")
+
+    assert result.path == tmp_path / "v1.0.0.zip"
+    assert result.path.read_bytes() == b"archive-data"
+    assert result.source == "archive"
+    assert result.source_url == "https://github.com/apple/swift-protobuf/archive/refs/tags/v1.0.0.zip"
+    assert result.asset is None
+
+
+@responses.activate
+def test_download_asset_raises_when_multiple_assets_match(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig(app_dir=tmp_path))
+    payload = _release_payload()
+    payload["assets"] = [
+        {
+            "id": 10,
+            "name": "tool-a.tar.gz",
+            "size": 1,
+            "browser_download_url": "https://example.test/tool-a.tar.gz",
+            "content_type": "application/gzip",
+            "created_at": None,
+            "updated_at": None,
+        },
+        {
+            "id": 11,
+            "name": "tool-b.tar.gz",
+            "size": 1,
+            "browser_download_url": "https://example.test/tool-b.tar.gz",
+            "content_type": "application/gzip",
+            "created_at": None,
+            "updated_at": None,
+        },
+    ]
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/latest",
+        json=payload,
+        status=200,
+    )
+
+    with pytest.raises(ValueError, match="Multiple release assets match"):
+        Github(owner="apple", repo="swift-protobuf").download_asset(None, ".tar.gz")
+
+
+@responses.activate
+def test_download_asset_fails_if_destination_exists(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig(app_dir=tmp_path))
+    payload = _release_payload()
+    (tmp_path / "tool.tar.gz").write_bytes(b"existing")
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/latest",
+        json=payload,
+        status=200,
+    )
+
+    with pytest.raises(FileExistsError):
+        Github(owner="apple", repo="swift-protobuf").download_asset(None, ".tar.gz")
+
+
+@responses.activate
+def test_download_asset_raises_when_no_asset_or_archive_matches(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig(app_dir=tmp_path))
+    payload = _release_payload()
+    payload["assets"] = []
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/latest",
+        json=payload,
+        status=200,
+    )
+
+    with pytest.raises(ValueError, match="No release asset matches"):
+        Github(owner="apple", repo="swift-protobuf").download_asset(None, ".exe")
