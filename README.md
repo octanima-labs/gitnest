@@ -64,10 +64,9 @@ gitlab:
   token:
 gitea:
   token:
-custom_repos:
-  extra:
-    url: https://punki.dominus.local/owner/provider
-    provider: gitea # github or gitlab, one of the declared providers
+custom_repo:
+  url: https://punki.dominus.local/owner/provider
+  provider: gitea # github or gitlab, one of the declared providers
 ```
 
 ## Configuration
