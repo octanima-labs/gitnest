@@ -4,6 +4,7 @@ import responses
 
 from gtr import CommitInfo, Github, Remote
 from gtr import remotes
+from gtr.config import CustomRepoConfig, GtrConfig, ProviderConfig
 from gtr.sessions import clear_provider_sessions, get_provider_session
 
 
@@ -21,6 +22,28 @@ def test_parse_github_url_returns_github_remote() -> None:
     assert isinstance(remote, Github)
     assert remote.provider == "github"
     assert remote.url == "https://github.com/apple/swift-protobuf"
+
+
+def test_parse_custom_repo_url_uses_config(monkeypatch) -> None:
+    monkeypatch.setattr(
+        remotes,
+        "get_config",
+        lambda: GtrConfig(
+            custom_repos=(
+                CustomRepoConfig(
+                    name="internal",
+                    url="https://git.example.test",
+                    provider="gitea",
+                ),
+            )
+        ),
+    )
+
+    remote = Remote.parse_url("https://git.example.test/owner/repo/commit/abc123")
+
+    assert remote is not None
+    assert remote.provider == "gitea"
+    assert remote.url == "https://git.example.test/owner/repo"
 
 
 def test_parse_commit_url_returns_target() -> None:
@@ -48,7 +71,11 @@ def test_parse_commit_url_raises_for_invalid_or_unsupported_urls(url: str) -> No
 
 
 def test_github_instances_share_provider_session(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "CONF", {"github": {"token": "secret"}})
+    monkeypatch.setattr(
+        remotes,
+        "get_config",
+        lambda: GtrConfig(github=ProviderConfig(token="secret")),
+    )
 
     first = Github(owner="apple", repo="swift-protobuf")
     second = Github(owner="octanima-labs", repo="gtr")
@@ -59,7 +86,7 @@ def test_github_instances_share_provider_session(monkeypatch) -> None:
 
 
 def test_github_session_omits_auth_header_without_token(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "CONF", {"github": {"token": None}})
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
 
     session = Github(owner="apple", repo="swift-protobuf")._session()
 
@@ -69,7 +96,7 @@ def test_github_session_omits_auth_header_without_token(monkeypatch) -> None:
 
 @responses.activate
 def test_track_commit_returns_typed_commit_info_list(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "CONF", {"github": {"token": None}})
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
     responses.get(
         "https://api.github.com/repos/apple/swift-protobuf/commits/abc123",
         json={
@@ -96,7 +123,7 @@ def test_track_commit_returns_typed_commit_info_list(monkeypatch) -> None:
 
 @responses.activate
 def test_track_commit_returns_list_for_multiple_commits(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "CONF", {"github": {"token": None}})
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
     for sha in ("abc123", "def456"):
         responses.get(
             f"https://api.github.com/repos/apple/swift-protobuf/commits/{sha}",
@@ -120,7 +147,7 @@ def test_track_commit_returns_list_for_multiple_commits(monkeypatch) -> None:
 
 @responses.activate
 def test_track_commit_url_tracks_parsed_github_commit(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "CONF", {"github": {"token": None}})
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
     responses.get(
         "https://api.github.com/repos/apple/swift-protobuf/commits/abc123",
         json={
@@ -140,7 +167,7 @@ def test_track_commit_url_tracks_parsed_github_commit(monkeypatch) -> None:
 
 @responses.activate
 def test_track_commit_raises_for_http_errors(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "CONF", {"github": {"token": None}})
+    monkeypatch.setattr(remotes, "get_config", lambda: GtrConfig())
     responses.get(
         "https://api.github.com/repos/apple/swift-protobuf/commits/missing",
         json={"message": "Not Found"},

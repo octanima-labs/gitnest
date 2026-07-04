@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
 import requests
 
+from .config import get_config
 from .sessions import get_provider_session
-from .utils import CONF
 
 GITHUB = "github"
 GITLAB = "gitlab"
@@ -31,29 +31,6 @@ class CommitInfo:
 class CommitTarget:
     remote: Remote
     commit_id: str
-
-
-def _conf_value(*keys: str) -> Any | None:
-    value: Any = CONF
-    for key in keys:
-        if isinstance(value, Mapping):
-            value = value.get(key)
-        else:
-            value = getattr(value, key, None)
-        if value is None:
-            return None
-    return value
-
-
-def _custom_repos() -> Iterable[Any]:
-    custom = _conf_value("custom_repos")
-    if custom is None or isinstance(custom, str):
-        return ()
-    if isinstance(custom, Mapping):
-        return custom.values()
-    if isinstance(custom, Iterable):
-        return custom
-    return ()
 
 
 class Remote:
@@ -87,15 +64,9 @@ class Remote:
         elif "gitea" in split.netloc:
             provider = GITEA
         else:
-            for custom_repo in _custom_repos():
-                custom_url = getattr(custom_repo, "url", None)
-                if isinstance(custom_repo, Mapping):
-                    custom_url = custom_repo.get("url")
-                if isinstance(custom_url, str) and custom_url.startswith(base_url):
-                    custom_provider = getattr(custom_repo, "provider", None)
-                    if isinstance(custom_repo, Mapping):
-                        custom_provider = custom_repo.get("provider")
-                    provider = custom_provider
+            for custom_repo in get_config().custom_repos:
+                if custom_repo.url.startswith(base_url):
+                    provider = custom_repo.provider
                     break
 
         if provider == GITHUB:
@@ -178,7 +149,7 @@ class Github(Remote):
 
     def _configure_session(self) -> requests.Session:
         session = self._session()
-        token = _conf_value("github", "token")
+        token = get_config().token_for(GITHUB)
         if token:
             session.headers["Authorization"] = f"token {token}"
         else:

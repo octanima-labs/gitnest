@@ -1,14 +1,7 @@
 import subprocess
 from pathlib import Path
 
-from confease import Confease
-
-APP_NAME = 'gtr'
-
-CONF = Confease(
-    f"~/.config/{APP_NAME}/conf.yaml",
-    APP_DIR="~/Apps",
-)
+from .config import get_config
 
 
 def _cmd(command: str, **kwargs):
@@ -40,7 +33,7 @@ def install(path: str | Path):
 
 def install_tar(path: str | Path, add_to_path: bool = True):
     # Extracting package contents
-    _cmd(f"tar xzf {path}", cwd=CONF.get('APP_DIR'))
+    _cmd(f"tar xzf {path}", cwd=get_config().app_dir)
     if add_to_path:
         # Add extracted path to PATH env variable
         pass
