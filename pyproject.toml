@@ -24,8 +24,9 @@ classifiers = [
 ]
 dependencies = [
   "2ning",
-  "Jinja2",
+  "requests",
 ]
+
 
 [project.urls]
 Repository = "REPO_URL"
@@ -37,7 +38,9 @@ dev = [
   "build",
   "mypy",
   "pytest",
+  "responses",
   "ruff",
+  "types-requests",
 ]
 docs = [
   "myst-parser",
@@ -56,12 +59,19 @@ python_version = "3.11"
 module = ["tuning"]
 ignore_missing_imports = true
 
+[[tool.mypy.overrides]]
+module = ["confease"]
+ignore_missing_imports = true
+
 [tool.hatch.envs.default]
 dependencies = [
   "build",
   "mypy",
   "pytest",
+  "responses",
   "ruff",
+  "types-requests",
+  "confease @ file:///home/redwing/Apps/.dev/confease/public/dist/confease-0.1.0-py3-none-any.whl",
 ]
 
 [tool.hatch.envs.docs]
