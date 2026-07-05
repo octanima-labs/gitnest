@@ -3,14 +3,22 @@ from __future__ import annotations
 import csv
 from argparse import SUPPRESS, ArgumentParser, Namespace
 from collections.abc import Sequence
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from .config import CONF
 from .remotes import CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, TagInfo
 from .utils import EnsurePathInfo, InstallInfo, ensure_path, install
+
+
+@dataclass(frozen=True)
+class ConfigEditInfo:
+    path: Path | None
+    user_only: bool
+    edited: bool
 
 
 def _model(value: Any) -> Any:
@@ -82,6 +90,16 @@ def _print_ensure_path(info: EnsurePathInfo, *, yaml_output: bool) -> None:
         print(f"Added {info.target_path} to PATH via {target}")
     else:
         print(f"PATH already includes {info.target_path} via {info.method}")
+
+
+def _print_config_edit(info: ConfigEditInfo, *, yaml_output: bool) -> None:
+    if yaml_output:
+        _print_yaml(info)
+        return
+    if info.path is None:
+        print("Updated config")
+    else:
+        print(f"Updated config: {info.path}")
 
 
 def _write_commit_csv(path: Path, commits: Sequence[CommitInfo]) -> None:
@@ -171,6 +189,17 @@ def _ensure_path(args: Namespace) -> None:
     _print_ensure_path(ensure_path(), yaml_output=args.yaml)
 
 
+def _config(args: Namespace) -> None:
+    user_only = False
+    CONF.edit_file(user_only=user_only)
+    config_path = getattr(CONF, "_path", None)
+    path = Path(config_path).expanduser() if config_path is not None else None
+    _print_config_edit(
+        ConfigEditInfo(path=path, user_only=user_only, edited=True),
+        yaml_output=args.yaml,
+    )
+
+
 def _add_repo_args(parser: ArgumentParser) -> None:
     parser.add_argument("--owner", required=True)
     parser.add_argument("--repo", required=True)
@@ -240,6 +269,10 @@ def _parser() -> ArgumentParser:
     ensurepath = subparsers.add_parser("ensurepath")
     ensurepath.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     ensurepath.set_defaults(func=_ensure_path)
+
+    config = subparsers.add_parser("config")
+    config.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
+    config.set_defaults(func=_config)
 
     return parser
 

@@ -351,3 +351,45 @@ def test_ensurepath_command_prints_yaml_output(monkeypatch, capsys, tmp_path) ->
         "registry_key": None,
         "notes": [],
     }
+
+
+def test_config_command_edits_effective_config_and_prints_path(monkeypatch, capsys, tmp_path) -> None:
+    called: dict[str, object] = {}
+    config_path = tmp_path / "conf.yaml"
+
+    class FakeConf:
+        _path = config_path
+
+        def edit_file(self, *, user_only: bool) -> FakeConf:
+            called["user_only"] = user_only
+            return self
+
+    monkeypatch.setattr(cli, "CONF", FakeConf())
+
+    cli.main(["config"])
+
+    assert called == {"user_only": False}
+    assert capsys.readouterr().out == f"Updated config: {config_path}\n"
+
+
+def test_config_command_prints_yaml_metadata(monkeypatch, capsys, tmp_path) -> None:
+    called: dict[str, object] = {}
+    config_path = tmp_path / "conf.yaml"
+
+    class FakeConf:
+        _path = config_path
+
+        def edit_file(self, *, user_only: bool) -> FakeConf:
+            called["user_only"] = user_only
+            return self
+
+    monkeypatch.setattr(cli, "CONF", FakeConf())
+
+    cli.main(["config", "--yaml"])
+
+    assert called == {"user_only": False}
+    assert yaml.safe_load(capsys.readouterr().out) == {
+        "path": str(config_path),
+        "user_only": False,
+        "edited": True,
+    }

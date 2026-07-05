@@ -59,6 +59,7 @@ gtr install -u|--untrusted -o|--owner OWNER -r|--repo REPO -t|--tag TAG \
   [-s|--shortcut NAME:PATH ... | --no-shortcuts] PATH
 
 gtr ensurepath
+gtr config
 
 Add `--yaml` for structured YAML output.
 ```
@@ -76,6 +77,8 @@ Use `gtr ensurepath` or `gtr.ensure_path()` to ensure `APP_DIR/bin` is available
 ## Configuration
 
 User can save configuration values in `~/.config/gtr/conf.yaml`. `token` may be null; unauthenticated GitHub requests are still attempted when possible.
+
+Use `gtr config` to open the effective configuration in the configured editor. The command writes the edited values back to the user config file and prints the updated path; add `--yaml` for structured metadata.
 
 ```yaml
 APP_DIR: ~/Apps
