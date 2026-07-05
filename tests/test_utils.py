@@ -639,6 +639,91 @@ def test_install_untrusted_appimage_moves_to_repo_tag_directory(monkeypatch, tmp
     assert installed_path.stat().st_mode & 0o111
 
 
+def _venv_root(path: Path) -> Path:
+    path.mkdir(parents=True)
+    (path / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    bin_dir = path / "bin"
+    bin_dir.mkdir()
+    python = bin_dir / "python"
+    python.write_bytes(b"python")
+    return path
+
+
+def test_install_wheel_requires_venv(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool-1.0.0-py3-none-any.whl")
+    path.write_bytes(b"wheel")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(ValueError, match="--venv is required"):
+        install(path)
+
+
+def test_install_wheel_rejects_invalid_venv(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool-1.0.0-py3-none-any.whl")
+    path.write_bytes(b"wheel")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(ValueError, match="pyvenv.cfg"):
+        install(path, venv=tmp_path / "venv")
+
+
+def test_install_wheel_runs_pip_and_deletes_on_success(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool-1.0.0-py3-none-any.whl")
+    path.write_bytes(b"wheel")
+    venv = _venv_root(tmp_path / "venv")
+    called: dict[str, object] = {}
+
+    def popen(command: list[str]) -> _Process:
+        called["command"] = command
+        return _Process(pid=321, exit_code=0)
+
+    monkeypatch.setattr(utils.subprocess, "Popen", popen)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(path, venv=venv)
+
+    assert result.kind == "python_wheel"
+    assert called == {"command": [str(venv / "bin" / "python"), "-m", "pip", "install", str(path)]}
+    assert result.process_id == 321
+    assert result.exit_code == 0
+    assert result.source_removed is True
+    assert not path.exists()
+
+
+def test_install_wheel_keep_source_prevents_delete(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool-1.0.0-py3-none-any.whl")
+    path.write_bytes(b"wheel")
+    venv = _venv_root(tmp_path / "venv")
+    monkeypatch.setattr(utils.subprocess, "Popen", lambda command: _Process(pid=321, exit_code=0))
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(path, keep_source=True, venv=venv)
+
+    assert result.keep_source is True
+    assert result.source_removed is False
+    assert path.exists()
+
+
+def test_install_wheel_keeps_source_on_nonzero_exit(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool-1.0.0-py3-none-any.whl")
+    path.write_bytes(b"wheel")
+    venv = _venv_root(tmp_path / "venv")
+    monkeypatch.setattr(utils.subprocess, "Popen", lambda command: _Process(pid=321, exit_code=1))
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(path, venv=venv)
+
+    assert result.kind == "python_wheel"
+    assert result.exit_code == 1
+    assert result.source_removed is False
+    assert path.exists()
+
+
 def test_install_rejects_outsourced_tools(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     path = tmp_path / "Tool.AppImage"

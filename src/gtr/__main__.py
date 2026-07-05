@@ -181,6 +181,7 @@ def _install(args: Namespace) -> None:
         if args.shortcut is not None
         else None,
         no_shortcuts=args.no_shortcuts,
+        venv=args.venv,
     )
     _print_install(info, yaml_output=args.yaml)
 
@@ -260,6 +261,7 @@ def _parser() -> ArgumentParser:
     install_parser.add_argument("-o", "--owner")
     install_parser.add_argument("-r", "--repo")
     install_parser.add_argument("-t", "--tag")
+    install_parser.add_argument("--venv", help="virtual environment root for Python wheel installs")
     shortcut_group = install_parser.add_mutually_exclusive_group()
     shortcut_group.add_argument("-s", "--shortcut", action="append")
     shortcut_group.add_argument("--no-shortcuts", action="store_true")

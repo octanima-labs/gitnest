@@ -20,6 +20,7 @@ INSTALL_WINDOWS_EXECUTABLE = "windows_executable"
 INSTALL_WINDOWS_INSTALLER = "windows_installer"
 INSTALL_APPIMAGE = "appimage"
 INSTALL_APP_BUNDLE = "app_bundle"
+INSTALL_PYTHON_WHEEL = "python_wheel"
 INSTALLER_NAME_MARKERS = ("setup", "installer", "install")
 WINDOWS_EXECUTABLE_SUFFIXES = {".exe", ".bat", ".cmd", ".ps1"}
 
@@ -192,6 +193,11 @@ def _run_installer(command: list[str]) -> tuple[int, int]:
     return process.pid, process.wait()
 
 
+def _run_process(command: list[str]) -> tuple[int, int]:
+    process = subprocess.Popen(command)
+    return process.pid, process.wait()
+
+
 def _registry_string(key: Any, name: str, registry: Any) -> str | None:
     try:
         value, _value_type = registry.QueryValueEx(key, name)
@@ -268,6 +274,21 @@ def _resolve_expected_paths(
 
 def _verified_expected_paths(expected_paths: Sequence[Path]) -> tuple[Path, ...]:
     return tuple(path for path in expected_paths if path.exists())
+
+
+def _venv_python(venv: str | Path | None) -> Path:
+    if venv is None:
+        raise ValueError("--venv is required when installing Python wheel files")
+    venv_path = Path(venv).expanduser()
+    if not venv_path.is_dir() or not (venv_path / "pyvenv.cfg").is_file():
+        raise ValueError(f"Virtual environment root must contain pyvenv.cfg: {venv_path}")
+    if sys.platform == "win32":
+        python = venv_path / "Scripts" / "python.exe"
+    else:
+        python = venv_path / "bin" / "python"
+    if not python.is_file():
+        raise ValueError(f"Virtual environment Python executable does not exist: {python}")
+    return python
 
 
 def _safe_member_path(name: str) -> PurePosixPath:
@@ -692,6 +713,7 @@ def install(
     shortcuts: Sequence[tuple[str, str]] | None = None,
     no_shortcuts: bool = False,
     expected_paths: Sequence[str | Path] | None = None,
+    venv: str | Path | None = None,
 ) -> InstallInfo:
     path = _install_path(source)
     _install_destination(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
@@ -716,6 +738,16 @@ def install(
             tag=tag,
             shortcuts=shortcuts,
             no_shortcuts=no_shortcuts,
+        )
+    if _check_file_ext(path, ".whl"):
+        return install_wheel(
+            path,
+            keep_source=keep_source,
+            untrusted=untrusted,
+            owner=owner,
+            repo=repo,
+            tag=tag,
+            venv=venv,
         )
     if _check_file_ext(path, [".exe", ".msi"]):
         return install_windows(
@@ -866,6 +898,53 @@ def install_zip(
         shortcut_paths=shortcut_paths,
         keep_source=keep_source,
         source_removed=source_removed,
+    )
+
+
+def install_wheel(
+    path: str | Path,
+    *,
+    keep_source: bool = False,
+    untrusted: bool = False,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+    venv: str | Path | None = None,
+) -> InstallInfo:
+    source_path = Path(path).expanduser()
+    context = _install_context(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    python = _venv_python(venv)
+    command = [str(python), "-m", "pip", "install", str(source_path)]
+
+    try:
+        process_id, exit_code = _run_process(command)
+    except OSError as exc:
+        return InstallInfo(
+            source_path=source_path,
+            destination=context.destination,
+            extracted_paths=(),
+            kind=INSTALL_PYTHON_WHEEL,
+            notes=(f"Wheel installer could not be started: {exc}",),
+            keep_source=keep_source,
+        )
+
+    source_removed = False
+    if exit_code == 0:
+        source_removed = _delete_source(source_path, keep_source=keep_source)
+        notes = (f"Wheel installed with {python}.",)
+    else:
+        notes = (f"Wheel install exited with code {exit_code}; source was kept.",)
+
+    return InstallInfo(
+        source_path=source_path,
+        destination=context.destination,
+        extracted_paths=(),
+        kind=INSTALL_PYTHON_WHEEL,
+        notes=notes,
+        keep_source=keep_source,
+        source_removed=source_removed,
+        process_id=process_id,
+        exit_code=exit_code,
     )
 
 

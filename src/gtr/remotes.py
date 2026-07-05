@@ -27,6 +27,7 @@ EXTENSION_CONTENT_TYPES = {
     ".tar.gz": {"application/gzip", "application/x-gzip", "application/x-gtar"},
     ".tgz": {"application/gzip", "application/x-gzip", "application/x-gtar"},
     ".zip": {"application/zip", "application/x-zip-compressed"},
+    ".whl": {"application/x-wheel+zip", "application/vnd.python-wheel"},
 }
 RESERVED_CONFIG_KEYS = {"APP_DIR", GITHUB, GITLAB, GITEA}
 

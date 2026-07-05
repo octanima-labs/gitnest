@@ -477,6 +477,66 @@ def test_download_asset_matches_asset_by_suffix_when_content_type_does_not_match
 
 
 @responses.activate
+def test_download_wheel_asset_matches_by_content_type(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    payload = _release_payload()
+    payload["assets"] = [
+        {
+            "id": 12,
+            "name": "tool-any-name",
+            "size": 10,
+            "browser_download_url": "https://example.test/tool-any-name",
+            "content_type": "application/x-wheel+zip",
+            "created_at": "2026-07-03T00:00:00Z",
+            "updated_at": "2026-07-04T00:00:00Z",
+        }
+    ]
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/latest",
+        json=payload,
+        status=200,
+    )
+    responses.get("https://example.test/tool-any-name", body=b"wheel-data", status=200)
+
+    result = Github(owner="apple", repo="swift-protobuf").download_asset(None, ".whl")
+
+    assert result.path == tmp_path / "apple" / "swift-protobuf" / "v1.0.0" / "tool-any-name"
+    assert result.path.read_bytes() == b"wheel-data"
+    assert result.source == "asset"
+    assert result.asset is not None
+    assert result.asset.name == "tool-any-name"
+
+
+@responses.activate
+def test_download_wheel_asset_matches_by_suffix(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    payload = _release_payload()
+    payload["assets"] = [
+        {
+            "id": 13,
+            "name": "tool-1.0.0-py3-none-any.whl",
+            "size": 10,
+            "browser_download_url": "https://example.test/tool.whl",
+            "content_type": "application/octet-stream",
+            "created_at": "2026-07-03T00:00:00Z",
+            "updated_at": "2026-07-04T00:00:00Z",
+        }
+    ]
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/latest",
+        json=payload,
+        status=200,
+    )
+    responses.get("https://example.test/tool.whl", body=b"wheel-data", status=200)
+
+    result = Github(owner="apple", repo="swift-protobuf").download_asset(None, ".whl")
+
+    assert result.path == tmp_path / "apple" / "swift-protobuf" / "v1.0.0" / "tool-1.0.0-py3-none-any.whl"
+    assert result.path.read_bytes() == b"wheel-data"
+    assert result.source == "asset"
+
+
+@responses.activate
 def test_download_asset_falls_back_to_source_archive(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     payload = _release_payload()
@@ -595,3 +655,18 @@ def test_download_asset_raises_when_no_asset_or_archive_matches(monkeypatch, tmp
 
     with pytest.raises(ValueError, match="No release asset matches"):
         Github(owner="apple", repo="swift-protobuf").download_asset(None, ".exe")
+
+
+@responses.activate
+def test_download_wheel_raises_when_no_asset_matches(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    payload = _release_payload()
+    payload["assets"] = []
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/latest",
+        json=payload,
+        status=200,
+    )
+
+    with pytest.raises(ValueError, match="No release asset matches"):
+        Github(owner="apple", repo="swift-protobuf").download_asset(None, ".whl")
