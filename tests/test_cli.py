@@ -7,7 +7,7 @@ import yaml
 
 from gtr import __main__ as cli
 from gtr.remotes import AssetInfo, CommitInfo, DownloadInfo, Github, ReleaseInfo, TagInfo
-from gtr.utils import InstallInfo
+from gtr.utils import EnsurePathInfo, InstallInfo
 
 
 def _release() -> ReleaseInfo:
@@ -314,3 +314,40 @@ def test_install_command_requires_context_with_untrusted() -> None:
 def test_install_command_rejects_context_without_untrusted() -> None:
     with pytest.raises(ValueError, match="can only be used with --untrusted"):
         cli.main(["install", "--owner", "apple", "tool.zip"])
+
+
+def test_ensurepath_command_prints_human_output(monkeypatch, capsys, tmp_path) -> None:
+    info = EnsurePathInfo(
+        target_path=tmp_path / "apps" / "bin",
+        changed=True,
+        already_configured=False,
+        method="shell_file",
+        modified_path=tmp_path / "home" / ".bashrc",
+    )
+    monkeypatch.setattr(cli, "ensure_path", lambda: info)
+
+    cli.main(["ensurepath"])
+
+    assert capsys.readouterr().out == f"Added {info.target_path} to PATH via {info.modified_path}\n"
+
+
+def test_ensurepath_command_prints_yaml_output(monkeypatch, capsys, tmp_path) -> None:
+    info = EnsurePathInfo(
+        target_path=tmp_path / "apps" / "bin",
+        changed=False,
+        already_configured=True,
+        method="environment",
+    )
+    monkeypatch.setattr(cli, "ensure_path", lambda: info)
+
+    cli.main(["ensurepath", "--yaml"])
+
+    assert yaml.safe_load(capsys.readouterr().out) == {
+        "target_path": str(info.target_path),
+        "changed": False,
+        "already_configured": True,
+        "method": "environment",
+        "modified_path": None,
+        "registry_key": None,
+        "notes": [],
+    }

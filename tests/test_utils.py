@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import io
+import sys
 import tarfile
+import types
 import zipfile
 from pathlib import Path
 
@@ -275,6 +277,135 @@ def test_install_rejects_tar_links(monkeypatch, tmp_path) -> None:
 
     with pytest.raises(ValueError, match="Archive links are not supported"):
         install(archive_path)
+
+
+def test_ensure_path_appends_to_detected_bashrc(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    home = tmp_path / "home"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.setenv("PATH", "/usr/bin")
+
+    result = utils.ensure_path()
+
+    target = app_dir / "bin"
+    bashrc = home / ".bashrc"
+    assert result.target_path == target
+    assert result.changed is True
+    assert result.already_configured is False
+    assert result.method == "shell_file"
+    assert result.modified_path == bashrc
+    assert target.is_dir()
+    assert f'export PATH="$PATH":{target}' in bashrc.read_text()
+
+
+def test_ensure_path_skips_when_already_in_runtime_path(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    home = tmp_path / "home"
+    target = app_dir / "bin"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.setenv("PATH", f"/usr/bin:{target}")
+
+    result = utils.ensure_path()
+
+    assert result.changed is False
+    assert result.already_configured is True
+    assert result.method == "environment"
+    assert not (home / ".bashrc").exists()
+
+
+def test_ensure_path_skips_when_detected_shell_file_already_contains_path(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    app_dir = tmp_path / "apps"
+    home = tmp_path / "home"
+    target = app_dir / "bin"
+    zshrc = home / ".zshrc"
+    zshrc.parent.mkdir(parents=True)
+    zshrc.write_text(f"export PATH=\"$PATH\":{target}\n")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setattr(utils.sys, "platform", "darwin")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SHELL", "/bin/zsh")
+    monkeypatch.setenv("PATH", "/usr/bin")
+
+    result = utils.ensure_path()
+
+    assert result.changed is False
+    assert result.already_configured is True
+    assert result.method == "shell_file"
+    assert zshrc.read_text().count(str(target)) == 1
+
+
+def test_ensure_path_updates_windows_user_path_registry(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setattr(utils.sys, "platform", "win32")
+    monkeypatch.setenv("PATH", r"C:\Windows")
+
+    class Key:
+        def __enter__(self) -> Key:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+            return None
+
+    registry_data = {"Path": r"C:\Windows"}
+
+    def query_value_ex(key: Key, name: str) -> tuple[str, int]:
+        try:
+            return registry_data[name], 1
+        except KeyError as exc:
+            raise OSError from exc
+
+    def set_value_ex(key: Key, name: str, reserved: int, value_type: int, value: str) -> None:
+        registry_data[name] = value
+        registry_data["value_type"] = str(value_type)
+
+    fake_winreg = types.SimpleNamespace(
+        HKEY_CURRENT_USER=object(),
+        REG_EXPAND_SZ=2,
+        REG_SZ=1,
+        CreateKey=lambda root, path: Key(),
+        QueryValueEx=query_value_ex,
+        SetValueEx=set_value_ex,
+    )
+    monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
+
+    result = utils.ensure_path()
+
+    assert result.changed is True
+    assert result.method == "windows_registry"
+    assert result.registry_key == r"HKEY_CURRENT_USER\Environment\Path"
+    assert registry_data["Path"] == f"C:\\Windows;{app_dir / 'bin'}"
+    assert registry_data["value_type"] == "1"
+
+
+def test_ensure_path_uses_powershell_profile_when_windows_registry_fails(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    app_dir = tmp_path / "apps"
+    home = tmp_path / "home"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setattr(utils.sys, "platform", "win32")
+    monkeypatch.setenv("PATH", r"C:\Windows")
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delitem(sys.modules, "winreg", raising=False)
+
+    result = utils.ensure_path()
+
+    profile = home / "Documents" / "WindowsPowerShell" / "Microsoft.PowerShell_profile.ps1"
+    assert result.changed is True
+    assert result.method == "powershell_profile"
+    assert result.modified_path == profile
+    assert str(app_dir / "bin") in profile.read_text()
 
 
 class _Process:

@@ -10,7 +10,7 @@ from typing import Any
 import yaml
 
 from .remotes import CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, TagInfo
-from .utils import InstallInfo, install
+from .utils import EnsurePathInfo, InstallInfo, ensure_path, install
 
 
 def _model(value: Any) -> Any:
@@ -71,6 +71,17 @@ def _print_install(info: InstallInfo, *, yaml_output: bool) -> None:
         f"Installed {info.source_path.name} as {info.kind} into {info.destination} "
         f"source_removed={info.source_removed}{process}"
     )
+
+
+def _print_ensure_path(info: EnsurePathInfo, *, yaml_output: bool) -> None:
+    if yaml_output:
+        _print_yaml(info)
+        return
+    if info.changed:
+        target = info.modified_path or info.registry_key or info.method
+        print(f"Added {info.target_path} to PATH via {target}")
+    else:
+        print(f"PATH already includes {info.target_path} via {info.method}")
 
 
 def _write_commit_csv(path: Path, commits: Sequence[CommitInfo]) -> None:
@@ -156,6 +167,10 @@ def _install(args: Namespace) -> None:
     _print_install(info, yaml_output=args.yaml)
 
 
+def _ensure_path(args: Namespace) -> None:
+    _print_ensure_path(ensure_path(), yaml_output=args.yaml)
+
+
 def _add_repo_args(parser: ArgumentParser) -> None:
     parser.add_argument("--owner", required=True)
     parser.add_argument("--repo", required=True)
@@ -221,6 +236,10 @@ def _parser() -> ArgumentParser:
     shortcut_group.add_argument("--no-shortcuts", action="store_true")
     install_parser.add_argument("path")
     install_parser.set_defaults(func=_install)
+
+    ensurepath = subparsers.add_parser("ensurepath")
+    ensurepath.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
+    ensurepath.set_defaults(func=_ensure_path)
 
     return parser
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import tarfile
 import zipfile
 from collections.abc import Iterable, Sequence
@@ -40,6 +41,17 @@ class InstallInfo:
     success_verified: bool = False
     verified_paths: tuple[Path, ...] = ()
     installed_programs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class EnsurePathInfo:
+    target_path: Path
+    changed: bool
+    already_configured: bool
+    method: str
+    modified_path: Path | None = None
+    registry_key: str | None = None
+    notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -504,6 +516,169 @@ def _create_launchers(
         links.append(_create_bin_link(launcher_name, target))
         shortcut_paths.append(_create_shortcut(launcher_name, target))
     return tuple(executable_paths), tuple(links), tuple(shortcut_paths)
+
+
+def _path_separator() -> str:
+    return ";" if sys.platform == "win32" else ":"
+
+
+def _path_entries(value: str) -> set[str]:
+    return {entry for entry in value.split(_path_separator()) if entry}
+
+
+def _path_contains(value: str, target: Path) -> bool:
+    return str(target) in _path_entries(value)
+
+
+def _file_contains_path(path: Path, target: Path) -> bool:
+    try:
+        return str(target) in path.read_text()
+    except FileNotFoundError:
+        return False
+
+
+def _append_text_once(path: Path, target: Path, text: str) -> bool:
+    if _file_contains_path(path, target):
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = "\n" if path.exists() and path.stat().st_size else ""
+    with path.open("a") as file_obj:
+        file_obj.write(f"{prefix}{text}")
+    return True
+
+
+def _posix_shell_path() -> Path:
+    shell = Path(os.environ.get("SHELL", "")).name.lower()
+    if shell == "bash":
+        return Path.home() / ".bashrc"
+    if shell == "zsh":
+        return Path.home() / ".zshrc"
+    return Path.home() / ".profile"
+
+
+def _ensure_posix_path(target: Path) -> EnsurePathInfo:
+    if _path_contains(os.environ.get("PATH", ""), target):
+        return EnsurePathInfo(
+            target_path=target,
+            changed=False,
+            already_configured=True,
+            method="environment",
+            notes=("APP_DIR/bin is already present in PATH.",),
+        )
+
+    shell_path = _posix_shell_path()
+    line = f"# Added by gtr ensurepath\nexport PATH=\"$PATH\":{shlex.quote(str(target))}\n"
+    changed = _append_text_once(shell_path, target, line)
+    return EnsurePathInfo(
+        target_path=target,
+        changed=changed,
+        already_configured=not changed,
+        method="shell_file",
+        modified_path=shell_path,
+        notes=(
+            "APP_DIR/bin was added to the detected shell startup file. Restart the shell or source the file.",
+        )
+        if changed
+        else ("APP_DIR/bin is already present in the detected shell startup file.",),
+    )
+
+
+def _powershell_profile_path() -> Path:
+    home = Path(os.environ.get("USERPROFILE") or os.environ.get("HOME") or str(Path.home()))
+    return home / "Documents" / "WindowsPowerShell" / "Microsoft.PowerShell_profile.ps1"
+
+
+def _powershell_path_line(target: Path) -> str:
+    escaped = str(target).replace("'", "''")
+    return (
+        "# Added by gtr ensurepath\n"
+        f"if (($env:Path -split ';') -notcontains '{escaped}') "
+        f"{{ $env:Path = \"$env:Path;{escaped}\" }}\n"
+    )
+
+
+def _ensure_powershell_path(target: Path, registry_error: OSError | ImportError | None) -> EnsurePathInfo:
+    profile_path = _powershell_profile_path()
+    changed = _append_text_once(profile_path, target, _powershell_path_line(target))
+    notes: tuple[str, ...]
+    if changed:
+        if registry_error is None:
+            notes = ("APP_DIR/bin was added to the PowerShell profile.",)
+        else:
+            notes = (
+                f"Windows user PATH registry update failed: {registry_error}",
+                "APP_DIR/bin was added to the PowerShell profile instead.",
+            )
+    else:
+        notes = ("APP_DIR/bin is already present in the PowerShell profile.",)
+    return EnsurePathInfo(
+        target_path=target,
+        changed=changed,
+        already_configured=not changed,
+        method="powershell_profile",
+        modified_path=profile_path,
+        notes=notes,
+    )
+
+
+def _ensure_windows_registry_path(target: Path) -> EnsurePathInfo:
+    try:
+        import winreg as winreg_module
+    except ImportError as exc:
+        return _ensure_powershell_path(target, exc)
+    winreg: Any = winreg_module
+
+    registry_path = r"Environment"
+    registry_key = r"HKEY_CURRENT_USER\Environment\Path"
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, registry_path) as key:
+            try:
+                current_path, _value_type = winreg.QueryValueEx(key, "Path")
+            except OSError:
+                current_path = ""
+            if not isinstance(current_path, str):
+                current_path = ""
+            if _path_contains(current_path, target):
+                return EnsurePathInfo(
+                    target_path=target,
+                    changed=False,
+                    already_configured=True,
+                    method="windows_registry",
+                    registry_key=registry_key,
+                    notes=("APP_DIR/bin is already present in the Windows user PATH.",),
+                )
+            separator = _path_separator() if current_path else ""
+            new_path = f"{current_path}{separator}{target}"
+            value_type = winreg.REG_EXPAND_SZ if "%" in new_path else winreg.REG_SZ
+            winreg.SetValueEx(key, "Path", 0, value_type, new_path)
+    except OSError as exc:
+        return _ensure_powershell_path(target, exc)
+
+    return EnsurePathInfo(
+        target_path=target,
+        changed=True,
+        already_configured=False,
+        method="windows_registry",
+        registry_key=registry_key,
+        notes=("APP_DIR/bin was added to the Windows user PATH. Restart shells to use it.",),
+    )
+
+
+def ensure_path() -> EnsurePathInfo:
+    """Ensure the configured ``APP_DIR/bin`` launcher directory is on the user PATH."""
+    target = _app_dir() / "bin"
+    target.mkdir(parents=True, exist_ok=True)
+    if _path_contains(os.environ.get("PATH", ""), target):
+        return EnsurePathInfo(
+            target_path=target,
+            changed=False,
+            already_configured=True,
+            method="environment",
+            notes=("APP_DIR/bin is already present in PATH.",),
+        )
+    if sys.platform == "win32":
+        return _ensure_windows_registry_path(target)
+    return _ensure_posix_path(target)
 
 
 def install(
