@@ -40,6 +40,12 @@ def _zip_archive(path: Path, files: dict[str, bytes]) -> None:
             archive.writestr(name, content)
 
 
+def _downloaded_path(app_dir: Path, filename: str) -> Path:
+    path = app_dir / "apple" / "swift-protobuf" / "v1.0.0" / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def _download_info(path: Path) -> DownloadInfo:
     release = ReleaseInfo(
         id=1,
@@ -66,7 +72,8 @@ def _download_info(path: Path) -> DownloadInfo:
 
 def test_install_tar_strips_single_root_and_cleans_up(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
-    archive_path = tmp_path / "tool.tar.gz"
+    archive_path = _downloaded_path(app_dir, "tool.tar.gz")
+    destination = archive_path.parent
     _tar_archive(archive_path, {"tool/bin/run": b"run", "tool/README.md": b"docs"})
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
@@ -74,38 +81,84 @@ def test_install_tar_strips_single_root_and_cleans_up(monkeypatch, tmp_path) -> 
 
     assert result == InstallInfo(
         source_path=archive_path,
-        destination=app_dir,
-        extracted_paths=(app_dir / "bin", app_dir / "bin" / "run", app_dir / "README.md"),
+        destination=destination,
+        extracted_paths=(destination / "bin", destination / "bin" / "run", destination / "README.md"),
         kind="archive",
         source_removed=True,
     )
     assert not archive_path.exists()
-    assert (app_dir / "bin" / "run").read_bytes() == b"run"
-    assert (app_dir / "README.md").read_bytes() == b"docs"
+    assert (destination / "bin" / "run").read_bytes() == b"run"
+    assert (destination / "README.md").read_bytes() == b"docs"
 
 
 def test_install_zip_accepts_download_info_and_can_keep_source(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
-    archive_path = tmp_path / "tool.zip"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    destination = archive_path.parent
     _zip_archive(archive_path, {"tool/bin/run": b"run"})
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     result = install(_download_info(archive_path), keep_source=True)
 
     assert result.source_path == archive_path
-    assert result.destination == app_dir
-    assert result.extracted_paths == (app_dir / "bin" / "run",)
+    assert result.destination == destination
+    assert result.extracted_paths == (destination / "bin" / "run",)
     assert result.keep_source is True
     assert result.source_removed is False
     assert archive_path.exists()
-    assert (app_dir / "bin" / "run").read_bytes() == b"run"
+    assert (destination / "bin" / "run").read_bytes() == b"run"
+
+
+def test_install_untrusted_zip_uses_provided_repo_context(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = tmp_path / "tool.zip"
+    _zip_archive(archive_path, {"tool/bin/run": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(archive_path, untrusted=True, owner="apple", repo="swift-protobuf", tag="v1.0.0")
+
+    destination = app_dir / "apple" / "swift-protobuf" / "v1.0.0"
+    assert result.source_path == archive_path
+    assert result.destination == destination
+    assert result.extracted_paths == (destination / "bin" / "run",)
+    assert result.source_removed is True
+    assert not archive_path.exists()
+    assert (destination / "bin" / "run").read_bytes() == b"run"
+
+
+def test_install_untrusted_replaces_slashes_in_tag_directory(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = tmp_path / "tool.zip"
+    _zip_archive(archive_path, {"tool/bin/run": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(
+        archive_path,
+        untrusted=True,
+        owner="apple",
+        repo="swift-protobuf",
+        tag="release/v1.0.0",
+    )
+
+    assert result.destination == app_dir / "apple" / "swift-protobuf" / "release-v1.0.0"
+
+
+def test_install_untrusted_requires_repo_context(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = tmp_path / "tool.zip"
+    _zip_archive(archive_path, {"tool/bin/run": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(ValueError, match="owner, repo, and tag are required"):
+        install(archive_path, untrusted=True, owner="apple", repo="swift-protobuf")
 
 
 def test_install_fails_if_target_exists(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
-    archive_path = tmp_path / "tool.zip"
-    (app_dir / "bin").mkdir(parents=True)
-    (app_dir / "bin" / "run").write_bytes(b"existing")
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    destination = archive_path.parent
+    (destination / "bin").mkdir(parents=True)
+    (destination / "bin" / "run").write_bytes(b"existing")
     _zip_archive(archive_path, {"tool/bin/run": b"new"})
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
@@ -113,12 +166,12 @@ def test_install_fails_if_target_exists(monkeypatch, tmp_path) -> None:
         install(archive_path)
 
     assert archive_path.exists()
-    assert (app_dir / "bin" / "run").read_bytes() == b"existing"
+    assert (destination / "bin" / "run").read_bytes() == b"existing"
 
 
 def test_install_rejects_zip_path_traversal(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
-    archive_path = tmp_path / "evil.zip"
+    archive_path = _downloaded_path(app_dir, "evil.zip")
     _zip_archive(archive_path, {"../evil.txt": b"evil"})
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
@@ -131,7 +184,7 @@ def test_install_rejects_zip_path_traversal(monkeypatch, tmp_path) -> None:
 
 def test_install_rejects_tar_links(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
-    archive_path = tmp_path / "evil.tar"
+    archive_path = _downloaded_path(app_dir, "evil.tar")
     with tarfile.open(archive_path, "w") as archive:
         info = tarfile.TarInfo("tool/link")
         info.type = tarfile.SYMTYPE
@@ -153,7 +206,8 @@ class _Process:
 
 
 def test_install_msi_executes_on_windows_and_deletes_on_success(monkeypatch, tmp_path) -> None:
-    path = tmp_path / "tool.msi"
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool.msi")
     path.write_bytes(b"msi")
     called: dict[str, object] = {}
 
@@ -163,6 +217,7 @@ def test_install_msi_executes_on_windows_and_deletes_on_success(monkeypatch, tmp
 
     monkeypatch.setattr(utils.sys, "platform", "win32")
     monkeypatch.setattr(utils.subprocess, "Popen", popen)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     result = install(path)
 
@@ -174,16 +229,19 @@ def test_install_msi_executes_on_windows_and_deletes_on_success(monkeypatch, tmp
     assert not path.exists()
 
 
-def test_install_msi_raises_on_non_windows(tmp_path) -> None:
-    path = tmp_path / "tool.msi"
+def test_install_msi_raises_on_non_windows(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool.msi")
     path.write_bytes(b"msi")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     with pytest.raises(RuntimeError, match="MSI installers can only be executed on Windows"):
         install(path)
 
 
 def test_install_setup_exe_executes_and_keeps_source_on_nonzero_exit(monkeypatch, tmp_path) -> None:
-    path = tmp_path / "tool-setup.exe"
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool-setup.exe")
     path.write_bytes(b"exe")
     called: dict[str, object] = {}
 
@@ -192,6 +250,7 @@ def test_install_setup_exe_executes_and_keeps_source_on_nonzero_exit(monkeypatch
         return _Process(pid=456, exit_code=1)
 
     monkeypatch.setattr(utils.subprocess, "Popen", popen)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     result = install(path)
 
@@ -204,9 +263,11 @@ def test_install_setup_exe_executes_and_keeps_source_on_nonzero_exit(monkeypatch
 
 
 def test_install_setup_exe_keep_source_prevents_delete_on_success(monkeypatch, tmp_path) -> None:
-    path = tmp_path / "tool-setup.exe"
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool-setup.exe")
     path.write_bytes(b"exe")
     monkeypatch.setattr(utils.subprocess, "Popen", lambda command: _Process(pid=789, exit_code=0))
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     result = install(path, keep_source=True)
 
@@ -217,9 +278,11 @@ def test_install_setup_exe_keep_source_prevents_delete_on_success(monkeypatch, t
     assert path.exists()
 
 
-def test_install_classifies_exe_as_standalone_executable(tmp_path) -> None:
-    path = tmp_path / "tool.exe"
+def test_install_classifies_exe_as_standalone_executable(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool.exe")
     path.write_bytes(b"exe")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     result = install(path)
 
@@ -229,19 +292,53 @@ def test_install_classifies_exe_as_standalone_executable(tmp_path) -> None:
     assert path.exists()
 
 
-def test_install_appimage_moves_to_app_dir_and_marks_executable(monkeypatch, tmp_path) -> None:
+def test_install_untrusted_standalone_exe_moves_to_repo_tag_directory(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = tmp_path / "tool.exe"
+    path.write_bytes(b"exe")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(path, untrusted=True, owner="apple", repo="swift-protobuf", tag="v1.0.0")
+    installed_path = app_dir / "apple" / "swift-protobuf" / "v1.0.0" / "tool.exe"
+
+    assert result.kind == "windows_executable"
+    assert result.destination == installed_path.parent
+    assert result.executable_paths == (installed_path,)
+    assert result.source_removed is True
+    assert not path.exists()
+    assert installed_path.read_bytes() == b"exe"
+
+
+def test_install_appimage_marks_downloaded_file_executable(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "Tool.AppImage")
+    path.write_bytes(b"appimage")
+    path.chmod(0o600)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(path)
+
+    assert result.kind == "appimage"
+    assert result.source_path == path
+    assert result.destination == path.parent
+    assert result.extracted_paths == (path,)
+    assert result.executable_paths == (path,)
+    assert result.source_removed is False
+    assert path.exists()
+    assert path.stat().st_mode & 0o111
+
+
+def test_install_untrusted_appimage_moves_to_repo_tag_directory(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     path = tmp_path / "Tool.AppImage"
     path.write_bytes(b"appimage")
     path.chmod(0o600)
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    result = install(path)
-    installed_path = app_dir / "Tool.AppImage"
+    result = install(path, untrusted=True, owner="apple", repo="swift-protobuf", tag="v1.0.0")
+    installed_path = app_dir / "apple" / "swift-protobuf" / "v1.0.0" / "Tool.AppImage"
 
-    assert result.kind == "appimage"
-    assert result.source_path == path
-    assert result.destination == app_dir
+    assert result.destination == installed_path.parent
     assert result.extracted_paths == (installed_path,)
     assert result.executable_paths == (installed_path,)
     assert result.source_removed is True
@@ -250,52 +347,47 @@ def test_install_appimage_moves_to_app_dir_and_marks_executable(monkeypatch, tmp
     assert installed_path.stat().st_mode & 0o111
 
 
-def test_install_appimage_keeps_file_already_in_app_dir(monkeypatch, tmp_path) -> None:
+def test_install_rejects_outsourced_tools(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = tmp_path / "Tool.AppImage"
+    path.write_bytes(b"tool")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(ValueError, match="Cannot install outsourced tools"):
+        install(path)
+
+
+def test_install_rejects_paths_without_download_layout(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     app_dir.mkdir()
     path = app_dir / "Tool.AppImage"
-    path.write_bytes(b"appimage")
+    path.write_bytes(b"tool")
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    result = install(path)
-
-    assert result.extracted_paths == (path,)
-    assert result.source_removed is False
-    assert path.exists()
-    assert path.stat().st_mode & 0o111
-
-
-def test_install_appimage_fails_if_destination_exists(monkeypatch, tmp_path) -> None:
-    app_dir = tmp_path / "apps"
-    app_dir.mkdir()
-    path = tmp_path / "Tool.AppImage"
-    path.write_bytes(b"new")
-    (app_dir / "Tool.AppImage").write_bytes(b"existing")
-    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
-
-    with pytest.raises(FileExistsError):
+    with pytest.raises(ValueError, match="APP_DIR"):
         install(path)
 
-    assert path.exists()
-    assert (app_dir / "Tool.AppImage").read_bytes() == b"existing"
 
-
-def test_install_app_bundle_classifies_directory(tmp_path) -> None:
-    path = tmp_path / "Tool.app"
+def test_install_app_bundle_classifies_directory(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "Tool.app")
     path.mkdir()
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     result = install(path)
 
     assert result.kind == "app_bundle"
     assert result.source_path == path
-    assert result.destination == tmp_path
+    assert result.destination == path.parent
     assert result.extracted_paths == (path,)
     assert result.source_removed is False
 
 
-def test_install_rejects_unsupported_files(tmp_path) -> None:
-    path = tmp_path / "tool.dmg"
+def test_install_rejects_unsupported_files(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool.dmg")
     path.write_bytes(b"dmg")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     with pytest.raises(ValueError, match="Unsupported install archive"):
         install(path)

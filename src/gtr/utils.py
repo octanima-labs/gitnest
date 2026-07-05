@@ -51,12 +51,55 @@ def _check_file_ext(path: str | Path, ext: str | list[str] | None) -> bool:
 
 def _install_path(source: DownloadInfo | str | Path) -> Path:
     if isinstance(source, DownloadInfo):
-        return source.path
-    return Path(source)
+        return source.path.expanduser()
+    return Path(source).expanduser()
 
 
 def _app_dir() -> Path:
     return Path(str(CONF.get("APP_DIR") or "~/Apps")).expanduser()
+
+
+def _path_segment(value: str, name: str) -> str:
+    if not value or value in {".", ".."} or "/" in value or "\\" in value:
+        raise ValueError(f"Invalid {name} path segment: {value!r}")
+    return value
+
+
+def _tag_path_segment(tag: str) -> str:
+    return _path_segment(tag.replace("/", "-"), "tag")
+
+
+def _untrusted_destination(owner: str | None, repo: str | None, tag: str | None) -> Path:
+    if owner is None or repo is None or tag is None:
+        raise ValueError("owner, repo, and tag are required for untrusted installs")
+    return _app_dir() / _path_segment(owner, "owner") / _path_segment(repo, "repo") / _tag_path_segment(tag)
+
+
+def _install_destination(
+    source_path: Path,
+    *,
+    untrusted: bool = False,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+) -> Path:
+    if untrusted:
+        return _untrusted_destination(owner, repo, tag)
+    if owner is not None or repo is not None or tag is not None:
+        raise ValueError("owner, repo, and tag can only be used with untrusted installs")
+
+    resolved_app_dir = _app_dir().resolve(strict=False)
+    resolved_source = source_path.resolve(strict=False)
+    if not resolved_source.is_relative_to(resolved_app_dir):
+        raise ValueError(f"Cannot install outsourced tools: {source_path}")
+
+    relative = resolved_source.relative_to(resolved_app_dir)
+    if len(relative.parts) != 4:
+        raise ValueError(
+            "Install source must follow APP_DIR/{owner}/{repo}/{tag}/{filename}: "
+            f"{source_path}"
+        )
+    return source_path.parent
 
 
 def _is_relative_to(path: Path, parent: Path) -> bool:
@@ -133,24 +176,62 @@ def _preflight_targets(destination: Path, members: Iterable[_ArchiveMember]) -> 
     return targets
 
 
-def install(source: DownloadInfo | str | Path, *, keep_source: bool = False) -> InstallInfo:
+def install(
+    source: DownloadInfo | str | Path,
+    *,
+    keep_source: bool = False,
+    untrusted: bool = False,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+) -> InstallInfo:
     path = _install_path(source)
+    _install_destination(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
     if _check_file_ext(path, [".tar", ".tgz", ".tar.gz"]):
-        return install_tar(path, keep_source=keep_source)
+        return install_tar(
+            path,
+            keep_source=keep_source,
+            untrusted=untrusted,
+            owner=owner,
+            repo=repo,
+            tag=tag,
+        )
     if _check_file_ext(path, ".zip"):
-        return install_zip(path, keep_source=keep_source)
+        return install_zip(
+            path,
+            keep_source=keep_source,
+            untrusted=untrusted,
+            owner=owner,
+            repo=repo,
+            tag=tag,
+        )
     if _check_file_ext(path, [".exe", ".msi"]):
-        return install_windows(path, keep_source=keep_source)
+        return install_windows(
+            path,
+            keep_source=keep_source,
+            untrusted=untrusted,
+            owner=owner,
+            repo=repo,
+            tag=tag,
+        )
     if _check_file_ext(path, [".appimage", ".AppImage"]):
-        return install_appimage(path)
+        return install_appimage(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
     if _check_file_ext(path, ".app") and path.is_dir():
-        return install_app_bundle(path)
+        return install_app_bundle(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
     raise ValueError(f"Unsupported install archive: {path.name}")
 
 
-def install_tar(source: DownloadInfo | str | Path, *, keep_source: bool = False) -> InstallInfo:
+def install_tar(
+    source: DownloadInfo | str | Path,
+    *,
+    keep_source: bool = False,
+    untrusted: bool = False,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+) -> InstallInfo:
     path = _install_path(source)
-    destination = _app_dir()
+    destination = _install_destination(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
     with tarfile.open(path, "r:*") as archive:
         tar_members = archive.getmembers()
         members: list[_ArchiveMember] = []
@@ -195,9 +276,17 @@ def install_tar(source: DownloadInfo | str | Path, *, keep_source: bool = False)
     )
 
 
-def install_zip(source: DownloadInfo | str | Path, *, keep_source: bool = False) -> InstallInfo:
+def install_zip(
+    source: DownloadInfo | str | Path,
+    *,
+    keep_source: bool = False,
+    untrusted: bool = False,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+) -> InstallInfo:
     path = _install_path(source)
-    destination = _app_dir()
+    destination = _install_destination(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
     with zipfile.ZipFile(path) as archive:
         zip_members = archive.infolist()
         members = [
@@ -233,18 +322,37 @@ def install_zip(source: DownloadInfo | str | Path, *, keep_source: bool = False)
     )
 
 
-def install_windows(path: str | Path, *, keep_source: bool = False) -> InstallInfo:
-    source_path = Path(path)
+def install_windows(
+    path: str | Path,
+    *,
+    keep_source: bool = False,
+    untrusted: bool = False,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+) -> InstallInfo:
+    source_path = Path(path).expanduser()
+    destination = _install_destination(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
     kind = _windows_kind(source_path)
     if kind == INSTALL_WINDOWS_EXECUTABLE:
+        executable_path = source_path
+        source_removed = False
+        if not _is_relative_to(source_path, destination):
+            destination.mkdir(parents=True, exist_ok=True)
+            executable_path = destination / _path_segment(source_path.name, "filename")
+            if executable_path.exists():
+                raise FileExistsError(executable_path)
+            move(str(source_path), str(executable_path))
+            source_removed = True
         return InstallInfo(
             source_path=source_path,
-            destination=source_path.parent,
+            destination=destination,
             extracted_paths=(),
             kind=kind,
-            executable_paths=(source_path,),
+            executable_paths=(executable_path,),
             notes=("Windows executable classified only; no PATH changes were made.",),
             keep_source=keep_source,
+            source_removed=source_removed,
         )
 
     if source_path.name.lower().endswith(".msi"):
@@ -259,7 +367,7 @@ def install_windows(path: str | Path, *, keep_source: bool = False) -> InstallIn
     except OSError as exc:
         return InstallInfo(
             source_path=source_path,
-            destination=source_path.parent,
+            destination=destination,
             extracted_paths=(),
             kind=kind,
             notes=(f"Installer could not be started: {exc}",),
@@ -276,7 +384,7 @@ def install_windows(path: str | Path, *, keep_source: bool = False) -> InstallIn
 
     return InstallInfo(
         source_path=source_path,
-        destination=source_path.parent,
+        destination=destination,
         extracted_paths=(),
         kind=kind,
         notes=notes,
@@ -287,14 +395,21 @@ def install_windows(path: str | Path, *, keep_source: bool = False) -> InstallIn
     )
 
 
-def install_appimage(path: str | Path) -> InstallInfo:
-    source_path = Path(path)
-    destination = _app_dir()
+def install_appimage(
+    path: str | Path,
+    *,
+    untrusted: bool = False,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+) -> InstallInfo:
+    source_path = Path(path).expanduser()
+    destination = _install_destination(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
     destination.mkdir(parents=True, exist_ok=True)
     if _is_relative_to(source_path, destination):
         installed_path = source_path
     else:
-        installed_path = destination / source_path.name
+        installed_path = destination / _path_segment(source_path.name, "filename")
         if installed_path.exists():
             raise FileExistsError(installed_path)
         move(str(source_path), str(installed_path))
@@ -311,13 +426,21 @@ def install_appimage(path: str | Path) -> InstallInfo:
     )
 
 
-def install_app_bundle(path: str | Path) -> InstallInfo:
-    source_path = Path(path)
+def install_app_bundle(
+    path: str | Path,
+    *,
+    untrusted: bool = False,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+) -> InstallInfo:
+    source_path = Path(path).expanduser()
+    destination = _install_destination(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
     if not source_path.is_dir():
         raise ValueError(f"App bundle must be a directory: {source_path}")
     return InstallInfo(
         source_path=source_path,
-        destination=source_path.parent,
+        destination=destination,
         extracted_paths=(source_path,),
         kind=INSTALL_APP_BUNDLE,
         notes=("App bundle classified only; no copy or shortcut was created.",),

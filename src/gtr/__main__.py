@@ -127,7 +127,21 @@ def _download(args: Namespace) -> None:
 
 
 def _install(args: Namespace) -> None:
-    info = install(args.path, keep_source=args.keep_source)
+    has_context = args.owner is not None or args.repo is not None or args.tag is not None
+    if args.untrusted:
+        if args.owner is None or args.repo is None or args.tag is None:
+            raise ValueError("--owner, --repo, and --tag must be provided with --untrusted")
+    elif has_context:
+        raise ValueError("--owner, --repo, and --tag can only be used with --untrusted")
+
+    info = install(
+        args.path,
+        keep_source=args.keep_source,
+        untrusted=args.untrusted,
+        owner=args.owner,
+        repo=args.repo,
+        tag=args.tag,
+    )
     _print_install(info, yaml_output=args.yaml)
 
 
@@ -187,6 +201,10 @@ def _parser() -> ArgumentParser:
     install_parser = subparsers.add_parser("install")
     install_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     install_parser.add_argument("-k", "--keep-source", action="store_true")
+    install_parser.add_argument("-u", "--untrusted", action="store_true")
+    install_parser.add_argument("-o", "--owner")
+    install_parser.add_argument("-r", "--repo")
+    install_parser.add_argument("-t", "--tag")
     install_parser.add_argument("path")
     install_parser.set_defaults(func=_install)
 

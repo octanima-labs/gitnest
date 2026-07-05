@@ -434,7 +434,7 @@ def test_download_asset_prefers_release_asset_by_content_type(monkeypatch, tmp_p
     result = Github(owner="apple", repo="swift-protobuf").download_asset(None, ".tar.gz")
 
     assert isinstance(result, DownloadInfo)
-    assert result.path == tmp_path / "tool-linux"
+    assert result.path == tmp_path / "apple" / "swift-protobuf" / "v1.0.0" / "tool-linux"
     assert result.path.read_bytes() == b"asset-data"
     assert result.source == "asset"
     assert result.source_url == "https://example.test/tool-linux"
@@ -469,7 +469,7 @@ def test_download_asset_matches_asset_by_suffix_when_content_type_does_not_match
 
     result = Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", "zip")
 
-    assert result.path == tmp_path / "tool.zip"
+    assert result.path == tmp_path / "apple" / "swift-protobuf" / "v1.0.0" / "tool.zip"
     assert result.path.read_bytes() == b"zip-data"
     assert result.source == "asset"
     assert result.asset is not None
@@ -494,11 +494,41 @@ def test_download_asset_falls_back_to_source_archive(monkeypatch, tmp_path) -> N
 
     result = Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", ".zip")
 
-    assert result.path == tmp_path / "v1.0.0.zip"
+    assert result.path == tmp_path / "apple" / "swift-protobuf" / "v1.0.0" / "v1.0.0.zip"
     assert result.path.read_bytes() == b"archive-data"
     assert result.source == "archive"
     assert result.source_url == "https://github.com/apple/swift-protobuf/archive/refs/tags/v1.0.0.zip"
     assert result.asset is None
+
+
+@responses.activate
+def test_download_asset_replaces_slashes_in_tag_directory(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    payload = _release_payload()
+    payload["tag_name"] = "release/v1.0.0"
+    payload["assets"] = [
+        {
+            "id": 9,
+            "name": "tool.zip",
+            "size": 8,
+            "browser_download_url": "https://example.test/tool.zip",
+            "content_type": "application/zip",
+            "created_at": "2026-07-03T00:00:00Z",
+            "updated_at": "2026-07-04T00:00:00Z",
+        }
+    ]
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/tags/release/v1.0.0",
+        json=payload,
+        status=200,
+    )
+    responses.get("https://example.test/tool.zip", body=b"zip-data", status=200)
+
+    result = Github(owner="apple", repo="swift-protobuf").download_asset("release/v1.0.0", ".zip")
+
+    assert result.path == tmp_path / "apple" / "swift-protobuf" / "release-v1.0.0" / "tool.zip"
+    assert result.path.read_bytes() == b"zip-data"
+    assert result.tag_name == "release/v1.0.0"
 
 
 @responses.activate
@@ -539,7 +569,9 @@ def test_download_asset_raises_when_multiple_assets_match(monkeypatch, tmp_path)
 def test_download_asset_fails_if_destination_exists(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     payload = _release_payload()
-    (tmp_path / "tool.tar.gz").write_bytes(b"existing")
+    destination = tmp_path / "apple" / "swift-protobuf" / "v1.0.0"
+    destination.mkdir(parents=True)
+    (destination / "tool.tar.gz").write_bytes(b"existing")
     responses.get(
         "https://api.github.com/repos/apple/swift-protobuf/releases/latest",
         json=payload,

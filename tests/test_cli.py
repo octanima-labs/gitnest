@@ -109,9 +109,21 @@ def test_download_command_prints_destination(monkeypatch, capsys, tmp_path) -> N
 def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None:
     called: dict[str, object] = {}
 
-    def fake_install(path: str, *, keep_source: bool) -> InstallInfo:
+    def fake_install(
+        path: str,
+        *,
+        keep_source: bool,
+        untrusted: bool,
+        owner: str | None,
+        repo: str | None,
+        tag: str | None,
+    ) -> InstallInfo:
         called["path"] = path
         called["keep_source"] = keep_source
+        called["untrusted"] = untrusted
+        called["owner"] = owner
+        called["repo"] = repo
+        called["tag"] = tag
         return InstallInfo(
             source_path=Path(path),
             destination=tmp_path / "apps",
@@ -125,7 +137,79 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
 
     cli.main(["install", "--keep-source", "tool.zip"])
 
-    assert called == {"path": "tool.zip", "keep_source": True}
+    assert called == {
+        "path": "tool.zip",
+        "keep_source": True,
+        "untrusted": False,
+        "owner": None,
+        "repo": None,
+        "tag": None,
+    }
     assert capsys.readouterr().out == (
         f"Installed tool.zip as archive into {tmp_path / 'apps'} source_removed=False\n"
     )
+
+
+def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_install(
+        path: str,
+        *,
+        keep_source: bool,
+        untrusted: bool,
+        owner: str | None,
+        repo: str | None,
+        tag: str | None,
+    ) -> InstallInfo:
+        called.update(
+            {
+                "path": path,
+                "keep_source": keep_source,
+                "untrusted": untrusted,
+                "owner": owner,
+                "repo": repo,
+                "tag": tag,
+            }
+        )
+        return InstallInfo(
+            source_path=Path(path),
+            destination=tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",
+            extracted_paths=(),
+            kind="archive",
+        )
+
+    monkeypatch.setattr(cli, "install", fake_install)
+
+    cli.main(
+        [
+            "install",
+            "--untrusted",
+            "--owner",
+            "apple",
+            "--repo",
+            "swift-protobuf",
+            "--tag",
+            "v1.0.0",
+            "tool.zip",
+        ]
+    )
+
+    assert called == {
+        "path": "tool.zip",
+        "keep_source": False,
+        "untrusted": True,
+        "owner": "apple",
+        "repo": "swift-protobuf",
+        "tag": "v1.0.0",
+    }
+
+
+def test_install_command_requires_context_with_untrusted() -> None:
+    with pytest.raises(ValueError, match="--owner, --repo, and --tag"):
+        cli.main(["install", "--untrusted", "tool.zip"])
+
+
+def test_install_command_rejects_context_without_untrusted() -> None:
+    with pytest.raises(ValueError, match="can only be used with --untrusted"):
+        cli.main(["install", "--owner", "apple", "tool.zip"])

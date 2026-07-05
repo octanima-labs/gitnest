@@ -313,6 +313,16 @@ class Github(Remote):
         return ext if ext.startswith(".") else f".{ext}"
 
     @staticmethod
+    def _path_segment(value: str, name: str) -> str:
+        if not value or value in {".", ".."} or "/" in value or "\\" in value:
+            raise ValueError(f"Invalid {name} path segment: {value!r}")
+        return value
+
+    @classmethod
+    def _tag_path_segment(cls, tag: str) -> str:
+        return cls._path_segment(tag.replace("/", "-"), "tag")
+
+    @staticmethod
     def _filename_from_url(url: str) -> str:
         filename = Path(unquote(urlsplit(url).path)).name
         if not filename:
@@ -347,13 +357,20 @@ class Github(Remote):
         asset: AssetInfo | None,
         source: str,
     ) -> DownloadInfo:
+        owner, repo = self._repo_path()
         app_dir = Path(str(CONF.get("APP_DIR") or "~/Apps")).expanduser()
-        path = app_dir / filename
+        destination = (
+            app_dir
+            / self._path_segment(owner, "owner")
+            / self._path_segment(repo, "repo")
+            / self._tag_path_segment(release.tag_name)
+        )
+        path = destination / self._path_segment(filename, "filename")
         if path.exists():
             raise FileExistsError(path)
 
         response = self._get(source_url)
-        app_dir.mkdir(parents=True, exist_ok=True)
+        destination.mkdir(parents=True, exist_ok=True)
         path.write_bytes(response.content)
         return DownloadInfo(
             path=path,
