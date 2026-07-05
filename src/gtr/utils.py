@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import os
 import tarfile
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from shutil import move
@@ -18,6 +19,7 @@ INSTALL_WINDOWS_INSTALLER = "windows_installer"
 INSTALL_APPIMAGE = "appimage"
 INSTALL_APP_BUNDLE = "app_bundle"
 INSTALLER_NAME_MARKERS = ("setup", "installer", "install")
+WINDOWS_EXECUTABLE_SUFFIXES = {".exe", ".bat", ".cmd", ".ps1"}
 
 
 @dataclass(frozen=True)
@@ -27,6 +29,8 @@ class InstallInfo:
     extracted_paths: tuple[Path, ...]
     kind: str
     executable_paths: tuple[Path, ...] = ()
+    link_paths: tuple[Path, ...] = ()
+    shortcut_paths: tuple[Path, ...] = ()
     notes: tuple[str, ...] = ()
     keep_source: bool = False
     source_removed: bool = False
@@ -39,6 +43,20 @@ class _ArchiveMember:
     name: str
     path: PurePosixPath
     is_dir: bool
+
+
+@dataclass(frozen=True)
+class _ShortcutSpec:
+    name: str
+    executable: str
+
+
+@dataclass(frozen=True)
+class _InstallContext:
+    destination: Path
+    owner: str
+    repo: str
+    tag: str
 
 
 def _check_file_ext(path: str | Path, ext: str | list[str] | None) -> bool:
@@ -69,22 +87,30 @@ def _tag_path_segment(tag: str) -> str:
     return _path_segment(tag.replace("/", "-"), "tag")
 
 
-def _untrusted_destination(owner: str | None, repo: str | None, tag: str | None) -> Path:
+def _untrusted_context(owner: str | None, repo: str | None, tag: str | None) -> _InstallContext:
     if owner is None or repo is None or tag is None:
         raise ValueError("owner, repo, and tag are required for untrusted installs")
-    return _app_dir() / _path_segment(owner, "owner") / _path_segment(repo, "repo") / _tag_path_segment(tag)
+    owner_dir = _path_segment(owner, "owner")
+    repo_dir = _path_segment(repo, "repo")
+    tag_dir = _tag_path_segment(tag)
+    return _InstallContext(
+        destination=_app_dir() / owner_dir / repo_dir / tag_dir,
+        owner=owner_dir,
+        repo=repo_dir,
+        tag=tag,
+    )
 
 
-def _install_destination(
+def _install_context(
     source_path: Path,
     *,
     untrusted: bool = False,
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-) -> Path:
+) -> _InstallContext:
     if untrusted:
-        return _untrusted_destination(owner, repo, tag)
+        return _untrusted_context(owner, repo, tag)
     if owner is not None or repo is not None or tag is not None:
         raise ValueError("owner, repo, and tag can only be used with untrusted installs")
 
@@ -99,7 +125,30 @@ def _install_destination(
             "Install source must follow APP_DIR/{owner}/{repo}/{tag}/{filename}: "
             f"{source_path}"
         )
-    return source_path.parent
+    owner_part, repo_part, tag_part, _filename = relative.parts
+    return _InstallContext(
+        destination=source_path.parent,
+        owner=owner_part,
+        repo=repo_part,
+        tag=tag_part,
+    )
+
+
+def _install_destination(
+    source_path: Path,
+    *,
+    untrusted: bool = False,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+) -> Path:
+    return _install_context(
+        source_path,
+        untrusted=untrusted,
+        owner=owner,
+        repo=repo,
+        tag=tag,
+    ).destination
 
 
 def _is_relative_to(path: Path, parent: Path) -> bool:
@@ -176,6 +225,205 @@ def _preflight_targets(destination: Path, members: Iterable[_ArchiveMember]) -> 
     return targets
 
 
+def _has_shebang(path: Path) -> bool:
+    try:
+        with path.open("rb") as file_obj:
+            return file_obj.read(2) == b"#!"
+    except OSError:
+        return False
+
+
+def _is_executable_candidate(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    if path.suffix.lower() in WINDOWS_EXECUTABLE_SUFFIXES or path.name.lower().endswith(".appimage"):
+        return True
+    return os.access(path, os.X_OK) or _has_shebang(path)
+
+
+def _detect_executables(paths: Iterable[Path]) -> tuple[Path, ...]:
+    return tuple(path for path in paths if _is_executable_candidate(path))
+
+
+def _resolve_executable(destination: Path, spec: str) -> Path:
+    if "/" in spec or "\\" in spec:
+        relative = _safe_member_path(spec)
+        target = _target_path(destination, relative)
+        if not target.is_file():
+            raise ValueError(f"Executable does not exist: {spec}")
+        return target
+
+    matches = sorted(path for path in destination.rglob(spec) if path.is_file())
+    if not matches:
+        raise ValueError(f"Executable does not exist: {spec}")
+    if len(matches) > 1:
+        raise ValueError(f"Multiple executables match {spec}: {', '.join(str(path) for path in matches)}")
+    return matches[0]
+
+
+def _shortcut_spec(shortcut: tuple[str, str]) -> _ShortcutSpec:
+    name, executable = shortcut
+    if not name or not executable:
+        raise ValueError("Shortcut must use name:PATH with non-empty name and path")
+    return _ShortcutSpec(name=_path_segment(name, "name"), executable=executable)
+
+
+def _resolve_shortcuts(
+    destination: Path,
+    shortcuts: Sequence[tuple[str, str]],
+) -> tuple[tuple[str, Path], ...]:
+    resolved: list[tuple[str, Path]] = []
+    for shortcut in shortcuts:
+        spec = _shortcut_spec(shortcut)
+        resolved.append((spec.name, _resolve_executable(destination, spec.executable)))
+    return tuple(resolved)
+
+
+def _parse_selection(selection: str, candidates: Sequence[Path]) -> tuple[Path, ...]:
+    values = selection.replace(",", " ").split()
+    selected: list[Path] = []
+    for value in values:
+        try:
+            index = int(value)
+        except ValueError as exc:
+            raise ValueError(f"Invalid executable selection: {value}") from exc
+        if index < 1 or index > len(candidates):
+            raise ValueError(f"Executable selection out of range: {index}")
+        selected.append(candidates[index - 1])
+    return tuple(selected)
+
+
+def _select_shortcuts(
+    destination: Path,
+    candidates: Sequence[Path],
+    *,
+    repo: str,
+    shortcuts: Sequence[tuple[str, str]] | None,
+    no_shortcuts: bool,
+) -> tuple[tuple[str, Path], ...]:
+    if shortcuts is not None:
+        return _resolve_shortcuts(destination, shortcuts)
+    if no_shortcuts or not candidates or not sys.stdin.isatty():
+        return ()
+
+    print("Select executables for shortcuts/APP_DIR/bin links:")
+    for index, candidate in enumerate(candidates, start=1):
+        print(f"{index}. {candidate.relative_to(destination)}")
+    selection = input("Selection: ").strip()
+    if not selection:
+        return ()
+    selected = _parse_selection(selection, candidates)
+    names = _launcher_names(repo, selected)
+    return tuple(zip(names, selected, strict=True))
+
+
+def _make_executable(path: Path) -> None:
+    if sys.platform != "win32":
+        path.chmod(path.stat().st_mode | 0o111)
+
+
+def _launcher_names(base_name: str, selected: Sequence[Path]) -> tuple[str, ...]:
+    base = _path_segment(base_name, "name")
+    if len(selected) == 1:
+        return (base,)
+
+    names: list[str] = []
+    counts: dict[str, int] = {}
+    for path in selected:
+        stem = _path_segment(path.stem or path.name, "name")
+        name = f"{base}-{stem}"
+        counts[name] = counts.get(name, 0) + 1
+        if counts[name] > 1:
+            name = f"{name}-{counts[name]}"
+        names.append(name)
+    return tuple(names)
+
+
+def _write_command(path: Path, target: Path, *, windows: bool) -> None:
+    if path.exists():
+        raise FileExistsError(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if windows:
+        path.write_text(f'@echo off\r\n"{target}" %*\r\n')
+        return
+    path.write_text(f'#!/bin/sh\nexec "{target}" "$@"\n')
+    path.chmod(path.stat().st_mode | 0o111)
+
+
+def _create_bin_link(name: str, target: Path) -> Path:
+    bin_dir = _app_dir() / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        link = bin_dir / f"{name}.cmd"
+        _write_command(link, target, windows=True)
+        return link
+
+    link = bin_dir / name
+    if link.exists() or link.is_symlink():
+        raise FileExistsError(link)
+    link.symlink_to(target)
+    return link
+
+
+def _shortcut_path(name: str) -> Path:
+    if sys.platform == "win32":
+        appdata = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+        return appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "GTR" / f"{name}.cmd"
+    if sys.platform == "darwin":
+        return Path.home() / "Applications" / f"{name}.command"
+    return Path.home() / ".local" / "share" / "applications" / f"gtr-{name}.desktop"
+
+
+def _create_shortcut(name: str, target: Path) -> Path:
+    shortcut = _shortcut_path(name)
+    if shortcut.exists():
+        raise FileExistsError(shortcut)
+    shortcut.parent.mkdir(parents=True, exist_ok=True)
+
+    if sys.platform == "win32":
+        _write_command(shortcut, target, windows=True)
+    elif sys.platform == "darwin":
+        _write_command(shortcut, target, windows=False)
+    else:
+        shortcut.write_text(
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            f"Name={name}\n"
+            f"Exec={target}\n"
+            "Terminal=false\n"
+            "Categories=Utility;\n"
+        )
+    return shortcut
+
+
+def _create_launchers(
+    context: _InstallContext,
+    candidates: Sequence[Path],
+    *,
+    shortcuts: Sequence[tuple[str, str]] | None,
+    no_shortcuts: bool,
+) -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]]:
+    selected = _select_shortcuts(
+        context.destination,
+        candidates,
+        repo=context.repo,
+        shortcuts=shortcuts,
+        no_shortcuts=no_shortcuts,
+    )
+    if not selected:
+        return (), (), ()
+
+    executable_paths: list[Path] = []
+    links: list[Path] = []
+    shortcut_paths: list[Path] = []
+    for launcher_name, target in selected:
+        _make_executable(target)
+        executable_paths.append(target)
+        links.append(_create_bin_link(launcher_name, target))
+        shortcut_paths.append(_create_shortcut(launcher_name, target))
+    return tuple(executable_paths), tuple(links), tuple(shortcut_paths)
+
+
 def install(
     source: DownloadInfo | str | Path,
     *,
@@ -184,6 +432,8 @@ def install(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
+    shortcuts: Sequence[tuple[str, str]] | None = None,
+    no_shortcuts: bool = False,
 ) -> InstallInfo:
     path = _install_path(source)
     _install_destination(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
@@ -195,6 +445,8 @@ def install(
             owner=owner,
             repo=repo,
             tag=tag,
+            shortcuts=shortcuts,
+            no_shortcuts=no_shortcuts,
         )
     if _check_file_ext(path, ".zip"):
         return install_zip(
@@ -204,6 +456,8 @@ def install(
             owner=owner,
             repo=repo,
             tag=tag,
+            shortcuts=shortcuts,
+            no_shortcuts=no_shortcuts,
         )
     if _check_file_ext(path, [".exe", ".msi"]):
         return install_windows(
@@ -213,9 +467,19 @@ def install(
             owner=owner,
             repo=repo,
             tag=tag,
+            shortcuts=shortcuts,
+            no_shortcuts=no_shortcuts,
         )
     if _check_file_ext(path, [".appimage", ".AppImage"]):
-        return install_appimage(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+        return install_appimage(
+            path,
+            untrusted=untrusted,
+            owner=owner,
+            repo=repo,
+            tag=tag,
+            shortcuts=shortcuts,
+            no_shortcuts=no_shortcuts,
+        )
     if _check_file_ext(path, ".app") and path.is_dir():
         return install_app_bundle(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
     raise ValueError(f"Unsupported install archive: {path.name}")
@@ -229,9 +493,12 @@ def install_tar(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
+    shortcuts: Sequence[tuple[str, str]] | None = None,
+    no_shortcuts: bool = False,
 ) -> InstallInfo:
     path = _install_path(source)
-    destination = _install_destination(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    context = _install_context(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    destination = context.destination
     with tarfile.open(path, "r:*") as archive:
         tar_members = archive.getmembers()
         members: list[_ArchiveMember] = []
@@ -266,11 +533,20 @@ def install_tar(
             extracted.append(target)
 
     source_removed = _delete_source(path, keep_source=keep_source)
+    executable_paths, link_paths, shortcut_paths = _create_launchers(
+        context,
+        _detect_executables(extracted),
+        shortcuts=shortcuts,
+        no_shortcuts=no_shortcuts,
+    )
     return InstallInfo(
         source_path=path,
         destination=destination,
         extracted_paths=tuple(extracted),
         kind=INSTALL_ARCHIVE,
+        executable_paths=executable_paths,
+        link_paths=link_paths,
+        shortcut_paths=shortcut_paths,
         keep_source=keep_source,
         source_removed=source_removed,
     )
@@ -284,9 +560,12 @@ def install_zip(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
+    shortcuts: Sequence[tuple[str, str]] | None = None,
+    no_shortcuts: bool = False,
 ) -> InstallInfo:
     path = _install_path(source)
-    destination = _install_destination(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    context = _install_context(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    destination = context.destination
     with zipfile.ZipFile(path) as archive:
         zip_members = archive.infolist()
         members = [
@@ -312,11 +591,20 @@ def install_zip(
             extracted.append(target)
 
     source_removed = _delete_source(path, keep_source=keep_source)
+    executable_paths, link_paths, shortcut_paths = _create_launchers(
+        context,
+        _detect_executables(extracted),
+        shortcuts=shortcuts,
+        no_shortcuts=no_shortcuts,
+    )
     return InstallInfo(
         source_path=path,
         destination=destination,
         extracted_paths=tuple(extracted),
         kind=INSTALL_ARCHIVE,
+        executable_paths=executable_paths,
+        link_paths=link_paths,
+        shortcut_paths=shortcut_paths,
         keep_source=keep_source,
         source_removed=source_removed,
     )
@@ -330,9 +618,12 @@ def install_windows(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
+    shortcuts: Sequence[tuple[str, str]] | None = None,
+    no_shortcuts: bool = False,
 ) -> InstallInfo:
     source_path = Path(path).expanduser()
-    destination = _install_destination(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    context = _install_context(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    destination = context.destination
     kind = _windows_kind(source_path)
     if kind == INSTALL_WINDOWS_EXECUTABLE:
         executable_path = source_path
@@ -344,13 +635,21 @@ def install_windows(
                 raise FileExistsError(executable_path)
             move(str(source_path), str(executable_path))
             source_removed = True
+        _selected, link_paths, shortcut_paths = _create_launchers(
+            context,
+            (executable_path,),
+            shortcuts=shortcuts,
+            no_shortcuts=no_shortcuts,
+        )
         return InstallInfo(
             source_path=source_path,
             destination=destination,
             extracted_paths=(),
             kind=kind,
             executable_paths=(executable_path,),
-            notes=("Windows executable classified only; no PATH changes were made.",),
+            link_paths=link_paths,
+            shortcut_paths=shortcut_paths,
+            notes=("Windows executable classified only.",),
             keep_source=keep_source,
             source_removed=source_removed,
         )
@@ -402,9 +701,12 @@ def install_appimage(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
+    shortcuts: Sequence[tuple[str, str]] | None = None,
+    no_shortcuts: bool = False,
 ) -> InstallInfo:
     source_path = Path(path).expanduser()
-    destination = _install_destination(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    context = _install_context(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    destination = context.destination
     destination.mkdir(parents=True, exist_ok=True)
     if _is_relative_to(source_path, destination):
         installed_path = source_path
@@ -415,13 +717,21 @@ def install_appimage(
         move(str(source_path), str(installed_path))
 
     installed_path.chmod(installed_path.stat().st_mode | 0o111)
+    _selected, link_paths, shortcut_paths = _create_launchers(
+        context,
+        (installed_path,),
+        shortcuts=shortcuts,
+        no_shortcuts=no_shortcuts,
+    )
     return InstallInfo(
         source_path=source_path,
         destination=destination,
         extracted_paths=(installed_path,),
         kind=INSTALL_APPIMAGE,
         executable_paths=(installed_path,),
-        notes=("AppImage moved to APP_DIR and marked executable; no shortcut was created.",),
+        link_paths=link_paths,
+        shortcut_paths=shortcut_paths,
+        notes=("AppImage marked executable.",),
         source_removed=source_path != installed_path,
     )
 

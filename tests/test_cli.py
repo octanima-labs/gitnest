@@ -117,6 +117,8 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         owner: str | None,
         repo: str | None,
         tag: str | None,
+        shortcuts: tuple[tuple[str, str], ...] | None,
+        no_shortcuts: bool,
     ) -> InstallInfo:
         called["path"] = path
         called["keep_source"] = keep_source
@@ -124,6 +126,8 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         called["owner"] = owner
         called["repo"] = repo
         called["tag"] = tag
+        called["shortcuts"] = shortcuts
+        called["no_shortcuts"] = no_shortcuts
         return InstallInfo(
             source_path=Path(path),
             destination=tmp_path / "apps",
@@ -144,6 +148,8 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         "owner": None,
         "repo": None,
         "tag": None,
+        "shortcuts": None,
+        "no_shortcuts": False,
     }
     assert capsys.readouterr().out == (
         f"Installed tool.zip as archive into {tmp_path / 'apps'} source_removed=False\n"
@@ -161,6 +167,8 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
         owner: str | None,
         repo: str | None,
         tag: str | None,
+        shortcuts: tuple[tuple[str, str], ...] | None,
+        no_shortcuts: bool,
     ) -> InstallInfo:
         called.update(
             {
@@ -170,6 +178,8 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
                 "owner": owner,
                 "repo": repo,
                 "tag": tag,
+                "shortcuts": shortcuts,
+                "no_shortcuts": no_shortcuts,
             }
         )
         return InstallInfo(
@@ -202,7 +212,98 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
         "owner": "apple",
         "repo": "swift-protobuf",
         "tag": "v1.0.0",
+        "shortcuts": None,
+        "no_shortcuts": False,
     }
+
+
+def test_install_command_passes_shortcut_specs(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_install(
+        path: str,
+        *,
+        keep_source: bool,
+        untrusted: bool,
+        owner: str | None,
+        repo: str | None,
+        tag: str | None,
+        shortcuts: tuple[tuple[str, str], ...] | None,
+        no_shortcuts: bool,
+    ) -> InstallInfo:
+        called.update(
+            {
+                "path": path,
+                "shortcuts": shortcuts,
+                "no_shortcuts": no_shortcuts,
+            }
+        )
+        return InstallInfo(
+            source_path=Path(path),
+            destination=tmp_path / "apps",
+            extracted_paths=(),
+            kind="archive",
+            keep_source=keep_source,
+        )
+
+    monkeypatch.setattr(cli, "install", fake_install)
+
+    cli.main(
+        [
+            "install",
+            "--shortcut",
+            "Toolbox:bin/tool",
+            "-s",
+            "Other:bin/other",
+            "tool.zip",
+        ]
+    )
+
+    assert called == {
+        "path": "tool.zip",
+        "shortcuts": (("Toolbox", "bin/tool"), ("Other", "bin/other")),
+        "no_shortcuts": False,
+    }
+
+
+def test_install_command_passes_no_shortcuts(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_install(
+        path: str,
+        *,
+        keep_source: bool,
+        untrusted: bool,
+        owner: str | None,
+        repo: str | None,
+        tag: str | None,
+        shortcuts: tuple[tuple[str, str], ...] | None,
+        no_shortcuts: bool,
+    ) -> InstallInfo:
+        called.update({"path": path, "shortcuts": shortcuts, "no_shortcuts": no_shortcuts})
+        return InstallInfo(
+            source_path=Path(path),
+            destination=tmp_path / "apps",
+            extracted_paths=(),
+            kind="archive",
+            keep_source=keep_source,
+        )
+
+    monkeypatch.setattr(cli, "install", fake_install)
+
+    cli.main(["install", "--no-shortcuts", "tool.zip"])
+
+    assert called == {"path": "tool.zip", "shortcuts": None, "no_shortcuts": True}
+
+
+def test_install_command_rejects_invalid_shortcut() -> None:
+    with pytest.raises(ValueError, match="name:PATH"):
+        cli.main(["install", "--shortcut", "Toolbox", "tool.zip"])
+
+
+def test_install_command_rejects_shortcut_with_no_shortcuts() -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["install", "--shortcut", "Toolbox:bin/tool", "--no-shortcuts", "tool.zip"])
 
 
 def test_install_command_requires_context_with_untrusted() -> None:

@@ -126,6 +126,13 @@ def _download(args: Namespace) -> None:
     _print_download(download, yaml_output=args.yaml)
 
 
+def _parse_shortcut(value: str) -> tuple[str, str]:
+    name, separator, executable = value.partition(":")
+    if not separator or not name or not executable:
+        raise ValueError(f"Shortcut must use name:PATH: {value}")
+    return name, executable
+
+
 def _install(args: Namespace) -> None:
     has_context = args.owner is not None or args.repo is not None or args.tag is not None
     if args.untrusted:
@@ -141,6 +148,10 @@ def _install(args: Namespace) -> None:
         owner=args.owner,
         repo=args.repo,
         tag=args.tag,
+        shortcuts=tuple(_parse_shortcut(shortcut) for shortcut in args.shortcut)
+        if args.shortcut is not None
+        else None,
+        no_shortcuts=args.no_shortcuts,
     )
     _print_install(info, yaml_output=args.yaml)
 
@@ -205,6 +216,9 @@ def _parser() -> ArgumentParser:
     install_parser.add_argument("-o", "--owner")
     install_parser.add_argument("-r", "--repo")
     install_parser.add_argument("-t", "--tag")
+    shortcut_group = install_parser.add_mutually_exclusive_group()
+    shortcut_group.add_argument("-s", "--shortcut", action="append")
+    shortcut_group.add_argument("--no-shortcuts", action="store_true")
     install_parser.add_argument("path")
     install_parser.set_defaults(func=_install)
 

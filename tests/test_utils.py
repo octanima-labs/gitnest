@@ -109,6 +109,87 @@ def test_install_zip_accepts_download_info_and_can_keep_source(monkeypatch, tmp_
     assert (destination / "bin" / "run").read_bytes() == b"run"
 
 
+def test_install_zip_creates_explicit_shortcut_and_bin_link(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    home = tmp_path / "home"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(archive_path, {"tool/bin/run": b"#!/bin/sh\nexit 0\n"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+
+    result = install(
+        archive_path,
+        shortcuts=(("Toolbox", "bin/run"),),
+    )
+
+    executable = app_dir / "apple" / "swift-protobuf" / "v1.0.0" / "bin" / "run"
+    link = app_dir / "bin" / "Toolbox"
+    shortcut = home / ".local" / "share" / "applications" / "gtr-Toolbox.desktop"
+    assert result.executable_paths == (executable,)
+    assert result.link_paths == (link,)
+    assert result.shortcut_paths == (shortcut,)
+    assert link.is_symlink()
+    assert link.resolve() == executable
+    assert "Name=Toolbox" in shortcut.read_text()
+    assert executable.stat().st_mode & 0o111
+
+
+class _TTY(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def test_install_zip_prompts_for_detected_executables(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    home = tmp_path / "home"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(
+        archive_path,
+        {
+            "tool/tools/install.sh": b"#!/bin/sh\nexit 0\n",
+            "tool/myapp": b"#!/bin/sh\nexit 0\n",
+        },
+    )
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    monkeypatch.setattr("sys.stdin", _TTY("2\n"))
+
+    result = install(archive_path)
+
+    executable = app_dir / "apple" / "swift-protobuf" / "v1.0.0" / "myapp"
+    assert result.executable_paths == (executable,)
+    assert result.link_paths == (app_dir / "bin" / "swift-protobuf",)
+
+
+def test_install_zip_skips_shortcut_when_noninteractive(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(archive_path, {"tool/bin/run": b"#!/bin/sh\nexit 0\n"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(archive_path)
+
+    assert result.executable_paths == ()
+    assert result.link_paths == ()
+    assert result.shortcut_paths == ()
+
+
+def test_install_zip_no_shortcuts_skips_prompt(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(archive_path, {"tool/bin/run": b"#!/bin/sh\nexit 0\n"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setattr("sys.stdin", _TTY("1\n"))
+
+    result = install(archive_path, no_shortcuts=True)
+
+    assert result.executable_paths == ()
+    assert result.link_paths == ()
+    assert result.shortcut_paths == ()
+
+
 def test_install_untrusted_zip_uses_provided_repo_context(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     archive_path = tmp_path / "tool.zip"
@@ -307,6 +388,34 @@ def test_install_untrusted_standalone_exe_moves_to_repo_tag_directory(monkeypatc
     assert result.source_removed is True
     assert not path.exists()
     assert installed_path.read_bytes() == b"exe"
+
+
+def test_install_untrusted_standalone_exe_creates_windows_wrappers(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    appdata = tmp_path / "appdata"
+    path = tmp_path / "tool.exe"
+    path.write_bytes(b"exe")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setattr(utils.sys, "platform", "win32")
+    monkeypatch.setenv("APPDATA", str(appdata))
+
+    result = install(
+        path,
+        untrusted=True,
+        owner="apple",
+        repo="swift-protobuf",
+        tag="v1.0.0",
+        shortcuts=(("Toolbox", "tool.exe"),),
+    )
+
+    installed_path = app_dir / "apple" / "swift-protobuf" / "v1.0.0" / "tool.exe"
+    link = app_dir / "bin" / "Toolbox.cmd"
+    shortcut = appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "GTR" / "Toolbox.cmd"
+    assert result.executable_paths == (installed_path,)
+    assert result.link_paths == (link,)
+    assert result.shortcut_paths == (shortcut,)
+    assert f'"{installed_path}" %*' in link.read_text()
+    assert f'"{installed_path}" %*' in shortcut.read_text()
 
 
 def test_install_appimage_marks_downloaded_file_executable(monkeypatch, tmp_path) -> None:
