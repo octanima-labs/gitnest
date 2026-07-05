@@ -5,9 +5,19 @@ import zipfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from shutil import move
+import subprocess
+import sys
 
 from .config import CONF
 from .remotes import DownloadInfo
+
+INSTALL_ARCHIVE = "archive"
+INSTALL_WINDOWS_EXECUTABLE = "windows_executable"
+INSTALL_WINDOWS_INSTALLER = "windows_installer"
+INSTALL_APPIMAGE = "appimage"
+INSTALL_APP_BUNDLE = "app_bundle"
+INSTALLER_NAME_MARKERS = ("setup", "installer", "install")
 
 
 @dataclass(frozen=True)
@@ -15,7 +25,13 @@ class InstallInfo:
     source_path: Path
     destination: Path
     extracted_paths: tuple[Path, ...]
-    cleanup: bool
+    kind: str
+    executable_paths: tuple[Path, ...] = ()
+    notes: tuple[str, ...] = ()
+    keep_source: bool = False
+    source_removed: bool = False
+    process_id: int | None = None
+    exit_code: int | None = None
 
 
 @dataclass(frozen=True)
@@ -37,6 +53,35 @@ def _install_path(source: DownloadInfo | str | Path) -> Path:
     if isinstance(source, DownloadInfo):
         return source.path
     return Path(source)
+
+
+def _app_dir() -> Path:
+    return Path(str(CONF.get("APP_DIR") or "~/Apps")).expanduser()
+
+
+def _is_relative_to(path: Path, parent: Path) -> bool:
+    return path.resolve(strict=False).is_relative_to(parent.resolve(strict=False))
+
+
+def _windows_kind(path: Path) -> str:
+    if path.name.lower().endswith(".msi"):
+        return INSTALL_WINDOWS_INSTALLER
+    name = path.stem.lower()
+    if any(marker in name for marker in INSTALLER_NAME_MARKERS):
+        return INSTALL_WINDOWS_INSTALLER
+    return INSTALL_WINDOWS_EXECUTABLE
+
+
+def _delete_source(path: Path, *, keep_source: bool) -> bool:
+    if keep_source:
+        return False
+    path.unlink()
+    return True
+
+
+def _run_installer(command: list[str]) -> tuple[int, int]:
+    process = subprocess.Popen(command)
+    return process.pid, process.wait()
 
 
 def _safe_member_path(name: str) -> PurePosixPath:
@@ -88,18 +133,24 @@ def _preflight_targets(destination: Path, members: Iterable[_ArchiveMember]) -> 
     return targets
 
 
-def install(source: DownloadInfo | str | Path, *, cleanup: bool = True) -> InstallInfo:
+def install(source: DownloadInfo | str | Path, *, keep_source: bool = False) -> InstallInfo:
     path = _install_path(source)
     if _check_file_ext(path, [".tar", ".tgz", ".tar.gz"]):
-        return install_tar(path, cleanup=cleanup)
+        return install_tar(path, keep_source=keep_source)
     if _check_file_ext(path, ".zip"):
-        return install_zip(path, cleanup=cleanup)
+        return install_zip(path, keep_source=keep_source)
+    if _check_file_ext(path, [".exe", ".msi"]):
+        return install_windows(path, keep_source=keep_source)
+    if _check_file_ext(path, [".appimage", ".AppImage"]):
+        return install_appimage(path)
+    if _check_file_ext(path, ".app") and path.is_dir():
+        return install_app_bundle(path)
     raise ValueError(f"Unsupported install archive: {path.name}")
 
 
-def install_tar(source: DownloadInfo | str | Path, *, cleanup: bool = True) -> InstallInfo:
+def install_tar(source: DownloadInfo | str | Path, *, keep_source: bool = False) -> InstallInfo:
     path = _install_path(source)
-    destination = Path(str(CONF.get("APP_DIR") or "~/Apps")).expanduser()
+    destination = _app_dir()
     with tarfile.open(path, "r:*") as archive:
         tar_members = archive.getmembers()
         members: list[_ArchiveMember] = []
@@ -133,19 +184,20 @@ def install_tar(source: DownloadInfo | str | Path, *, cleanup: bool = True) -> I
                 target.write_bytes(file_obj.read())
             extracted.append(target)
 
-    if cleanup:
-        path.unlink()
+    source_removed = _delete_source(path, keep_source=keep_source)
     return InstallInfo(
         source_path=path,
         destination=destination,
         extracted_paths=tuple(extracted),
-        cleanup=cleanup,
+        kind=INSTALL_ARCHIVE,
+        keep_source=keep_source,
+        source_removed=source_removed,
     )
 
 
-def install_zip(source: DownloadInfo | str | Path, *, cleanup: bool = True) -> InstallInfo:
+def install_zip(source: DownloadInfo | str | Path, *, keep_source: bool = False) -> InstallInfo:
     path = _install_path(source)
-    destination = Path(str(CONF.get("APP_DIR") or "~/Apps")).expanduser()
+    destination = _app_dir()
     with zipfile.ZipFile(path) as archive:
         zip_members = archive.infolist()
         members = [
@@ -170,20 +222,103 @@ def install_zip(source: DownloadInfo | str | Path, *, cleanup: bool = True) -> I
                 target.write_bytes(archive.read(member))
             extracted.append(target)
 
-    if cleanup:
-        path.unlink()
+    source_removed = _delete_source(path, keep_source=keep_source)
     return InstallInfo(
         source_path=path,
         destination=destination,
         extracted_paths=tuple(extracted),
-        cleanup=cleanup,
+        kind=INSTALL_ARCHIVE,
+        keep_source=keep_source,
+        source_removed=source_removed,
     )
 
 
-def install_windows(path: str | Path) -> None:
-    # .exe and .msi support is intentionally deferred.
-    raise NotImplementedError
+def install_windows(path: str | Path, *, keep_source: bool = False) -> InstallInfo:
+    source_path = Path(path)
+    kind = _windows_kind(source_path)
+    if kind == INSTALL_WINDOWS_EXECUTABLE:
+        return InstallInfo(
+            source_path=source_path,
+            destination=source_path.parent,
+            extracted_paths=(),
+            kind=kind,
+            executable_paths=(source_path,),
+            notes=("Windows executable classified only; no PATH changes were made.",),
+            keep_source=keep_source,
+        )
+
+    if source_path.name.lower().endswith(".msi"):
+        if sys.platform != "win32":
+            raise RuntimeError("MSI installers can only be executed on Windows")
+        command = ["msiexec", "/i", str(source_path)]
+    else:
+        command = [str(source_path)]
+
+    try:
+        process_id, exit_code = _run_installer(command)
+    except OSError as exc:
+        return InstallInfo(
+            source_path=source_path,
+            destination=source_path.parent,
+            extracted_paths=(),
+            kind=kind,
+            notes=(f"Installer could not be started: {exc}",),
+            keep_source=keep_source,
+        )
+
+    source_removed = False
+    notes: tuple[str, ...]
+    if exit_code == 0:
+        source_removed = _delete_source(source_path, keep_source=keep_source)
+        notes = ("Installer exited with code 0; success is inferred from the process exit code.",)
+    else:
+        notes = (f"Installer exited with code {exit_code}; source was kept.",)
+
+    return InstallInfo(
+        source_path=source_path,
+        destination=source_path.parent,
+        extracted_paths=(),
+        kind=kind,
+        notes=notes,
+        keep_source=keep_source,
+        source_removed=source_removed,
+        process_id=process_id,
+        exit_code=exit_code,
+    )
 
 
-def install_appimage(path: str | Path) -> None:
-    raise NotImplementedError
+def install_appimage(path: str | Path) -> InstallInfo:
+    source_path = Path(path)
+    destination = _app_dir()
+    destination.mkdir(parents=True, exist_ok=True)
+    if _is_relative_to(source_path, destination):
+        installed_path = source_path
+    else:
+        installed_path = destination / source_path.name
+        if installed_path.exists():
+            raise FileExistsError(installed_path)
+        move(str(source_path), str(installed_path))
+
+    installed_path.chmod(installed_path.stat().st_mode | 0o111)
+    return InstallInfo(
+        source_path=source_path,
+        destination=destination,
+        extracted_paths=(installed_path,),
+        kind=INSTALL_APPIMAGE,
+        executable_paths=(installed_path,),
+        notes=("AppImage moved to APP_DIR and marked executable; no shortcut was created.",),
+        source_removed=source_path != installed_path,
+    )
+
+
+def install_app_bundle(path: str | Path) -> InstallInfo:
+    source_path = Path(path)
+    if not source_path.is_dir():
+        raise ValueError(f"App bundle must be a directory: {source_path}")
+    return InstallInfo(
+        source_path=source_path,
+        destination=source_path.parent,
+        extracted_paths=(source_path,),
+        kind=INSTALL_APP_BUNDLE,
+        notes=("App bundle classified only; no copy or shortcut was created.",),
+    )

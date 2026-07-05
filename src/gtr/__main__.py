@@ -64,7 +64,13 @@ def _print_install(info: InstallInfo, *, yaml_output: bool) -> None:
     if yaml_output:
         _print_yaml(info)
         return
-    print(f"Installed {info.source_path.name} into {info.destination}")
+    process = ""
+    if info.exit_code is not None:
+        process = f" exit_code={info.exit_code}"
+    print(
+        f"Installed {info.source_path.name} as {info.kind} into {info.destination} "
+        f"source_removed={info.source_removed}{process}"
+    )
 
 
 def _write_commit_csv(path: Path, commits: Sequence[CommitInfo]) -> None:
@@ -121,7 +127,7 @@ def _download(args: Namespace) -> None:
 
 
 def _install(args: Namespace) -> None:
-    info = install(args.path, cleanup=args.cleanup)
+    info = install(args.path, keep_source=args.keep_source)
     _print_install(info, yaml_output=args.yaml)
 
 
@@ -180,9 +186,9 @@ def _parser() -> ArgumentParser:
 
     install_parser = subparsers.add_parser("install")
     install_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
-    install_parser.add_argument("--keep-archive", action="store_false", dest="cleanup")
+    install_parser.add_argument("-k", "--keep-source", action="store_true")
     install_parser.add_argument("path")
-    install_parser.set_defaults(cleanup=True, func=_install)
+    install_parser.set_defaults(func=_install)
 
     return parser
 

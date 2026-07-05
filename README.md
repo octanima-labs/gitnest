@@ -53,7 +53,7 @@ gtr release latest --owner OWNER --repo REPO
 gtr release get --owner OWNER --repo REPO TAG
 
 gtr download --owner OWNER --repo REPO --ext .tar.gz [--tag TAG]
-gtr install [--keep-archive] PATH
+gtr install [-k|--keep-source] PATH
 
 Add `--yaml` for structured YAML output.
 ```

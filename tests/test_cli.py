@@ -106,22 +106,26 @@ def test_download_command_prints_destination(monkeypatch, capsys, tmp_path) -> N
     assert capsys.readouterr().out == f"Downloaded tool.tar.gz to {tmp_path / 'tool.tar.gz'}\n"
 
 
-def test_install_command_uses_keep_archive(monkeypatch, capsys, tmp_path) -> None:
+def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None:
     called: dict[str, object] = {}
 
-    def fake_install(path: str, *, cleanup: bool) -> InstallInfo:
+    def fake_install(path: str, *, keep_source: bool) -> InstallInfo:
         called["path"] = path
-        called["cleanup"] = cleanup
+        called["keep_source"] = keep_source
         return InstallInfo(
             source_path=Path(path),
             destination=tmp_path / "apps",
             extracted_paths=(tmp_path / "apps" / "tool",),
-            cleanup=cleanup,
+            kind="archive",
+            keep_source=keep_source,
+            source_removed=not keep_source,
         )
 
     monkeypatch.setattr(cli, "install", fake_install)
 
-    cli.main(["install", "--keep-archive", "tool.zip"])
+    cli.main(["install", "--keep-source", "tool.zip"])
 
-    assert called == {"path": "tool.zip", "cleanup": False}
-    assert capsys.readouterr().out == f"Installed tool.zip into {tmp_path / 'apps'}\n"
+    assert called == {"path": "tool.zip", "keep_source": True}
+    assert capsys.readouterr().out == (
+        f"Installed tool.zip as archive into {tmp_path / 'apps'} source_removed=False\n"
+    )
