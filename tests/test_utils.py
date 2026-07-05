@@ -286,11 +286,12 @@ class _Process:
         return self.exit_code
 
 
-def test_install_msi_executes_on_windows_and_deletes_on_success(monkeypatch, tmp_path) -> None:
+def test_install_msi_deletes_when_registry_detects_new_program(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     path = _downloaded_path(app_dir, "tool.msi")
     path.write_bytes(b"msi")
     called: dict[str, object] = {}
+    snapshots = iter([{"Existing App"}, {"Existing App", "Tool 1.0 | Example"}])
 
     def popen(command: list[str]) -> _Process:
         called["command"] = command
@@ -298,6 +299,7 @@ def test_install_msi_executes_on_windows_and_deletes_on_success(monkeypatch, tmp
 
     monkeypatch.setattr(utils.sys, "platform", "win32")
     monkeypatch.setattr(utils.subprocess, "Popen", popen)
+    monkeypatch.setattr(utils, "_snapshot_installed_programs", lambda: next(snapshots))
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     result = install(path)
@@ -306,8 +308,32 @@ def test_install_msi_executes_on_windows_and_deletes_on_success(monkeypatch, tmp
     assert called == {"command": ["msiexec", "/i", str(path)]}
     assert result.process_id == 123
     assert result.exit_code == 0
+    assert result.success_verified is True
+    assert result.installed_programs == ("Tool 1.0 | Example",)
     assert result.source_removed is True
     assert not path.exists()
+
+
+def test_install_msi_keeps_source_when_success_is_not_verified(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool.msi")
+    path.write_bytes(b"msi")
+
+    monkeypatch.setattr(utils.sys, "platform", "win32")
+    monkeypatch.setattr(utils.subprocess, "Popen", lambda command: _Process(pid=123, exit_code=0))
+    monkeypatch.setattr(utils, "_snapshot_installed_programs", lambda: {"Existing App"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(path)
+
+    assert result.exit_code == 0
+    assert result.success_verified is False
+    assert result.source_removed is False
+    assert path.exists()
+    assert result.notes == (
+        "Installer exited with code 0, but no registry or expected-path verification succeeded; "
+        "source was kept.",
+    )
 
 
 def test_install_msi_raises_on_non_windows(monkeypatch, tmp_path) -> None:
@@ -357,6 +383,32 @@ def test_install_setup_exe_keep_source_prevents_delete_on_success(monkeypatch, t
     assert result.source_removed is False
     assert result.exit_code == 0
     assert path.exists()
+
+
+def test_install_setup_exe_deletes_when_expected_paths_exist(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool-setup.exe")
+    path.write_bytes(b"exe")
+    expected_path = path.parent / "tool.exe"
+
+    class Process:
+        pid = 987
+
+        def wait(self) -> int:
+            expected_path.write_bytes(b"installed")
+            return 0
+
+    monkeypatch.setattr(utils.subprocess, "Popen", lambda command: Process())
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(path, expected_paths=("tool.exe",))
+
+    assert result.kind == "windows_installer"
+    assert result.success_verified is True
+    assert result.verified_paths == (expected_path,)
+    assert result.source_removed is True
+    assert not path.exists()
+    assert expected_path.read_bytes() == b"installed"
 
 
 def test_install_classifies_exe_as_standalone_executable(monkeypatch, tmp_path) -> None:

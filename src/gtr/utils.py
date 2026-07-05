@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 from shutil import move
 import subprocess
 import sys
+from typing import Any
 
 from .config import CONF
 from .remotes import DownloadInfo
@@ -36,6 +37,9 @@ class InstallInfo:
     source_removed: bool = False
     process_id: int | None = None
     exit_code: int | None = None
+    success_verified: bool = False
+    verified_paths: tuple[Path, ...] = ()
+    installed_programs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -174,6 +178,84 @@ def _delete_source(path: Path, *, keep_source: bool) -> bool:
 def _run_installer(command: list[str]) -> tuple[int, int]:
     process = subprocess.Popen(command)
     return process.pid, process.wait()
+
+
+def _registry_string(key: Any, name: str, registry: Any) -> str | None:
+    try:
+        value, _value_type = registry.QueryValueEx(key, name)
+    except OSError:
+        return None
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _installed_program_signature(key: Any, registry: Any) -> str | None:
+    display_name = _registry_string(key, "DisplayName", registry)
+    if display_name is None:
+        return None
+    parts = [display_name]
+    for value_name in ("DisplayVersion", "Publisher", "InstallLocation"):
+        value = _registry_string(key, value_name, registry)
+        if value is not None:
+            parts.append(value)
+    return " | ".join(parts)
+
+
+def _snapshot_installed_programs() -> set[str]:
+    if sys.platform != "win32":
+        return set()
+    try:
+        import winreg
+    except ImportError:
+        return set()
+
+    uninstall_paths = (
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    )
+    programs: set[str] = set()
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for uninstall_path in uninstall_paths:
+            try:
+                root_key = winreg.OpenKey(root, uninstall_path)
+            except OSError:
+                continue
+            with root_key:
+                try:
+                    subkey_count = winreg.QueryInfoKey(root_key)[0]
+                except OSError:
+                    continue
+                for index in range(subkey_count):
+                    try:
+                        subkey_name = winreg.EnumKey(root_key, index)
+                        app_key = winreg.OpenKey(root_key, subkey_name)
+                    except OSError:
+                        continue
+                    with app_key:
+                        signature = _installed_program_signature(app_key, winreg)
+                    if signature is not None:
+                        programs.add(signature)
+    return programs
+
+
+def _resolve_expected_paths(
+    destination: Path,
+    expected_paths: Sequence[str | Path] | None,
+) -> tuple[Path, ...]:
+    if expected_paths is None:
+        return ()
+    resolved: list[Path] = []
+    for expected_path in expected_paths:
+        path = Path(expected_path).expanduser()
+        if not path.is_absolute():
+            path = destination / path
+        resolved.append(path)
+    return tuple(resolved)
+
+
+def _verified_expected_paths(expected_paths: Sequence[Path]) -> tuple[Path, ...]:
+    return tuple(path for path in expected_paths if path.exists())
 
 
 def _safe_member_path(name: str) -> PurePosixPath:
@@ -434,6 +516,7 @@ def install(
     tag: str | None = None,
     shortcuts: Sequence[tuple[str, str]] | None = None,
     no_shortcuts: bool = False,
+    expected_paths: Sequence[str | Path] | None = None,
 ) -> InstallInfo:
     path = _install_path(source)
     _install_destination(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
@@ -469,6 +552,7 @@ def install(
             tag=tag,
             shortcuts=shortcuts,
             no_shortcuts=no_shortcuts,
+            expected_paths=expected_paths,
         )
     if _check_file_ext(path, [".appimage", ".AppImage"]):
         return install_appimage(
@@ -620,6 +704,7 @@ def install_windows(
     tag: str | None = None,
     shortcuts: Sequence[tuple[str, str]] | None = None,
     no_shortcuts: bool = False,
+    expected_paths: Sequence[str | Path] | None = None,
 ) -> InstallInfo:
     source_path = Path(path).expanduser()
     context = _install_context(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
@@ -661,6 +746,7 @@ def install_windows(
     else:
         command = [str(source_path)]
 
+    installed_before = _snapshot_installed_programs()
     try:
         process_id, exit_code = _run_installer(command)
     except OSError as exc:
@@ -673,11 +759,28 @@ def install_windows(
             keep_source=keep_source,
         )
 
+    installed_programs: tuple[str, ...] = ()
+    verified_paths: tuple[Path, ...] = ()
+    success_verified = False
     source_removed = False
     notes: tuple[str, ...]
     if exit_code == 0:
-        source_removed = _delete_source(source_path, keep_source=keep_source)
-        notes = ("Installer exited with code 0; success is inferred from the process exit code.",)
+        installed_after = _snapshot_installed_programs()
+        installed_programs = tuple(sorted(installed_after - installed_before))
+        resolved_expected_paths = _resolve_expected_paths(destination, expected_paths)
+        verified_paths = _verified_expected_paths(resolved_expected_paths)
+        expected_paths_verified = bool(resolved_expected_paths) and len(verified_paths) == len(
+            resolved_expected_paths
+        )
+        success_verified = bool(installed_programs) or expected_paths_verified
+        if success_verified:
+            source_removed = _delete_source(source_path, keep_source=keep_source)
+            notes = ("Installer exited with code 0 and success was verified.",)
+        else:
+            notes = (
+                "Installer exited with code 0, but no registry or expected-path verification "
+                "succeeded; source was kept.",
+            )
     else:
         notes = (f"Installer exited with code {exit_code}; source was kept.",)
 
@@ -691,6 +794,9 @@ def install_windows(
         source_removed=source_removed,
         process_id=process_id,
         exit_code=exit_code,
+        success_verified=success_verified,
+        verified_paths=verified_paths,
+        installed_programs=installed_programs,
     )
 
 
