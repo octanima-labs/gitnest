@@ -8,6 +8,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+import yaml
 
 from gtr import DownloadInfo, InstallInfo, ReleaseInfo, install
 from gtr import utils
@@ -44,6 +45,12 @@ def _zip_archive(path: Path, files: dict[str, bytes]) -> None:
 
 def _downloaded_path(app_dir: Path, filename: str) -> Path:
     path = app_dir / "apple" / "swift-protobuf" / "v1.0.0" / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _downloaded_tag_path(app_dir: Path, tag: str, filename: str) -> Path:
+    path = app_dir / "apple" / "swift-protobuf" / tag / filename
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -109,6 +116,52 @@ def test_install_zip_accepts_download_info_and_can_keep_source(monkeypatch, tmp_
     assert result.source_removed is False
     assert archive_path.exists()
     assert (destination / "bin" / "run").read_bytes() == b"run"
+
+
+def test_install_records_metadata_for_successful_installs(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    home = tmp_path / "home"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(archive_path, {"tool/bin/run": b"#!/bin/sh\nexit 0\n"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+
+    result = install(archive_path, links=(("Toolbox", "bin/run"),))
+
+    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
+    install_record = metadata["repos"]["apple/swift-protobuf"]["installs"][0]
+    assert metadata["version"] == 1
+    assert install_record["status"] == "installed"
+    assert install_record["owner"] == "apple"
+    assert install_record["repo"] == "swift-protobuf"
+    assert install_record["tag"] == "v1.0.0"
+    assert install_record["kind"] == "archive"
+    assert install_record["source_path"] == str(archive_path)
+    assert install_record["destination"] == str(result.destination)
+    assert install_record["extracted_paths"] == [str(path) for path in result.extracted_paths]
+    assert install_record["executable_paths"] == [str(path) for path in result.executable_paths]
+    assert install_record["link_paths"] == [str(path) for path in result.link_paths]
+    assert install_record["shortcut_paths"] == [str(path) for path in result.shortcut_paths]
+    assert install_record["pipx_name"] is None
+    assert install_record["source_removed"] is True
+
+
+def test_install_metadata_keeps_multiple_records_per_repo(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    first = _downloaded_tag_path(app_dir, "v1.0.0", "tool.zip")
+    second = _downloaded_tag_path(app_dir, "v2.0.0", "tool.zip")
+    _zip_archive(first, {"tool/bin/run": b"run"})
+    _zip_archive(second, {"tool/bin/run": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    install(first)
+    install(second)
+
+    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
+    installs = metadata["repos"]["apple/swift-protobuf"]["installs"]
+    assert [record["tag"] for record in installs] == ["v1.0.0", "v2.0.0"]
+    assert installs[0]["id"] != installs[1]["id"]
 
 
 def test_install_zip_creates_explicit_shortcut_and_bin_link(monkeypatch, tmp_path) -> None:
@@ -415,6 +468,17 @@ class _Process:
 
     def wait(self) -> int:
         return self.exit_code
+
+
+class _OutputProcess:
+    def __init__(self, pid: int, exit_code: int, stdout: str = "", stderr: str = "") -> None:
+        self.pid = pid
+        self.returncode = exit_code
+        self.stdout = stdout
+        self.stderr = stderr
+
+    def communicate(self) -> tuple[str, str]:
+        return self.stdout, self.stderr
 
 
 def test_install_msi_deletes_when_registry_detects_new_program(monkeypatch, tmp_path) -> None:
@@ -730,9 +794,10 @@ def test_install_pipx_archive_deletes_source_on_success(monkeypatch, tmp_path) -
     path.write_bytes(b"archive")
     called: dict[str, object] = {}
 
-    def popen(command: list[str]) -> _Process:
+    def popen(command: list[str], **kwargs: object) -> _OutputProcess:
         called["command"] = command
-        return _Process(pid=654, exit_code=0)
+        called["kwargs"] = kwargs
+        return _OutputProcess(pid=654, exit_code=0, stdout="installed package tool 1.0.0\n")
 
     monkeypatch.setattr(utils.subprocess, "Popen", popen)
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
@@ -740,11 +805,17 @@ def test_install_pipx_archive_deletes_source_on_success(monkeypatch, tmp_path) -
     result = install(path, pipx=True)
 
     assert result.kind == "pipx"
-    assert called == {"command": [sys.executable, "-m", "pipx", "install", str(path)]}
+    assert called == {
+        "command": [sys.executable, "-m", "pipx", "install", str(path)],
+        "kwargs": {"stdout": utils.subprocess.PIPE, "stderr": utils.subprocess.PIPE, "text": True},
+    }
     assert result.process_id == 654
     assert result.exit_code == 0
+    assert result.pipx_name == "tool"
     assert result.source_removed is True
     assert not path.exists()
+    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
+    assert metadata["repos"]["apple/swift-protobuf"]["installs"][0]["pipx_name"] == "tool"
 
 
 def test_install_pipx_wheel_passes_suffix_name(monkeypatch, tmp_path) -> None:
@@ -753,9 +824,10 @@ def test_install_pipx_wheel_passes_suffix_name(monkeypatch, tmp_path) -> None:
     path.write_bytes(b"wheel")
     called: dict[str, object] = {}
 
-    def popen(command: list[str]) -> _Process:
+    def popen(command: list[str], **kwargs: object) -> _OutputProcess:
         called["command"] = command
-        return _Process(pid=654, exit_code=0)
+        called["kwargs"] = kwargs
+        return _OutputProcess(pid=654, exit_code=0)
 
     monkeypatch.setattr(utils.subprocess, "Popen", popen)
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
@@ -764,8 +836,10 @@ def test_install_pipx_wheel_passes_suffix_name(monkeypatch, tmp_path) -> None:
 
     assert result.kind == "pipx"
     assert called == {
-        "command": [sys.executable, "-m", "pipx", "install", "--suffix", "tool", str(path)]
+        "command": [sys.executable, "-m", "pipx", "install", "--suffix", "tool", str(path)],
+        "kwargs": {"stdout": utils.subprocess.PIPE, "stderr": utils.subprocess.PIPE, "text": True},
     }
+    assert result.pipx_name == "tool"
     assert result.source_removed is True
     assert not path.exists()
 
@@ -779,9 +853,10 @@ def test_install_pipx_archive_keep_source_extracts_and_installs_directory(
     _tar_archive(path, {"tool/pyproject.toml": b"[project]\nname = 'tool'\n"})
     called: dict[str, object] = {}
 
-    def popen(command: list[str]) -> _Process:
+    def popen(command: list[str], **kwargs: object) -> _OutputProcess:
         called["command"] = command
-        return _Process(pid=654, exit_code=0)
+        called["kwargs"] = kwargs
+        return _OutputProcess(pid=654, exit_code=0, stdout="installed package tool 1.0.0\n")
 
     monkeypatch.setattr(utils.subprocess, "Popen", popen)
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
@@ -790,8 +865,12 @@ def test_install_pipx_archive_keep_source_extracts_and_installs_directory(
 
     destination = path.parent
     assert result.kind == "pipx"
-    assert called == {"command": [sys.executable, "-m", "pipx", "install", str(destination)]}
+    assert called == {
+        "command": [sys.executable, "-m", "pipx", "install", str(destination)],
+        "kwargs": {"stdout": utils.subprocess.PIPE, "stderr": utils.subprocess.PIPE, "text": True},
+    }
     assert result.extracted_paths == (destination / "pyproject.toml",)
+    assert result.pipx_name == "tool"
     assert result.source_removed is False
     assert path.exists()
     assert (destination / "pyproject.toml").exists()
@@ -801,7 +880,11 @@ def test_install_pipx_keeps_source_on_nonzero_exit(monkeypatch, tmp_path) -> Non
     app_dir = tmp_path / "apps"
     path = _downloaded_path(app_dir, "tool.zip")
     path.write_bytes(b"archive")
-    monkeypatch.setattr(utils.subprocess, "Popen", lambda command: _Process(pid=654, exit_code=1))
+    monkeypatch.setattr(
+        utils.subprocess,
+        "Popen",
+        lambda command, **kwargs: _OutputProcess(pid=654, exit_code=1),
+    )
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     result = install(path, pipx=True)
@@ -810,6 +893,25 @@ def test_install_pipx_keeps_source_on_nonzero_exit(monkeypatch, tmp_path) -> Non
     assert result.exit_code == 1
     assert result.source_removed is False
     assert path.exists()
+    assert not (app_dir / ".gtr").exists()
+
+
+def test_install_pipx_requires_parseable_name_when_suffix_is_omitted(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool.zip")
+    path.write_bytes(b"archive")
+    monkeypatch.setattr(
+        utils.subprocess,
+        "Popen",
+        lambda command, **kwargs: _OutputProcess(pid=654, exit_code=0, stdout="success\n"),
+    )
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(ValueError, match="Could not determine pipx package name"):
+        install(path, pipx=True)
+
+    assert path.exists()
+    assert not (app_dir / ".gtr").exists()
 
 
 def test_install_pipx_rejects_unsupported_extension(monkeypatch, tmp_path) -> None:

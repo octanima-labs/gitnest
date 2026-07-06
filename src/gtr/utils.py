@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import tarfile
 import zipfile
@@ -13,6 +14,7 @@ import sys
 from typing import Any
 
 from .config import CONF
+from .metadata import InstallMetadata, new_install_id, record_install
 from .remotes import DownloadInfo
 
 INSTALL_ARCHIVE = "archive"
@@ -44,6 +46,7 @@ class InstallInfo:
     success_verified: bool = False
     verified_paths: tuple[Path, ...] = ()
     installed_programs: tuple[str, ...] = ()
+    pipx_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -198,6 +201,70 @@ def _run_installer(command: list[str]) -> tuple[int, int]:
 def _run_process(command: list[str]) -> tuple[int, int]:
     process = subprocess.Popen(command)
     return process.pid, process.wait()
+
+
+def _run_process_output(command: list[str]) -> tuple[int, int, str]:
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    stdout, stderr = process.communicate()
+    return process.pid, process.returncode, f"{stdout or ''}{stderr or ''}"
+
+
+def _parse_pipx_name(output: str) -> str | None:
+    for pattern in (
+        r"installed package\s+([^\s,]+)",
+        r"package\s+([^\s,]+)\s+is already installed",
+    ):
+        match = re.search(pattern, output, flags=re.IGNORECASE)
+        if match is not None:
+            return match.group(1).strip("'\"")
+    return None
+
+
+def _install_succeeded(info: InstallInfo) -> bool:
+    if info.kind == INSTALL_WINDOWS_INSTALLER:
+        return info.exit_code == 0 and info.success_verified
+    if info.kind in {INSTALL_PYTHON_WHEEL, INSTALL_PIPX}:
+        return info.exit_code == 0
+    return True
+
+
+def _record_successful_install(context: _InstallContext, info: InstallInfo) -> None:
+    if not _install_succeeded(info):
+        return
+    install_id, installed_at = new_install_id(context.tag, info.source_path.name)
+    metadata_file = context.destination.parents[2] / ".gtr"
+    record_install(
+        InstallMetadata(
+            id=install_id,
+            status="installed",
+            owner=context.owner,
+            repo=context.repo,
+            tag=context.tag,
+            installed_at=installed_at,
+            source_path=info.source_path,
+            destination=info.destination,
+            kind=info.kind,
+            extracted_paths=info.extracted_paths,
+            executable_paths=info.executable_paths,
+            link_paths=info.link_paths,
+            shortcut_paths=info.shortcut_paths,
+            pipx_name=info.pipx_name,
+            keep_source=info.keep_source,
+            source_removed=info.source_removed,
+            notes=info.notes,
+            process_id=info.process_id,
+            exit_code=info.exit_code,
+            success_verified=info.success_verified,
+            verified_paths=info.verified_paths,
+            installed_programs=info.installed_programs,
+        ),
+        path=metadata_file,
+    )
 
 
 def _registry_string(key: Any, name: str, registry: Any) -> str | None:
@@ -732,9 +799,9 @@ def install(
     pipx_name: str | None = None,
 ) -> InstallInfo:
     path = _install_path(source)
-    _install_destination(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    context = _install_context(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
     if pipx:
-        return install_pipx(
+        info = install_pipx(
             path,
             keep_source=keep_source,
             untrusted=untrusted,
@@ -743,8 +810,8 @@ def install(
             tag=tag,
             name=pipx_name,
         )
-    if _check_file_ext(path, [".tar", ".tgz", ".tar.gz"]):
-        return install_tar(
+    elif _check_file_ext(path, [".tar", ".tgz", ".tar.gz"]):
+        info = install_tar(
             path,
             keep_source=keep_source,
             untrusted=untrusted,
@@ -754,8 +821,8 @@ def install(
             links=links,
             no_links=no_links,
         )
-    if _check_file_ext(path, ".zip"):
-        return install_zip(
+    elif _check_file_ext(path, ".zip"):
+        info = install_zip(
             path,
             keep_source=keep_source,
             untrusted=untrusted,
@@ -765,8 +832,8 @@ def install(
             links=links,
             no_links=no_links,
         )
-    if _check_file_ext(path, ".whl"):
-        return install_wheel(
+    elif _check_file_ext(path, ".whl"):
+        info = install_wheel(
             path,
             keep_source=keep_source,
             untrusted=untrusted,
@@ -775,8 +842,8 @@ def install(
             tag=tag,
             venv=venv,
         )
-    if _check_file_ext(path, [".exe", ".msi"]):
-        return install_windows(
+    elif _check_file_ext(path, [".exe", ".msi"]):
+        info = install_windows(
             path,
             keep_source=keep_source,
             untrusted=untrusted,
@@ -787,8 +854,8 @@ def install(
             no_links=no_links,
             expected_paths=expected_paths,
         )
-    if _check_file_ext(path, [".appimage", ".AppImage"]):
-        return install_appimage(
+    elif _check_file_ext(path, [".appimage", ".AppImage"]):
+        info = install_appimage(
             path,
             untrusted=untrusted,
             owner=owner,
@@ -797,9 +864,13 @@ def install(
             links=links,
             no_links=no_links,
         )
-    if _check_file_ext(path, ".app") and path.is_dir():
-        return install_app_bundle(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
-    raise ValueError(f"Unsupported install archive: {path.name}")
+    elif _check_file_ext(path, ".app") and path.is_dir():
+        info = install_app_bundle(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    else:
+        raise ValueError(f"Unsupported install archive: {path.name}")
+
+    _record_successful_install(context, info)
+    return info
 
 
 def install_tar(
@@ -1016,7 +1087,7 @@ def install_pipx(
         extracted_paths = extracted.extracted_paths
 
     try:
-        process_id, exit_code = _run_process(_pipx_command(install_source, name))
+        process_id, exit_code, output = _run_process_output(_pipx_command(install_source, name))
     except OSError as exc:
         return InstallInfo(
             source_path=source_path,
@@ -1028,9 +1099,14 @@ def install_pipx(
         )
 
     source_removed = False
+    pipx_name = name
     if exit_code == 0:
+        if pipx_name is None:
+            pipx_name = _parse_pipx_name(output)
+            if pipx_name is None:
+                raise ValueError("Could not determine pipx package name from pipx output")
         source_removed = _delete_source(source_path, keep_source=keep_source)
-        notes = (f"pipx installed {install_source}.",)
+        notes = (f"pipx installed {pipx_name} from {install_source}.",)
     else:
         notes = (f"pipx install exited with code {exit_code}; source was kept.",)
 
@@ -1044,6 +1120,7 @@ def install_pipx(
         source_removed=source_removed,
         process_id=process_id,
         exit_code=exit_code,
+        pipx_name=pipx_name,
     )
 
 
