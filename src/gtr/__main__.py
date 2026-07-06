@@ -155,10 +155,10 @@ def _download(args: Namespace) -> None:
     _print_download(download, yaml_output=args.yaml)
 
 
-def _parse_shortcut(value: str) -> tuple[str, str]:
+def _parse_link(value: str) -> tuple[str, str]:
     name, separator, executable = value.partition(":")
     if not separator or not name or not executable:
-        raise ValueError(f"Shortcut must use name:PATH: {value}")
+        raise ValueError(f"Link must use name:PATH: {value}")
     return name, executable
 
 
@@ -179,10 +179,10 @@ def _install(args: Namespace) -> None:
         owner=args.owner,
         repo=args.repo,
         tag=args.tag,
-        shortcuts=tuple(_parse_shortcut(shortcut) for shortcut in args.shortcut)
-        if args.shortcut is not None
+        links=tuple(_parse_link(link) for link in args.link)
+        if args.link is not None
         else None,
-        no_shortcuts=args.no_shortcuts,
+        no_links=args.no_links,
         venv=args.venv,
         pipx=args.pipx,
         pipx_name=args.name,
@@ -268,9 +268,9 @@ def _parser() -> ArgumentParser:
     install_parser.add_argument("--venv", help="virtual environment root for Python wheel installs")
     install_parser.add_argument("--pipx", action="store_true", help="install a Python app asset with pipx")
     install_parser.add_argument("--name", help="pipx suffix name for --pipx installs")
-    shortcut_group = install_parser.add_mutually_exclusive_group()
-    shortcut_group.add_argument("-s", "--shortcut", action="append")
-    shortcut_group.add_argument("--no-shortcuts", action="store_true")
+    link_group = install_parser.add_mutually_exclusive_group()
+    link_group.add_argument("-l", "--link", action="append")
+    link_group.add_argument("--no-links", action="store_true")
     install_parser.add_argument("path")
     install_parser.set_defaults(func=_install)
 

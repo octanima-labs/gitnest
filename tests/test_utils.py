@@ -122,7 +122,7 @@ def test_install_zip_creates_explicit_shortcut_and_bin_link(monkeypatch, tmp_pat
 
     result = install(
         archive_path,
-        shortcuts=(("Toolbox", "bin/run"),),
+        links=(("Toolbox", "bin/run"),),
     )
 
     executable = app_dir / "apple" / "swift-protobuf" / "v1.0.0" / "bin" / "run"
@@ -178,14 +178,14 @@ def test_install_zip_skips_shortcut_when_noninteractive(monkeypatch, tmp_path) -
     assert result.shortcut_paths == ()
 
 
-def test_install_zip_no_shortcuts_skips_prompt(monkeypatch, tmp_path) -> None:
+def test_install_zip_no_links_skips_prompt(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     archive_path = _downloaded_path(app_dir, "tool.zip")
     _zip_archive(archive_path, {"tool/bin/run": b"#!/bin/sh\nexit 0\n"})
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
     monkeypatch.setattr("sys.stdin", _TTY("1\n"))
 
-    result = install(archive_path, no_shortcuts=True)
+    result = install(archive_path, no_links=True)
 
     assert result.executable_paths == ()
     assert result.link_paths == ()
@@ -588,7 +588,7 @@ def test_install_untrusted_standalone_exe_creates_windows_wrappers(monkeypatch, 
         owner="apple",
         repo="swift-protobuf",
         tag="v1.0.0",
-        shortcuts=(("Toolbox", "tool.exe"),),
+        links=(("Toolbox", "tool.exe"),),
     )
 
     installed_path = app_dir / "apple" / "swift-protobuf" / "v1.0.0" / "tool.exe"

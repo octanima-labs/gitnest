@@ -390,20 +390,20 @@ def _resolve_executable(destination: Path, spec: str) -> Path:
     return matches[0]
 
 
-def _shortcut_spec(shortcut: tuple[str, str]) -> _ShortcutSpec:
-    name, executable = shortcut
+def _link_spec(link: tuple[str, str]) -> _ShortcutSpec:
+    name, executable = link
     if not name or not executable:
-        raise ValueError("Shortcut must use name:PATH with non-empty name and path")
+        raise ValueError("Link must use name:PATH with non-empty name and path")
     return _ShortcutSpec(name=_path_segment(name, "name"), executable=executable)
 
 
-def _resolve_shortcuts(
+def _resolve_links(
     destination: Path,
-    shortcuts: Sequence[tuple[str, str]],
+    links: Sequence[tuple[str, str]],
 ) -> tuple[tuple[str, Path], ...]:
     resolved: list[tuple[str, Path]] = []
-    for shortcut in shortcuts:
-        spec = _shortcut_spec(shortcut)
+    for link in links:
+        spec = _link_spec(link)
         resolved.append((spec.name, _resolve_executable(destination, spec.executable)))
     return tuple(resolved)
 
@@ -422,20 +422,20 @@ def _parse_selection(selection: str, candidates: Sequence[Path]) -> tuple[Path, 
     return tuple(selected)
 
 
-def _select_shortcuts(
+def _select_links(
     destination: Path,
     candidates: Sequence[Path],
     *,
     repo: str,
-    shortcuts: Sequence[tuple[str, str]] | None,
-    no_shortcuts: bool,
+    links: Sequence[tuple[str, str]] | None,
+    no_links: bool,
 ) -> tuple[tuple[str, Path], ...]:
-    if shortcuts is not None:
-        return _resolve_shortcuts(destination, shortcuts)
-    if no_shortcuts or not candidates or not sys.stdin.isatty():
+    if links is not None:
+        return _resolve_links(destination, links)
+    if no_links or not candidates or not sys.stdin.isatty():
         return ()
 
-    print("Select executables for shortcuts/APP_DIR/bin links:")
+    print("Select executables for APP_DIR/bin links and user-menu shortcuts:")
     for index, candidate in enumerate(candidates, start=1):
         print(f"{index}. {candidate.relative_to(destination)}")
     selection = input("Selection: ").strip()
@@ -529,28 +529,28 @@ def _create_launchers(
     context: _InstallContext,
     candidates: Sequence[Path],
     *,
-    shortcuts: Sequence[tuple[str, str]] | None,
-    no_shortcuts: bool,
+    links: Sequence[tuple[str, str]] | None,
+    no_links: bool,
 ) -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]]:
-    selected = _select_shortcuts(
+    selected = _select_links(
         context.destination,
         candidates,
         repo=context.repo,
-        shortcuts=shortcuts,
-        no_shortcuts=no_shortcuts,
+        links=links,
+        no_links=no_links,
     )
     if not selected:
         return (), (), ()
 
     executable_paths: list[Path] = []
-    links: list[Path] = []
+    link_paths: list[Path] = []
     shortcut_paths: list[Path] = []
     for launcher_name, target in selected:
         _make_executable(target)
         executable_paths.append(target)
-        links.append(_create_bin_link(launcher_name, target))
+        link_paths.append(_create_bin_link(launcher_name, target))
         shortcut_paths.append(_create_shortcut(launcher_name, target))
-    return tuple(executable_paths), tuple(links), tuple(shortcut_paths)
+    return tuple(executable_paths), tuple(link_paths), tuple(shortcut_paths)
 
 
 def _path_separator() -> str:
@@ -724,8 +724,8 @@ def install(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    shortcuts: Sequence[tuple[str, str]] | None = None,
-    no_shortcuts: bool = False,
+    links: Sequence[tuple[str, str]] | None = None,
+    no_links: bool = False,
     expected_paths: Sequence[str | Path] | None = None,
     venv: str | Path | None = None,
     pipx: bool = False,
@@ -751,8 +751,8 @@ def install(
             owner=owner,
             repo=repo,
             tag=tag,
-            shortcuts=shortcuts,
-            no_shortcuts=no_shortcuts,
+            links=links,
+            no_links=no_links,
         )
     if _check_file_ext(path, ".zip"):
         return install_zip(
@@ -762,8 +762,8 @@ def install(
             owner=owner,
             repo=repo,
             tag=tag,
-            shortcuts=shortcuts,
-            no_shortcuts=no_shortcuts,
+            links=links,
+            no_links=no_links,
         )
     if _check_file_ext(path, ".whl"):
         return install_wheel(
@@ -783,8 +783,8 @@ def install(
             owner=owner,
             repo=repo,
             tag=tag,
-            shortcuts=shortcuts,
-            no_shortcuts=no_shortcuts,
+            links=links,
+            no_links=no_links,
             expected_paths=expected_paths,
         )
     if _check_file_ext(path, [".appimage", ".AppImage"]):
@@ -794,8 +794,8 @@ def install(
             owner=owner,
             repo=repo,
             tag=tag,
-            shortcuts=shortcuts,
-            no_shortcuts=no_shortcuts,
+            links=links,
+            no_links=no_links,
         )
     if _check_file_ext(path, ".app") and path.is_dir():
         return install_app_bundle(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
@@ -810,8 +810,8 @@ def install_tar(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    shortcuts: Sequence[tuple[str, str]] | None = None,
-    no_shortcuts: bool = False,
+    links: Sequence[tuple[str, str]] | None = None,
+    no_links: bool = False,
 ) -> InstallInfo:
     path = _install_path(source)
     context = _install_context(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
@@ -853,8 +853,8 @@ def install_tar(
     executable_paths, link_paths, shortcut_paths = _create_launchers(
         context,
         _detect_executables(extracted),
-        shortcuts=shortcuts,
-        no_shortcuts=no_shortcuts,
+        links=links,
+        no_links=no_links,
     )
     return InstallInfo(
         source_path=path,
@@ -877,8 +877,8 @@ def install_zip(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    shortcuts: Sequence[tuple[str, str]] | None = None,
-    no_shortcuts: bool = False,
+    links: Sequence[tuple[str, str]] | None = None,
+    no_links: bool = False,
 ) -> InstallInfo:
     path = _install_path(source)
     context = _install_context(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
@@ -911,8 +911,8 @@ def install_zip(
     executable_paths, link_paths, shortcut_paths = _create_launchers(
         context,
         _detect_executables(extracted),
-        shortcuts=shortcuts,
-        no_shortcuts=no_shortcuts,
+        links=links,
+        no_links=no_links,
     )
     return InstallInfo(
         source_path=path,
@@ -1000,7 +1000,7 @@ def install_pipx(
                 owner=owner,
                 repo=repo,
                 tag=tag,
-                no_shortcuts=True,
+                no_links=True,
             )
         else:
             extracted = install_zip(
@@ -1010,7 +1010,7 @@ def install_pipx(
                 owner=owner,
                 repo=repo,
                 tag=tag,
-                no_shortcuts=True,
+                no_links=True,
             )
         install_source = extracted.destination
         extracted_paths = extracted.extracted_paths
@@ -1055,8 +1055,8 @@ def install_windows(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    shortcuts: Sequence[tuple[str, str]] | None = None,
-    no_shortcuts: bool = False,
+    links: Sequence[tuple[str, str]] | None = None,
+    no_links: bool = False,
     expected_paths: Sequence[str | Path] | None = None,
 ) -> InstallInfo:
     source_path = Path(path).expanduser()
@@ -1076,8 +1076,8 @@ def install_windows(
         _selected, link_paths, shortcut_paths = _create_launchers(
             context,
             (executable_path,),
-            shortcuts=shortcuts,
-            no_shortcuts=no_shortcuts,
+            links=links,
+            no_links=no_links,
         )
         return InstallInfo(
             source_path=source_path,
@@ -1160,8 +1160,8 @@ def install_appimage(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    shortcuts: Sequence[tuple[str, str]] | None = None,
-    no_shortcuts: bool = False,
+    links: Sequence[tuple[str, str]] | None = None,
+    no_links: bool = False,
 ) -> InstallInfo:
     source_path = Path(path).expanduser()
     context = _install_context(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
@@ -1179,8 +1179,8 @@ def install_appimage(
     _selected, link_paths, shortcut_paths = _create_launchers(
         context,
         (installed_path,),
-        shortcuts=shortcuts,
-        no_shortcuts=no_shortcuts,
+        links=links,
+        no_links=no_links,
     )
     return InstallInfo(
         source_path=source_path,

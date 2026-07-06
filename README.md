@@ -54,9 +54,9 @@ gtr release latest --owner OWNER --repo REPO
 gtr release get --owner OWNER --repo REPO TAG
 
 gtr download --owner OWNER --repo REPO --ext .tar.gz [--tag TAG]
-gtr install [-k|--keep-source] [-s|--shortcut NAME:PATH ... | --no-shortcuts] PATH
+gtr install [-k|--keep-source] [-l|--link NAME:PATH ... | --no-links] PATH
 gtr install -u|--untrusted -o|--owner OWNER -r|--repo REPO -t|--tag TAG \
-  [-s|--shortcut NAME:PATH ... | --no-shortcuts] PATH
+  [-l|--link NAME:PATH ... | --no-links] PATH
 gtr install --venv PATH PATH_TO_WHEEL.whl
 gtr install --pipx [--name NAME] PATH
 
@@ -76,7 +76,7 @@ Use `gtr install --pipx PATH` for Python application archives or wheels that exp
 
 Use `gtr install --untrusted --owner OWNER --repo REPO --tag TAG PATH` to install a local file outside `APP_DIR`. The provided owner/repo/tag context determines the destination under `APP_DIR`; slash-containing tags replace `/` with `-` only for the directory name.
 
-Shortcut creation creates command links/wrappers in `APP_DIR/bin` and user-menu shortcuts for the current platform. Use repeatable `--shortcut NAME:PATH` to create exact shortcuts and skip auto-detection. If no shortcut option is provided, executable candidates are auto-detected and selected interactively when stdin is a TTY; use `--no-shortcuts` to skip shortcut creation entirely.
+Link creation creates command links/wrappers in `APP_DIR/bin` and user-menu shortcuts for the current platform. Use repeatable `--link NAME:PATH` to create exact links and skip auto-detection. If no link option is provided, executable candidates are auto-detected and selected interactively when stdin is a TTY; use `--no-links` to skip link creation entirely.
 
 Use `gtr ensurepath` or `gtr.ensure_path()` to ensure `APP_DIR/bin` is available on `PATH`. On Linux and macOS, GTR detects the current shell and appends to the matching user shell file. On Windows, GTR updates the current user's PATH registry entry and falls back to the PowerShell profile if registry updates are unavailable.
 
