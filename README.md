@@ -58,6 +58,7 @@ gtr install [-k|--keep-source] [-s|--shortcut NAME:PATH ... | --no-shortcuts] PA
 gtr install -u|--untrusted -o|--owner OWNER -r|--repo REPO -t|--tag TAG \
   [-s|--shortcut NAME:PATH ... | --no-shortcuts] PATH
 gtr install --venv PATH PATH_TO_WHEEL.whl
+gtr install --pipx [--name NAME] PATH
 
 gtr ensurepath
 gtr config
@@ -70,6 +71,8 @@ Downloads are saved under `APP_DIR/{owner}/{repo}/{tag}/{filename}`. If a tag co
 By default, `gtr install` only accepts paths inside that downloaded layout. Archives are extracted into the same `APP_DIR/{owner}/{repo}/{tag}` directory as the downloaded asset, and AppImage files are marked executable in place.
 
 Python wheel assets (`.whl`) can be downloaded like other release assets and installed only into an explicit virtual environment root with `gtr install --venv PATH WHEEL.whl`. The virtual environment must contain `pyvenv.cfg`; GTR runs that environment's Python with `-m pip install` and deletes the wheel after a successful install unless `--keep-source` is used.
+
+Use `gtr install --pipx PATH` for Python application archives or wheels that expose command-line entry points. GTR invokes `pipx` through the current Python environment, deletes the source after a successful install unless `--keep-source` is used, and passes `--name NAME` to pipx as a suffix when provided. With `--keep-source`, archive sources are also extracted into the repo/tag directory and pipx installs from that extracted directory.
 
 Use `gtr install --untrusted --owner OWNER --repo REPO --tag TAG PATH` to install a local file outside `APP_DIR`. The provided owner/repo/tag context determines the destination under `APP_DIR`; slash-containing tags replace `/` with `-` only for the directory name.
 

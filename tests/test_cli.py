@@ -120,6 +120,8 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         shortcuts: tuple[tuple[str, str], ...] | None,
         no_shortcuts: bool,
         venv: str | None,
+        pipx: bool,
+        pipx_name: str | None,
     ) -> InstallInfo:
         called["path"] = path
         called["keep_source"] = keep_source
@@ -130,6 +132,8 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         called["shortcuts"] = shortcuts
         called["no_shortcuts"] = no_shortcuts
         called["venv"] = venv
+        called["pipx"] = pipx
+        called["pipx_name"] = pipx_name
         return InstallInfo(
             source_path=Path(path),
             destination=tmp_path / "apps",
@@ -153,6 +157,8 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         "shortcuts": None,
         "no_shortcuts": False,
         "venv": None,
+        "pipx": False,
+        "pipx_name": None,
     }
     assert capsys.readouterr().out == (
         f"Installed tool.zip as archive into {tmp_path / 'apps'} source_removed=False\n"
@@ -173,6 +179,8 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
         shortcuts: tuple[tuple[str, str], ...] | None,
         no_shortcuts: bool,
         venv: str | None,
+        pipx: bool,
+        pipx_name: str | None,
     ) -> InstallInfo:
         called.update(
             {
@@ -185,6 +193,8 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
                 "shortcuts": shortcuts,
                 "no_shortcuts": no_shortcuts,
                 "venv": venv,
+                "pipx": pipx,
+                "pipx_name": pipx_name,
             }
         )
         return InstallInfo(
@@ -220,6 +230,8 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
         "shortcuts": None,
         "no_shortcuts": False,
         "venv": None,
+        "pipx": False,
+        "pipx_name": None,
     }
 
 
@@ -237,6 +249,8 @@ def test_install_command_passes_shortcut_specs(monkeypatch, tmp_path) -> None:
         shortcuts: tuple[tuple[str, str], ...] | None,
         no_shortcuts: bool,
         venv: str | None,
+        pipx: bool,
+        pipx_name: str | None,
     ) -> InstallInfo:
         called.update(
             {
@@ -244,6 +258,8 @@ def test_install_command_passes_shortcut_specs(monkeypatch, tmp_path) -> None:
                 "shortcuts": shortcuts,
                 "no_shortcuts": no_shortcuts,
                 "venv": venv,
+                "pipx": pipx,
+                "pipx_name": pipx_name,
             }
         )
         return InstallInfo(
@@ -272,6 +288,8 @@ def test_install_command_passes_shortcut_specs(monkeypatch, tmp_path) -> None:
         "shortcuts": (("Toolbox", "bin/tool"), ("Other", "bin/other")),
         "no_shortcuts": False,
         "venv": None,
+        "pipx": False,
+        "pipx_name": None,
     }
 
 
@@ -289,8 +307,19 @@ def test_install_command_passes_no_shortcuts(monkeypatch, tmp_path) -> None:
         shortcuts: tuple[tuple[str, str], ...] | None,
         no_shortcuts: bool,
         venv: str | None,
+        pipx: bool,
+        pipx_name: str | None,
     ) -> InstallInfo:
-        called.update({"path": path, "shortcuts": shortcuts, "no_shortcuts": no_shortcuts, "venv": venv})
+        called.update(
+            {
+                "path": path,
+                "shortcuts": shortcuts,
+                "no_shortcuts": no_shortcuts,
+                "venv": venv,
+                "pipx": pipx,
+                "pipx_name": pipx_name,
+            }
+        )
         return InstallInfo(
             source_path=Path(path),
             destination=tmp_path / "apps",
@@ -303,7 +332,14 @@ def test_install_command_passes_no_shortcuts(monkeypatch, tmp_path) -> None:
 
     cli.main(["install", "--no-shortcuts", "tool.zip"])
 
-    assert called == {"path": "tool.zip", "shortcuts": None, "no_shortcuts": True, "venv": None}
+    assert called == {
+        "path": "tool.zip",
+        "shortcuts": None,
+        "no_shortcuts": True,
+        "venv": None,
+        "pipx": False,
+        "pipx_name": None,
+    }
 
 
 def test_install_command_passes_venv(monkeypatch, tmp_path) -> None:
@@ -320,8 +356,10 @@ def test_install_command_passes_venv(monkeypatch, tmp_path) -> None:
         shortcuts: tuple[tuple[str, str], ...] | None,
         no_shortcuts: bool,
         venv: str | None,
+        pipx: bool,
+        pipx_name: str | None,
     ) -> InstallInfo:
-        called.update({"path": path, "venv": venv})
+        called.update({"path": path, "venv": venv, "pipx": pipx, "pipx_name": pipx_name})
         return InstallInfo(
             source_path=Path(path),
             destination=tmp_path / "apps",
@@ -334,7 +372,40 @@ def test_install_command_passes_venv(monkeypatch, tmp_path) -> None:
 
     cli.main(["install", "--venv", "venv", "tool.whl"])
 
-    assert called == {"path": "tool.whl", "venv": "venv"}
+    assert called == {"path": "tool.whl", "venv": "venv", "pipx": False, "pipx_name": None}
+
+
+def test_install_command_passes_pipx_options(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_install(
+        path: str,
+        *,
+        keep_source: bool,
+        untrusted: bool,
+        owner: str | None,
+        repo: str | None,
+        tag: str | None,
+        shortcuts: tuple[tuple[str, str], ...] | None,
+        no_shortcuts: bool,
+        venv: str | None,
+        pipx: bool,
+        pipx_name: str | None,
+    ) -> InstallInfo:
+        called.update({"path": path, "pipx": pipx, "pipx_name": pipx_name})
+        return InstallInfo(
+            source_path=Path(path),
+            destination=tmp_path / "apps",
+            extracted_paths=(),
+            kind="pipx",
+            keep_source=keep_source,
+        )
+
+    monkeypatch.setattr(cli, "install", fake_install)
+
+    cli.main(["install", "--pipx", "--name", "tool", "tool.tar.gz"])
+
+    assert called == {"path": "tool.tar.gz", "pipx": True, "pipx_name": "tool"}
 
 
 def test_install_command_rejects_invalid_shortcut() -> None:

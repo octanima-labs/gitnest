@@ -24,6 +24,7 @@ classifiers = [
 ]
 dependencies = [
   "2ning",
+  "pipx",
   "PyYAML",
   "requests",
 ]

@@ -21,8 +21,10 @@ INSTALL_WINDOWS_INSTALLER = "windows_installer"
 INSTALL_APPIMAGE = "appimage"
 INSTALL_APP_BUNDLE = "app_bundle"
 INSTALL_PYTHON_WHEEL = "python_wheel"
+INSTALL_PIPX = "pipx"
 INSTALLER_NAME_MARKERS = ("setup", "installer", "install")
 WINDOWS_EXECUTABLE_SUFFIXES = {".exe", ".bat", ".cmd", ".ps1"}
+PIPX_EXTENSIONS = [".tar", ".tgz", ".tar.gz", ".zip", ".whl"]
 
 
 @dataclass(frozen=True)
@@ -289,6 +291,18 @@ def _venv_python(venv: str | Path | None) -> Path:
     if not python.is_file():
         raise ValueError(f"Virtual environment Python executable does not exist: {python}")
     return python
+
+
+def _is_archive_path(path: Path) -> bool:
+    return _check_file_ext(path, [".tar", ".tgz", ".tar.gz", ".zip"])
+
+
+def _pipx_command(source_path: Path, name: str | None) -> list[str]:
+    command = [sys.executable, "-m", "pipx", "install"]
+    if name is not None:
+        command.extend(["--suffix", _path_segment(name, "name")])
+    command.append(str(source_path))
+    return command
 
 
 def _safe_member_path(name: str) -> PurePosixPath:
@@ -714,9 +728,21 @@ def install(
     no_shortcuts: bool = False,
     expected_paths: Sequence[str | Path] | None = None,
     venv: str | Path | None = None,
+    pipx: bool = False,
+    pipx_name: str | None = None,
 ) -> InstallInfo:
     path = _install_path(source)
     _install_destination(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    if pipx:
+        return install_pipx(
+            path,
+            keep_source=keep_source,
+            untrusted=untrusted,
+            owner=owner,
+            repo=repo,
+            tag=tag,
+            name=pipx_name,
+        )
     if _check_file_ext(path, [".tar", ".tgz", ".tar.gz"]):
         return install_tar(
             path,
@@ -940,6 +966,79 @@ def install_wheel(
         destination=context.destination,
         extracted_paths=(),
         kind=INSTALL_PYTHON_WHEEL,
+        notes=notes,
+        keep_source=keep_source,
+        source_removed=source_removed,
+        process_id=process_id,
+        exit_code=exit_code,
+    )
+
+
+def install_pipx(
+    path: str | Path,
+    *,
+    keep_source: bool = False,
+    untrusted: bool = False,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+    name: str | None = None,
+) -> InstallInfo:
+    source_path = Path(path).expanduser()
+    context = _install_context(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    if not _check_file_ext(source_path, PIPX_EXTENSIONS):
+        raise ValueError(f"Unsupported pipx install source: {source_path.name}")
+
+    install_source = source_path
+    extracted_paths: tuple[Path, ...] = ()
+    if keep_source and _is_archive_path(source_path):
+        if _check_file_ext(source_path, [".tar", ".tgz", ".tar.gz"]):
+            extracted = install_tar(
+                source_path,
+                keep_source=True,
+                untrusted=untrusted,
+                owner=owner,
+                repo=repo,
+                tag=tag,
+                no_shortcuts=True,
+            )
+        else:
+            extracted = install_zip(
+                source_path,
+                keep_source=True,
+                untrusted=untrusted,
+                owner=owner,
+                repo=repo,
+                tag=tag,
+                no_shortcuts=True,
+            )
+        install_source = extracted.destination
+        extracted_paths = extracted.extracted_paths
+
+    try:
+        process_id, exit_code = _run_process(_pipx_command(install_source, name))
+    except OSError as exc:
+        return InstallInfo(
+            source_path=source_path,
+            destination=context.destination,
+            extracted_paths=extracted_paths,
+            kind=INSTALL_PIPX,
+            notes=(f"pipx installer could not be started: {exc}",),
+            keep_source=keep_source,
+        )
+
+    source_removed = False
+    if exit_code == 0:
+        source_removed = _delete_source(source_path, keep_source=keep_source)
+        notes = (f"pipx installed {install_source}.",)
+    else:
+        notes = (f"pipx install exited with code {exit_code}; source was kept.",)
+
+    return InstallInfo(
+        source_path=source_path,
+        destination=context.destination,
+        extracted_paths=extracted_paths,
+        kind=INSTALL_PIPX,
         notes=notes,
         keep_source=keep_source,
         source_removed=source_removed,

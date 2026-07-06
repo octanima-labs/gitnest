@@ -724,6 +724,104 @@ def test_install_wheel_keeps_source_on_nonzero_exit(monkeypatch, tmp_path) -> No
     assert path.exists()
 
 
+def test_install_pipx_archive_deletes_source_on_success(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool.tar.gz")
+    path.write_bytes(b"archive")
+    called: dict[str, object] = {}
+
+    def popen(command: list[str]) -> _Process:
+        called["command"] = command
+        return _Process(pid=654, exit_code=0)
+
+    monkeypatch.setattr(utils.subprocess, "Popen", popen)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(path, pipx=True)
+
+    assert result.kind == "pipx"
+    assert called == {"command": [sys.executable, "-m", "pipx", "install", str(path)]}
+    assert result.process_id == 654
+    assert result.exit_code == 0
+    assert result.source_removed is True
+    assert not path.exists()
+
+
+def test_install_pipx_wheel_passes_suffix_name(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool-1.0.0-py3-none-any.whl")
+    path.write_bytes(b"wheel")
+    called: dict[str, object] = {}
+
+    def popen(command: list[str]) -> _Process:
+        called["command"] = command
+        return _Process(pid=654, exit_code=0)
+
+    monkeypatch.setattr(utils.subprocess, "Popen", popen)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(path, pipx=True, pipx_name="tool")
+
+    assert result.kind == "pipx"
+    assert called == {
+        "command": [sys.executable, "-m", "pipx", "install", "--suffix", "tool", str(path)]
+    }
+    assert result.source_removed is True
+    assert not path.exists()
+
+
+def test_install_pipx_archive_keep_source_extracts_and_installs_directory(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool.tar.gz")
+    _tar_archive(path, {"tool/pyproject.toml": b"[project]\nname = 'tool'\n"})
+    called: dict[str, object] = {}
+
+    def popen(command: list[str]) -> _Process:
+        called["command"] = command
+        return _Process(pid=654, exit_code=0)
+
+    monkeypatch.setattr(utils.subprocess, "Popen", popen)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(path, keep_source=True, pipx=True)
+
+    destination = path.parent
+    assert result.kind == "pipx"
+    assert called == {"command": [sys.executable, "-m", "pipx", "install", str(destination)]}
+    assert result.extracted_paths == (destination / "pyproject.toml",)
+    assert result.source_removed is False
+    assert path.exists()
+    assert (destination / "pyproject.toml").exists()
+
+
+def test_install_pipx_keeps_source_on_nonzero_exit(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool.zip")
+    path.write_bytes(b"archive")
+    monkeypatch.setattr(utils.subprocess, "Popen", lambda command: _Process(pid=654, exit_code=1))
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(path, pipx=True)
+
+    assert result.kind == "pipx"
+    assert result.exit_code == 1
+    assert result.source_removed is False
+    assert path.exists()
+
+
+def test_install_pipx_rejects_unsupported_extension(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool.exe")
+    path.write_bytes(b"exe")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(ValueError, match="Unsupported pipx install source"):
+        install(path, pipx=True)
+
+
 def test_install_rejects_outsourced_tools(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     path = tmp_path / "Tool.AppImage"

@@ -169,6 +169,8 @@ def _install(args: Namespace) -> None:
             raise ValueError("--owner, --repo, and --tag must be provided with --untrusted")
     elif has_context:
         raise ValueError("--owner, --repo, and --tag can only be used with --untrusted")
+    if args.name is not None and not args.pipx:
+        raise ValueError("--name can only be used with --pipx")
 
     info = install(
         args.path,
@@ -182,6 +184,8 @@ def _install(args: Namespace) -> None:
         else None,
         no_shortcuts=args.no_shortcuts,
         venv=args.venv,
+        pipx=args.pipx,
+        pipx_name=args.name,
     )
     _print_install(info, yaml_output=args.yaml)
 
@@ -262,6 +266,8 @@ def _parser() -> ArgumentParser:
     install_parser.add_argument("-r", "--repo")
     install_parser.add_argument("-t", "--tag")
     install_parser.add_argument("--venv", help="virtual environment root for Python wheel installs")
+    install_parser.add_argument("--pipx", action="store_true", help="install a Python app asset with pipx")
+    install_parser.add_argument("--name", help="pipx suffix name for --pipx installs")
     shortcut_group = install_parser.add_mutually_exclusive_group()
     shortcut_group.add_argument("-s", "--shortcut", action="append")
     shortcut_group.add_argument("--no-shortcuts", action="store_true")
