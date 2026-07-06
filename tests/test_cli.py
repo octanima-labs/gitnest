@@ -7,7 +7,7 @@ import yaml
 
 from gtr import __main__ as cli
 from gtr.remotes import AssetInfo, CommitInfo, DownloadInfo, Github, ReleaseInfo, TagInfo
-from gtr.utils import EnsurePathInfo, InstallInfo
+from gtr.utils import EnsurePathInfo, InstallInfo, UninstallInfo
 
 
 def _release() -> ReleaseInfo:
@@ -433,6 +433,89 @@ def test_install_command_requires_context_with_untrusted() -> None:
 def test_install_command_rejects_context_without_untrusted() -> None:
     with pytest.raises(ValueError, match="can only be used with --untrusted"):
         cli.main(["install", "--owner", "apple", "tool.zip"])
+
+
+def test_uninstall_command_passes_selectors(monkeypatch, capsys, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_uninstall(
+        name: str,
+        *,
+        keep_source: bool,
+        tag: str | None,
+        install_id: str | None,
+    ) -> UninstallInfo:
+        called.update(
+            {
+                "name": name,
+                "keep_source": keep_source,
+                "tag": tag,
+                "install_id": install_id,
+            }
+        )
+        return UninstallInfo(
+            name=name,
+            owner="apple",
+            repo="swift-protobuf",
+            tag="v1.0.0",
+            install_id="record-1",
+            destination=tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",
+            removed_paths=(tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",),
+            metadata_removed=True,
+        )
+
+    monkeypatch.setattr(cli, "uninstall", fake_uninstall)
+
+    cli.main(["uninstall", "--keep-source", "--tag", "v1.0.0", "--id", "record-1", "swift-protobuf"])
+
+    assert called == {
+        "name": "swift-protobuf",
+        "keep_source": True,
+        "tag": "v1.0.0",
+        "install_id": "record-1",
+    }
+    assert capsys.readouterr().out == (
+        "Uninstalled apple/swift-protobuf v1.0.0 id=record-1 "
+        "removed_paths=1 kept_paths=0\n"
+    )
+
+
+def test_uninstall_command_prints_yaml(monkeypatch, capsys, tmp_path) -> None:
+    info = UninstallInfo(
+        name="swift-protobuf",
+        owner="apple",
+        repo="swift-protobuf",
+        tag="v1.0.0",
+        install_id="record-1",
+        destination=tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",
+        keep_source=True,
+        kept_paths=(tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",),
+        pipx_name="tool",
+        pipx_process_id=123,
+        pipx_exit_code=0,
+        metadata_removed=True,
+    )
+    monkeypatch.setattr(cli, "uninstall", lambda name, **kwargs: info)
+
+    cli.main(["uninstall", "--yaml", "swift-protobuf"])
+
+    assert yaml.safe_load(capsys.readouterr().out) == {
+        "name": "swift-protobuf",
+        "owner": "apple",
+        "repo": "swift-protobuf",
+        "tag": "v1.0.0",
+        "install_id": "record-1",
+        "destination": str(info.destination),
+        "keep_source": True,
+        "removed_paths": [],
+        "kept_paths": [str(info.destination)],
+        "missing_paths": [],
+        "pipx_name": "tool",
+        "pipx_process_id": 123,
+        "pipx_exit_code": 0,
+        "metadata_removed": True,
+        "notes": [],
+    }
 
 
 def test_ensurepath_command_prints_human_output(monkeypatch, capsys, tmp_path) -> None:

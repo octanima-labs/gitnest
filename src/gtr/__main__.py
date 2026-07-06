@@ -11,7 +11,7 @@ import yaml
 
 from .config import CONF
 from .remotes import CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, TagInfo
-from .utils import EnsurePathInfo, InstallInfo, ensure_path, install
+from .utils import EnsurePathInfo, InstallInfo, UninstallInfo, ensure_path, install, uninstall
 
 
 @dataclass(frozen=True)
@@ -78,6 +78,17 @@ def _print_install(info: InstallInfo, *, yaml_output: bool) -> None:
     print(
         f"Installed {info.source_path.name} as {info.kind} into {info.destination} "
         f"source_removed={info.source_removed}{process}"
+    )
+
+
+def _print_uninstall(info: UninstallInfo, *, yaml_output: bool) -> None:
+    if yaml_output:
+        _print_yaml(info)
+        return
+    pipx = f" pipx_exit_code={info.pipx_exit_code}" if info.pipx_exit_code is not None else ""
+    print(
+        f"Uninstalled {info.owner}/{info.repo} {info.tag} id={info.install_id} "
+        f"removed_paths={len(info.removed_paths)} kept_paths={len(info.kept_paths)}{pipx}"
     )
 
 
@@ -190,6 +201,16 @@ def _install(args: Namespace) -> None:
     _print_install(info, yaml_output=args.yaml)
 
 
+def _uninstall(args: Namespace) -> None:
+    info = uninstall(
+        args.name,
+        keep_source=args.keep_source,
+        tag=args.tag,
+        install_id=args.id,
+    )
+    _print_uninstall(info, yaml_output=args.yaml)
+
+
 def _ensure_path(args: Namespace) -> None:
     _print_ensure_path(ensure_path(), yaml_output=args.yaml)
 
@@ -273,6 +294,19 @@ def _parser() -> ArgumentParser:
     link_group.add_argument("--no-links", action="store_true")
     install_parser.add_argument("path")
     install_parser.set_defaults(func=_install)
+
+    uninstall_parser = subparsers.add_parser("uninstall")
+    uninstall_parser.add_argument(
+        "--yaml",
+        action="store_true",
+        default=SUPPRESS,
+        help="print structured YAML output",
+    )
+    uninstall_parser.add_argument("-k", "--keep-source", action="store_true")
+    uninstall_parser.add_argument("--tag")
+    uninstall_parser.add_argument("--id")
+    uninstall_parser.add_argument("name")
+    uninstall_parser.set_defaults(func=_uninstall)
 
     ensurepath = subparsers.add_parser("ensurepath")
     ensurepath.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")

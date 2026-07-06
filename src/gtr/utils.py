@@ -8,13 +8,23 @@ import zipfile
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from shutil import move
+from shutil import move, rmtree
 import subprocess
 import sys
 from typing import Any
 
 from .config import CONF
-from .metadata import InstallMetadata, new_install_id, record_install
+from .metadata import (
+    InstallMetadata,
+    InstallRecord,
+    delete_install_record,
+    installed_records,
+    load_metadata,
+    new_install_id,
+    record_install,
+    resolve_repo_key,
+    save_metadata,
+)
 from .remotes import DownloadInfo
 
 INSTALL_ARCHIVE = "archive"
@@ -47,6 +57,25 @@ class InstallInfo:
     verified_paths: tuple[Path, ...] = ()
     installed_programs: tuple[str, ...] = ()
     pipx_name: str | None = None
+
+
+@dataclass(frozen=True)
+class UninstallInfo:
+    name: str
+    owner: str
+    repo: str
+    tag: str
+    install_id: str
+    destination: Path
+    keep_source: bool = False
+    removed_paths: tuple[Path, ...] = ()
+    kept_paths: tuple[Path, ...] = ()
+    missing_paths: tuple[Path, ...] = ()
+    pipx_name: str | None = None
+    pipx_process_id: int | None = None
+    pipx_exit_code: int | None = None
+    metadata_removed: bool = False
+    notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -265,6 +294,125 @@ def _record_successful_install(context: _InstallContext, info: InstallInfo) -> N
         ),
         path=metadata_file,
     )
+
+
+def _metadata_file() -> Path:
+    return _app_dir() / ".gtr"
+
+
+def _record_paths(record: InstallRecord, key: str) -> tuple[Path, ...]:
+    values = record.data.get(key, [])
+    if values is None:
+        return ()
+    if not isinstance(values, list):
+        raise ValueError(f"Invalid gtr metadata path list: {key}")
+    return tuple(Path(str(value)).expanduser() for value in values)
+
+
+def _record_path(record: InstallRecord, key: str) -> Path | None:
+    value = record.data.get(key)
+    if value is None:
+        return None
+    return Path(str(value)).expanduser()
+
+
+def _matching_uninstall_records(
+    data: dict[str, Any],
+    name: str,
+    *,
+    tag: str | None,
+    install_id: str | None,
+) -> list[InstallRecord]:
+    repo_key = resolve_repo_key(data, name)
+    records = [record for record in installed_records(data) if record.repo_key == repo_key]
+    if tag is not None:
+        records = [record for record in records if record.tag == tag]
+    if install_id is not None:
+        records = [record for record in records if record.id == install_id]
+    if not records:
+        selectors = []
+        if tag is not None:
+            selectors.append(f"tag={tag}")
+        if install_id is not None:
+            selectors.append(f"id={install_id}")
+        suffix = f" ({', '.join(selectors)})" if selectors else ""
+        raise ValueError(f"No install record matches: {name}{suffix}")
+    return records
+
+
+def _record_choice(record: InstallRecord) -> str:
+    source_path = _record_path(record, "source_path")
+    source = f" source={source_path.name}" if source_path is not None else ""
+    return f"{record.id} tag={record.tag}{source} destination={record.destination}"
+
+
+def _selection_error(records: Sequence[InstallRecord]) -> ValueError:
+    choices = "\n".join(f"{index}. {_record_choice(record)}" for index, record in enumerate(records, 1))
+    return ValueError(f"Multiple install records match. Select with --tag or --id:\n{choices}")
+
+
+def _select_uninstall_record(records: Sequence[InstallRecord]) -> InstallRecord:
+    if len(records) == 1:
+        return records[0]
+    if not sys.stdin.isatty():
+        raise _selection_error(records)
+
+    print("Select install record to uninstall:")
+    for index, record in enumerate(records, 1):
+        print(f"{index}. {_record_choice(record)}")
+    selection = input("Selection: ").strip()
+    try:
+        selected = int(selection)
+    except ValueError as exc:
+        raise ValueError(f"Invalid install record selection: {selection}") from exc
+    if selected < 1 or selected > len(records):
+        raise ValueError(f"Install record selection out of range: {selected}")
+    return records[selected - 1]
+
+
+def _remove_file_or_link(path: Path) -> tuple[Path | None, Path | None]:
+    try:
+        if path.is_dir() and not path.is_symlink():
+            rmtree(path)
+        else:
+            path.unlink()
+    except FileNotFoundError:
+        return None, path
+    return path, None
+
+
+def _remove_paths(paths: Sequence[Path]) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    removed: list[Path] = []
+    missing: list[Path] = []
+    for path in paths:
+        removed_path, missing_path = _remove_file_or_link(path)
+        if removed_path is not None:
+            removed.append(removed_path)
+        if missing_path is not None:
+            missing.append(missing_path)
+    return tuple(removed), tuple(missing)
+
+
+def _pipx_uninstall(pipx_name: str) -> tuple[int | None, int | None, str | None]:
+    try:
+        process_id, exit_code, output = _run_process_output(
+            [sys.executable, "-m", "pipx", "uninstall", pipx_name]
+        )
+    except OSError as exc:
+        return None, None, f"pipx uninstall could not be started for {pipx_name}: {exc}"
+    if exit_code != 0:
+        return process_id, exit_code, f"pipx uninstall for {pipx_name} exited with code {exit_code}."
+    if output.strip():
+        return process_id, exit_code, output.strip()
+    return process_id, exit_code, None
+
+
+def _should_remove_destination(record: InstallRecord, *, keep_source: bool) -> bool:
+    if keep_source:
+        return False
+    if record.data.get("kind") == INSTALL_WINDOWS_INSTALLER:
+        return False
+    return True
 
 
 def _registry_string(key: Any, name: str, registry: Any) -> str | None:
@@ -781,6 +929,92 @@ def ensure_path() -> EnsurePathInfo:
     if sys.platform == "win32":
         return _ensure_windows_registry_path(target)
     return _ensure_posix_path(target)
+
+
+def uninstall(
+    name: str,
+    *,
+    keep_source: bool = False,
+    tag: str | None = None,
+    install_id: str | None = None,
+) -> UninstallInfo:
+    data = load_metadata(_metadata_file())
+    matches = _matching_uninstall_records(data, name, tag=tag, install_id=install_id)
+    record = _select_uninstall_record(matches)
+    remove_destination = _should_remove_destination(record, keep_source=keep_source)
+    if remove_destination:
+        other_records = [
+            item
+            for item in installed_records(data)
+            if item.repo_key == record.repo_key
+            and item.id != record.id
+            and item.destination == record.destination
+        ]
+        if other_records:
+            choices = ", ".join(item.id for item in other_records)
+            raise ValueError(
+                "Cannot remove shared tag directory; other install records use it: " f"{choices}"
+            )
+
+    notes: list[str] = []
+    removed_paths: list[Path] = []
+    missing_paths: list[Path] = []
+    kept_paths: list[Path] = []
+
+    launcher_paths = (*_record_paths(record, "link_paths"), *_record_paths(record, "shortcut_paths"))
+    removed, missing = _remove_paths(launcher_paths)
+    removed_paths.extend(removed)
+    missing_paths.extend(missing)
+
+    pipx_name = record.data.get("pipx_name")
+    pipx_process_id: int | None = None
+    pipx_exit_code: int | None = None
+    if isinstance(pipx_name, str) and pipx_name:
+        pipx_process_id, pipx_exit_code, pipx_note = _pipx_uninstall(pipx_name)
+        if pipx_note is not None:
+            notes.append(pipx_note)
+    else:
+        pipx_name = None
+
+    if record.data.get("kind") == INSTALL_WINDOWS_INSTALLER:
+        notes.append("System uninstall for Windows installer records is not supported yet.")
+
+    if keep_source:
+        kept_paths.append(record.destination)
+    elif remove_destination:
+        removed, missing = _remove_paths((record.destination,))
+        removed_paths.extend(removed)
+        missing_paths.extend(missing)
+    else:
+        source_path = _record_path(record, "source_path")
+        if source_path is not None:
+            removed, missing = _remove_paths((source_path,))
+            removed_paths.extend(removed)
+            missing_paths.extend(missing)
+
+    delete_install_record(data, record.repo_key, record.id)
+    save_metadata(data, _metadata_file())
+    if missing_paths:
+        missing_note = ", ".join(str(path) for path in missing_paths)
+        notes.append(f"Already missing paths were ignored: {missing_note}")
+
+    return UninstallInfo(
+        name=name,
+        owner=record.owner,
+        repo=record.repo,
+        tag=record.tag,
+        install_id=record.id,
+        destination=record.destination,
+        keep_source=keep_source,
+        removed_paths=tuple(removed_paths),
+        kept_paths=tuple(kept_paths),
+        missing_paths=tuple(missing_paths),
+        pipx_name=pipx_name,
+        pipx_process_id=pipx_process_id,
+        pipx_exit_code=pipx_exit_code,
+        metadata_removed=True,
+        notes=tuple(notes),
+    )
 
 
 def install(

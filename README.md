@@ -59,6 +59,7 @@ gtr install -u|--untrusted -o|--owner OWNER -r|--repo REPO -t|--tag TAG \
   [-l|--link NAME:PATH ... | --no-links] PATH
 gtr install --venv PATH PATH_TO_WHEEL.whl
 gtr install --pipx [--name NAME] PATH
+gtr uninstall [-k|--keep-source] [--tag TAG] [--id ID] NAME
 
 gtr ensurepath
 gtr config
@@ -73,6 +74,10 @@ By default, `gtr install` only accepts paths inside that downloaded layout. Arch
 Python wheel assets (`.whl`) can be downloaded like other release assets and installed only into an explicit virtual environment root with `gtr install --venv PATH WHEEL.whl`. The virtual environment must contain `pyvenv.cfg`; GTR runs that environment's Python with `-m pip install` and deletes the wheel after a successful install unless `--keep-source` is used.
 
 Use `gtr install --pipx PATH` for Python application archives or wheels that expose command-line entry points. GTR invokes `pipx` through the current Python environment, deletes the source after a successful install unless `--keep-source` is used, and passes `--name NAME` to pipx as a suffix when provided. With `--keep-source`, archive sources are also extracted into the repo/tag directory and pipx installs from that extracted directory.
+
+Successful installs are recorded as YAML metadata in `APP_DIR/.gtr`, grouped by `owner/repo` with multiple install records per repo. Records include the installed tag, source and destination paths, extracted executables, created links and shortcuts, process details, notes, and the pipx package name when applicable. Failed process installs are not recorded. For pipx installs, GTR stores `--name` when provided; otherwise it parses pipx output and raises if the installed package name cannot be determined.
+
+Use `gtr uninstall NAME` to remove an installed record from metadata and clean up recorded artifacts. `NAME` can be exact `owner/repo` or a unique repo name. If multiple records match, use `--tag TAG` or `--id ID`; when stdin is interactive, GTR prompts for a record, otherwise it fails with choices. By default uninstall removes recorded links and shortcuts, runs best-effort `pipx uninstall` when a pipx package name is known, and removes the whole `APP_DIR/{owner}/{repo}/{tag}` directory. Use `--keep-source` to keep destination files while still removing links/shortcuts and pipx installs. Windows installer-like records do not attempt system uninstall yet and report a manual uninstall note.
 
 Use `gtr install --untrusted --owner OWNER --repo REPO --tag TAG PATH` to install a local file outside `APP_DIR`. The provided owner/repo/tag context determines the destination under `APP_DIR`; slash-containing tags replace `/` with `-` only for the directory name.
 

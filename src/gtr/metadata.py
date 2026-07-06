@@ -39,6 +39,26 @@ class InstallMetadata:
     installed_programs: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class InstallRecord:
+    repo_key: str
+    owner: str
+    repo: str
+    data: dict[str, Any]
+
+    @property
+    def id(self) -> str:
+        return str(self.data["id"])
+
+    @property
+    def tag(self) -> str:
+        return str(self.data["tag"])
+
+    @property
+    def destination(self) -> Path:
+        return Path(str(self.data["destination"])).expanduser()
+
+
 def metadata_path() -> Path:
     app_dir = Path(str(CONF.get("APP_DIR") or "~/Apps")).expanduser()
     return app_dir / ".gtr"
@@ -89,6 +109,77 @@ def record_install(metadata: InstallMetadata, path: Path | None = None) -> None:
 
     installs.append(_install_metadata_model(metadata))
     save_metadata(data, path)
+
+
+def installed_records(data: dict[str, Any]) -> list[InstallRecord]:
+    repos = data.get("repos", {})
+    if not isinstance(repos, dict):
+        raise ValueError("Invalid gtr metadata repos")
+    records: list[InstallRecord] = []
+    for repo_key, repo_data in repos.items():
+        if not isinstance(repo_key, str) or not isinstance(repo_data, dict):
+            raise ValueError(f"Invalid gtr metadata repo entry: {repo_key}")
+        owner = str(repo_data.get("owner") or repo_key.split("/", maxsplit=1)[0])
+        repo = str(repo_data.get("repo") or repo_key.split("/", maxsplit=1)[-1])
+        installs = repo_data.get("installs", [])
+        if not isinstance(installs, list):
+            raise ValueError(f"Invalid gtr metadata installs for: {repo_key}")
+        for install_record in installs:
+            if not isinstance(install_record, dict):
+                raise ValueError(f"Invalid gtr metadata install record for: {repo_key}")
+            if install_record.get("status") == "installed":
+                records.append(
+                    InstallRecord(
+                        repo_key=repo_key,
+                        owner=owner,
+                        repo=repo,
+                        data=install_record,
+                    )
+                )
+    return records
+
+
+def resolve_repo_key(data: dict[str, Any], name: str) -> str:
+    repos = data.get("repos", {})
+    if not isinstance(repos, dict):
+        raise ValueError("Invalid gtr metadata repos")
+    if "/" in name:
+        if name not in repos:
+            raise ValueError(f"No installed repo matches: {name}")
+        return name
+
+    matches = [
+        repo_key
+        for repo_key, repo_data in repos.items()
+        if isinstance(repo_key, str)
+        and isinstance(repo_data, dict)
+        and str(repo_data.get("repo") or repo_key.split("/", maxsplit=1)[-1]) == name
+    ]
+    if not matches:
+        raise ValueError(f"No installed repo matches: {name}")
+    if len(matches) > 1:
+        choices = ", ".join(sorted(matches))
+        raise ValueError(f"Repo name is ambiguous: {name}. Matches: {choices}")
+    return matches[0]
+
+
+def delete_install_record(data: dict[str, Any], repo_key: str, install_id: str) -> None:
+    repos = data.get("repos", {})
+    if not isinstance(repos, dict):
+        raise ValueError("Invalid gtr metadata repos")
+    repo_data = repos.get(repo_key)
+    if not isinstance(repo_data, dict):
+        raise ValueError(f"No installed repo matches: {repo_key}")
+    installs = repo_data.get("installs", [])
+    if not isinstance(installs, list):
+        raise ValueError(f"Invalid gtr metadata installs for: {repo_key}")
+    repo_data["installs"] = [
+        install_record
+        for install_record in installs
+        if not isinstance(install_record, dict) or str(install_record.get("id")) != install_id
+    ]
+    if not repo_data["installs"]:
+        del repos[repo_key]
 
 
 def new_install_id(tag: str, filename: str) -> tuple[str, str]:

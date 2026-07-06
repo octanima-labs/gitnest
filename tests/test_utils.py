@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from gtr import DownloadInfo, InstallInfo, ReleaseInfo, install
+from gtr import DownloadInfo, InstallInfo, ReleaseInfo, install, uninstall
 from gtr import utils
 
 
@@ -77,6 +77,64 @@ def _download_info(path: Path) -> DownloadInfo:
         release=release,
         asset=None,
     )
+
+
+def _write_install_record(
+    app_dir: Path,
+    *,
+    owner: str = "apple",
+    repo: str = "swift-protobuf",
+    tag: str = "v1.0.0",
+    install_id: str = "install-1",
+    kind: str = "archive",
+    link_paths: tuple[Path, ...] = (),
+    shortcut_paths: tuple[Path, ...] = (),
+    pipx_name: str | None = None,
+) -> Path:
+    destination = app_dir / owner / repo / tag
+    destination.mkdir(parents=True, exist_ok=True)
+    source_path = destination / "tool.zip"
+    source_path.write_bytes(b"source")
+    (destination / "bin").mkdir(exist_ok=True)
+    executable = destination / "bin" / "tool"
+    executable.write_bytes(b"run")
+    metadata_path = app_dir / ".gtr"
+    repo_key = f"{owner}/{repo}"
+    metadata = yaml.safe_load(metadata_path.read_text()) if metadata_path.exists() else None
+    if metadata is None:
+        metadata = {"version": 1, "repos": {}}
+    repo_data = metadata["repos"].setdefault(
+        repo_key,
+        {"owner": owner, "repo": repo, "installs": []},
+    )
+    repo_data["installs"].append(
+        {
+            "id": install_id,
+            "status": "installed",
+            "owner": owner,
+            "repo": repo,
+            "tag": tag,
+            "installed_at": "2026-07-06T00:00:00+00:00",
+            "source_path": str(source_path),
+            "destination": str(destination),
+            "kind": kind,
+            "extracted_paths": [str(executable)],
+            "executable_paths": [str(executable)],
+            "link_paths": [str(path) for path in link_paths],
+            "shortcut_paths": [str(path) for path in shortcut_paths],
+            "pipx_name": pipx_name,
+            "keep_source": False,
+            "source_removed": False,
+            "notes": [],
+            "process_id": None,
+            "exit_code": None,
+            "success_verified": False,
+            "verified_paths": [],
+            "installed_programs": [],
+        }
+    )
+    metadata_path.write_text(yaml.safe_dump(metadata, sort_keys=False))
+    return destination
 
 
 def test_install_tar_strips_single_root_and_cleans_up(monkeypatch, tmp_path) -> None:
@@ -193,6 +251,171 @@ def test_install_zip_creates_explicit_shortcut_and_bin_link(monkeypatch, tmp_pat
 class _TTY(io.StringIO):
     def isatty(self) -> bool:
         return True
+
+
+def test_uninstall_removes_launchers_destination_and_metadata(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    link = app_dir / "bin" / "Toolbox"
+    shortcut = tmp_path / "home" / ".local" / "share" / "applications" / "gtr-Toolbox.desktop"
+    link.parent.mkdir(parents=True)
+    shortcut.parent.mkdir(parents=True)
+    link.write_bytes(b"link")
+    shortcut.write_bytes(b"shortcut")
+    destination = _write_install_record(
+        app_dir,
+        link_paths=(link,),
+        shortcut_paths=(shortcut,),
+    )
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = uninstall("swift-protobuf")
+
+    assert result.owner == "apple"
+    assert result.repo == "swift-protobuf"
+    assert result.install_id == "install-1"
+    assert result.removed_paths == (link, shortcut, destination)
+    assert result.metadata_removed is True
+    assert not link.exists()
+    assert not shortcut.exists()
+    assert not destination.exists()
+    assert yaml.safe_load((app_dir / ".gtr").read_text()) == {"version": 1, "repos": {}}
+
+
+def test_uninstall_keep_source_keeps_destination_files(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    link = app_dir / "bin" / "Toolbox"
+    link.parent.mkdir(parents=True)
+    link.write_bytes(b"link")
+    destination = _write_install_record(app_dir, link_paths=(link,))
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = uninstall("apple/swift-protobuf", keep_source=True)
+
+    assert result.removed_paths == (link,)
+    assert result.kept_paths == (destination,)
+    assert destination.exists()
+    assert not link.exists()
+    assert yaml.safe_load((app_dir / ".gtr").read_text()) == {"version": 1, "repos": {}}
+
+
+def test_uninstall_fails_with_choices_when_multiple_records_are_noninteractive(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    app_dir = tmp_path / "apps"
+    _write_install_record(app_dir, tag="v1.0.0", install_id="first")
+    _write_install_record(app_dir, tag="v2.0.0", install_id="second")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(ValueError, match="Multiple install records match") as exc_info:
+        uninstall("swift-protobuf")
+
+    assert "first" in str(exc_info.value)
+    assert "second" in str(exc_info.value)
+    assert (app_dir / "apple" / "swift-protobuf" / "v1.0.0").exists()
+    assert (app_dir / "apple" / "swift-protobuf" / "v2.0.0").exists()
+
+
+def test_uninstall_prompts_when_multiple_records_match(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    first = _write_install_record(app_dir, tag="v1.0.0", install_id="first")
+    second = _write_install_record(app_dir, tag="v2.0.0", install_id="second")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setattr("sys.stdin", _TTY("2\n"))
+
+    result = uninstall("swift-protobuf")
+
+    assert result.install_id == "second"
+    assert first.exists()
+    assert not second.exists()
+    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
+    installs = metadata["repos"]["apple/swift-protobuf"]["installs"]
+    assert [record["id"] for record in installs] == ["first"]
+
+
+def test_uninstall_selectors_must_match_same_record(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _write_install_record(app_dir, tag="v1.0.0", install_id="first")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(ValueError, match="No install record matches"):
+        uninstall("swift-protobuf", tag="v2.0.0", install_id="first")
+
+
+def test_uninstall_by_tag_and_id(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    first = _write_install_record(app_dir, tag="v1.0.0", install_id="first")
+    second = _write_install_record(app_dir, tag="v2.0.0", install_id="second")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = uninstall("swift-protobuf", tag="v2.0.0", install_id="second")
+
+    assert result.install_id == "second"
+    assert first.exists()
+    assert not second.exists()
+
+
+def test_uninstall_blocks_shared_tag_directory(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    destination = _write_install_record(app_dir, tag="v1.0.0", install_id="first")
+    _write_install_record(app_dir, tag="v1.0.0", install_id="second")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(ValueError, match="shared tag directory"):
+        uninstall("swift-protobuf", install_id="first")
+
+    assert destination.exists()
+    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
+    assert len(metadata["repos"]["apple/swift-protobuf"]["installs"]) == 2
+
+
+def test_uninstall_runs_pipx_best_effort_and_deletes_metadata(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    destination = _write_install_record(
+        app_dir,
+        install_id="pipx-record",
+        kind="pipx",
+        pipx_name="tool",
+    )
+    called: dict[str, object] = {}
+
+    def popen(command: list[str], **kwargs: object) -> _OutputProcess:
+        called["command"] = command
+        called["kwargs"] = kwargs
+        return _OutputProcess(pid=222, exit_code=1, stderr="not installed\n")
+
+    monkeypatch.setattr(utils.subprocess, "Popen", popen)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = uninstall("swift-protobuf")
+
+    assert called == {
+        "command": [sys.executable, "-m", "pipx", "uninstall", "tool"],
+        "kwargs": {"stdout": utils.subprocess.PIPE, "stderr": utils.subprocess.PIPE, "text": True},
+    }
+    assert result.pipx_name == "tool"
+    assert result.pipx_process_id == 222
+    assert result.pipx_exit_code == 1
+    assert result.notes == ("pipx uninstall for tool exited with code 1.",)
+    assert not destination.exists()
+    assert yaml.safe_load((app_dir / ".gtr").read_text()) == {"version": 1, "repos": {}}
+
+
+def test_uninstall_windows_installer_removes_source_only_and_notes_manual_uninstall(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    app_dir = tmp_path / "apps"
+    destination = _write_install_record(app_dir, kind="windows_installer")
+    source_path = destination / "tool.zip"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = uninstall("swift-protobuf")
+
+    assert result.removed_paths == (source_path,)
+    assert destination.exists()
+    assert not source_path.exists()
+    assert result.notes == ("System uninstall for Windows installer records is not supported yet.",)
 
 
 def test_install_zip_prompts_for_detected_executables(monkeypatch, tmp_path) -> None:
