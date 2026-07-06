@@ -79,6 +79,18 @@ class UninstallInfo:
 
 
 @dataclass(frozen=True)
+class UpdateInfo:
+    owner: str
+    repo: str
+    old_tag: str
+    new_tag: str
+    old_install_id: str
+    uninstall: UninstallInfo
+    install: InstallInfo
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class EnsurePathInfo:
     target_path: Path
     changed: bool
@@ -316,6 +328,10 @@ def _record_path(record: InstallRecord, key: str) -> Path | None:
     return Path(str(value)).expanduser()
 
 
+def _record_source_path(record: InstallRecord) -> Path | None:
+    return _record_path(record, "source_path")
+
+
 def _matching_uninstall_records(
     data: dict[str, Any],
     name: str,
@@ -337,6 +353,29 @@ def _matching_uninstall_records(
             selectors.append(f"id={install_id}")
         suffix = f" ({', '.join(selectors)})" if selectors else ""
         raise ValueError(f"No install record matches: {name}{suffix}")
+    return records
+
+
+def _matching_update_records(
+    data: dict[str, Any],
+    repo_key: str,
+    *,
+    tag: str | None,
+    install_id: str | None,
+) -> list[InstallRecord]:
+    records = [record for record in installed_records(data) if record.repo_key == repo_key]
+    if tag is not None:
+        records = [record for record in records if record.tag == tag]
+    if install_id is not None:
+        records = [record for record in records if record.id == install_id]
+    if not records:
+        selectors = []
+        if tag is not None:
+            selectors.append(f"tag={tag}")
+        if install_id is not None:
+            selectors.append(f"id={install_id}")
+        suffix = f" ({', '.join(selectors)})" if selectors else ""
+        raise ValueError(f"No install record matches: {repo_key}{suffix}")
     return records
 
 
@@ -413,6 +452,36 @@ def _should_remove_destination(record: InstallRecord, *, keep_source: bool) -> b
     if record.data.get("kind") == INSTALL_WINDOWS_INSTALLER:
         return False
     return True
+
+
+def _safe_update_source(path: Path, *, pipx: bool) -> None:
+    if pipx:
+        if not _check_file_ext(path, PIPX_EXTENSIONS):
+            raise ValueError(f"Unsupported pipx update source: {path.name}")
+        return
+    if _check_file_ext(path, [".tar", ".tgz", ".tar.gz", ".zip"]):
+        return
+    if _check_file_ext(path, [".appimage", ".AppImage"]):
+        return
+    if _check_file_ext(path, ".exe") and _windows_kind(path) == INSTALL_WINDOWS_EXECUTABLE:
+        return
+    raise ValueError(f"Unsupported update source: {path.name}")
+
+
+def _infer_link_specs(record: InstallRecord) -> tuple[tuple[str, str], ...]:
+    link_paths = _record_paths(record, "link_paths")
+    executable_paths = _record_paths(record, "executable_paths")
+    if not link_paths or len(link_paths) != len(executable_paths):
+        return ()
+    specs: list[tuple[str, str]] = []
+    for link_path, executable_path in zip(link_paths, executable_paths, strict=True):
+        try:
+            executable = executable_path.relative_to(record.destination)
+        except ValueError:
+            return ()
+        name = link_path.stem if link_path.suffix == ".cmd" else link_path.name
+        specs.append((name, executable.as_posix()))
+    return tuple(specs)
 
 
 def _registry_string(key: Any, name: str, registry: Any) -> str | None:
@@ -1017,6 +1086,83 @@ def uninstall(
     )
 
 
+def update(
+    source: DownloadInfo | str | Path,
+    *,
+    keep_source: bool = False,
+    untrusted: bool = False,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+    new_tag: str | None = None,
+    install_id: str | None = None,
+    links: Sequence[tuple[str, str]] | None = None,
+    no_links: bool = False,
+    pipx: bool = False,
+    pipx_name: str | None = None,
+) -> UpdateInfo:
+    path = _install_path(source)
+    if untrusted:
+        context = _untrusted_context(owner, repo, new_tag)
+    else:
+        if new_tag is not None:
+            raise ValueError("--new-tag can only be used with --untrusted updates")
+        context = _install_context(path)
+
+    data = load_metadata(_metadata_file())
+    repo_key = f"{context.owner}/{context.repo}"
+    matches = _matching_update_records(data, repo_key, tag=tag, install_id=install_id)
+    old_record = _select_uninstall_record(matches)
+    if any(record.repo_key == repo_key and record.tag == context.tag for record in installed_records(data)):
+        raise ValueError(f"Target tag is already installed: {context.tag}")
+
+    old_kind = str(old_record.data.get("kind"))
+    old_pipx_name = old_record.data.get("pipx_name")
+    update_pipx = pipx or isinstance(old_pipx_name, str) and bool(old_pipx_name)
+    update_pipx_name = pipx_name or (old_pipx_name if isinstance(old_pipx_name, str) else None)
+    if old_kind not in {INSTALL_ARCHIVE, INSTALL_APPIMAGE, INSTALL_WINDOWS_EXECUTABLE, INSTALL_PIPX}:
+        raise ValueError(f"Unsupported installed record for update: {old_kind}")
+    _safe_update_source(path, pipx=update_pipx)
+
+    notes: list[str] = []
+    install_links = links
+    if links is None and not no_links:
+        install_links = _infer_link_specs(old_record)
+        if not install_links and _record_paths(old_record, "link_paths"):
+            notes.append("Could not infer old link specs; new install will not create links.")
+
+    removed = uninstall(
+        repo_key,
+        keep_source=keep_source,
+        tag=old_record.tag,
+        install_id=old_record.id,
+    )
+    installed = install(
+        path,
+        keep_source=keep_source,
+        untrusted=untrusted,
+        owner=context.owner if untrusted else None,
+        repo=context.repo if untrusted else None,
+        tag=context.tag if untrusted else None,
+        links=install_links,
+        no_links=no_links,
+        pipx=update_pipx,
+        pipx_name=update_pipx_name,
+    )
+    if isinstance(installed, UpdateInfo):
+        raise RuntimeError("Unexpected nested update result")
+    return UpdateInfo(
+        owner=context.owner,
+        repo=context.repo,
+        old_tag=old_record.tag,
+        new_tag=context.tag,
+        old_install_id=old_record.id,
+        uninstall=removed,
+        install=installed,
+        notes=tuple(notes),
+    )
+
+
 def install(
     source: DownloadInfo | str | Path,
     *,
@@ -1031,8 +1177,30 @@ def install(
     venv: str | Path | None = None,
     pipx: bool = False,
     pipx_name: str | None = None,
-) -> InstallInfo:
+    update: bool = False,
+    new_tag: str | None = None,
+    install_id: str | None = None,
+) -> InstallInfo | UpdateInfo:
     path = _install_path(source)
+    if update:
+        if venv is not None or expected_paths is not None:
+            raise ValueError("--venv and expected paths are not supported for updates")
+        return globals()["update"](
+            path,
+            keep_source=keep_source,
+            untrusted=untrusted,
+            owner=owner,
+            repo=repo,
+            tag=tag,
+            new_tag=new_tag,
+            install_id=install_id,
+            links=links,
+            no_links=no_links,
+            pipx=pipx,
+            pipx_name=pipx_name,
+        )
+    if new_tag is not None or install_id is not None:
+        raise ValueError("new_tag and install_id can only be used with update=True")
     context = _install_context(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
     if pipx:
         info = install_pipx(

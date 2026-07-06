@@ -7,7 +7,7 @@ import yaml
 
 from gtr import __main__ as cli
 from gtr.remotes import AssetInfo, CommitInfo, DownloadInfo, Github, ReleaseInfo, TagInfo
-from gtr.utils import EnsurePathInfo, InstallInfo, UninstallInfo
+from gtr.utils import EnsurePathInfo, InstallInfo, UninstallInfo, UpdateInfo
 
 
 def _release() -> ReleaseInfo:
@@ -122,6 +122,9 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         venv: str | None,
         pipx: bool,
         pipx_name: str | None,
+        update: bool,
+        new_tag: str | None,
+        install_id: str | None,
     ) -> InstallInfo:
         called["path"] = path
         called["keep_source"] = keep_source
@@ -134,6 +137,9 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         called["venv"] = venv
         called["pipx"] = pipx
         called["pipx_name"] = pipx_name
+        called["update"] = update
+        called["new_tag"] = new_tag
+        called["install_id"] = install_id
         return InstallInfo(
             source_path=Path(path),
             destination=tmp_path / "apps",
@@ -159,6 +165,9 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         "venv": None,
         "pipx": False,
         "pipx_name": None,
+        "update": False,
+        "new_tag": None,
+        "install_id": None,
     }
     assert capsys.readouterr().out == (
         f"Installed tool.zip as archive into {tmp_path / 'apps'} source_removed=False\n"
@@ -181,6 +190,9 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
         venv: str | None,
         pipx: bool,
         pipx_name: str | None,
+        update: bool,
+        new_tag: str | None,
+        install_id: str | None,
     ) -> InstallInfo:
         called.update(
             {
@@ -195,6 +207,9 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
                 "venv": venv,
                 "pipx": pipx,
                 "pipx_name": pipx_name,
+                "update": update,
+                "new_tag": new_tag,
+                "install_id": install_id,
             }
         )
         return InstallInfo(
@@ -232,6 +247,9 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
         "venv": None,
         "pipx": False,
         "pipx_name": None,
+        "update": False,
+        "new_tag": None,
+        "install_id": None,
     }
 
 
@@ -251,6 +269,9 @@ def test_install_command_passes_link_specs(monkeypatch, tmp_path) -> None:
         venv: str | None,
         pipx: bool,
         pipx_name: str | None,
+        update: bool,
+        new_tag: str | None,
+        install_id: str | None,
     ) -> InstallInfo:
         called.update(
             {
@@ -260,6 +281,9 @@ def test_install_command_passes_link_specs(monkeypatch, tmp_path) -> None:
                 "venv": venv,
                 "pipx": pipx,
                 "pipx_name": pipx_name,
+                "update": update,
+                "new_tag": new_tag,
+                "install_id": install_id,
             }
         )
         return InstallInfo(
@@ -290,6 +314,9 @@ def test_install_command_passes_link_specs(monkeypatch, tmp_path) -> None:
         "venv": None,
         "pipx": False,
         "pipx_name": None,
+        "update": False,
+        "new_tag": None,
+        "install_id": None,
     }
 
 
@@ -309,6 +336,9 @@ def test_install_command_passes_no_links(monkeypatch, tmp_path) -> None:
         venv: str | None,
         pipx: bool,
         pipx_name: str | None,
+        update: bool,
+        new_tag: str | None,
+        install_id: str | None,
     ) -> InstallInfo:
         called.update(
             {
@@ -318,6 +348,9 @@ def test_install_command_passes_no_links(monkeypatch, tmp_path) -> None:
                 "venv": venv,
                 "pipx": pipx,
                 "pipx_name": pipx_name,
+                "update": update,
+                "new_tag": new_tag,
+                "install_id": install_id,
             }
         )
         return InstallInfo(
@@ -339,6 +372,9 @@ def test_install_command_passes_no_links(monkeypatch, tmp_path) -> None:
         "venv": None,
         "pipx": False,
         "pipx_name": None,
+        "update": False,
+        "new_tag": None,
+        "install_id": None,
     }
 
 
@@ -358,8 +394,21 @@ def test_install_command_passes_venv(monkeypatch, tmp_path) -> None:
         venv: str | None,
         pipx: bool,
         pipx_name: str | None,
+        update: bool,
+        new_tag: str | None,
+        install_id: str | None,
     ) -> InstallInfo:
-        called.update({"path": path, "venv": venv, "pipx": pipx, "pipx_name": pipx_name})
+        called.update(
+            {
+                "path": path,
+                "venv": venv,
+                "pipx": pipx,
+                "pipx_name": pipx_name,
+                "update": update,
+                "new_tag": new_tag,
+                "install_id": install_id,
+            }
+        )
         return InstallInfo(
             source_path=Path(path),
             destination=tmp_path / "apps",
@@ -372,7 +421,15 @@ def test_install_command_passes_venv(monkeypatch, tmp_path) -> None:
 
     cli.main(["install", "--venv", "venv", "tool.whl"])
 
-    assert called == {"path": "tool.whl", "venv": "venv", "pipx": False, "pipx_name": None}
+    assert called == {
+        "path": "tool.whl",
+        "venv": "venv",
+        "pipx": False,
+        "pipx_name": None,
+        "update": False,
+        "new_tag": None,
+        "install_id": None,
+    }
 
 
 def test_install_command_passes_pipx_options(monkeypatch, tmp_path) -> None:
@@ -391,8 +448,20 @@ def test_install_command_passes_pipx_options(monkeypatch, tmp_path) -> None:
         venv: str | None,
         pipx: bool,
         pipx_name: str | None,
+        update: bool,
+        new_tag: str | None,
+        install_id: str | None,
     ) -> InstallInfo:
-        called.update({"path": path, "pipx": pipx, "pipx_name": pipx_name})
+        called.update(
+            {
+                "path": path,
+                "pipx": pipx,
+                "pipx_name": pipx_name,
+                "update": update,
+                "new_tag": new_tag,
+                "install_id": install_id,
+            }
+        )
         return InstallInfo(
             source_path=Path(path),
             destination=tmp_path / "apps",
@@ -405,7 +474,14 @@ def test_install_command_passes_pipx_options(monkeypatch, tmp_path) -> None:
 
     cli.main(["install", "--pipx", "--name", "tool", "tool.tar.gz"])
 
-    assert called == {"path": "tool.tar.gz", "pipx": True, "pipx_name": "tool"}
+    assert called == {
+        "path": "tool.tar.gz",
+        "pipx": True,
+        "pipx_name": "tool",
+        "update": False,
+        "new_tag": None,
+        "install_id": None,
+    }
 
 
 def test_install_command_rejects_invalid_link() -> None:
@@ -433,6 +509,123 @@ def test_install_command_requires_context_with_untrusted() -> None:
 def test_install_command_rejects_context_without_untrusted() -> None:
     with pytest.raises(ValueError, match="can only be used with --untrusted"):
         cli.main(["install", "--owner", "apple", "tool.zip"])
+
+
+def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_install(
+        path: str,
+        *,
+        keep_source: bool,
+        untrusted: bool,
+        owner: str | None,
+        repo: str | None,
+        tag: str | None,
+        links: tuple[tuple[str, str], ...] | None,
+        no_links: bool,
+        venv: str | None,
+        pipx: bool,
+        pipx_name: str | None,
+        update: bool,
+        new_tag: str | None,
+        install_id: str | None,
+    ) -> UpdateInfo:
+        called.update(
+            {
+                "path": path,
+                "keep_source": keep_source,
+                "untrusted": untrusted,
+                "owner": owner,
+                "repo": repo,
+                "tag": tag,
+                "links": links,
+                "no_links": no_links,
+                "venv": venv,
+                "pipx": pipx,
+                "pipx_name": pipx_name,
+                "update": update,
+                "new_tag": new_tag,
+                "install_id": install_id,
+            }
+        )
+        uninstall_info = UninstallInfo(
+            name="apple/swift-protobuf",
+            owner="apple",
+            repo="swift-protobuf",
+            tag="v1.0.0",
+            install_id="old-id",
+            destination=tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",
+            metadata_removed=True,
+        )
+        install_info = InstallInfo(
+            source_path=Path(path),
+            destination=tmp_path / "apps" / "apple" / "swift-protobuf" / "v2.0.0",
+            extracted_paths=(),
+            kind="archive",
+        )
+        return UpdateInfo(
+            owner="apple",
+            repo="swift-protobuf",
+            old_tag="v1.0.0",
+            new_tag="v2.0.0",
+            old_install_id="old-id",
+            uninstall=uninstall_info,
+            install=install_info,
+        )
+
+    monkeypatch.setattr(cli, "install", fake_install)
+
+    cli.main(
+        [
+            "install",
+            "--update",
+            "--keep-source",
+            "--tag",
+            "v1.0.0",
+            "--id",
+            "old-id",
+            "--link",
+            "Toolbox:bin/tool",
+            str(tmp_path / "tool.zip"),
+        ]
+    )
+
+    assert called == {
+        "path": str(tmp_path / "tool.zip"),
+        "keep_source": True,
+        "untrusted": False,
+        "owner": None,
+        "repo": None,
+        "tag": "v1.0.0",
+        "links": (("Toolbox", "bin/tool"),),
+        "no_links": False,
+        "venv": None,
+        "pipx": False,
+        "pipx_name": None,
+        "update": True,
+        "new_tag": None,
+        "install_id": "old-id",
+    }
+    assert capsys.readouterr().out == (
+        "Updated apple/swift-protobuf v1.0.0 -> v2.0.0 old_id=old-id new_kind=archive\n"
+    )
+
+
+def test_install_update_command_requires_new_tag_for_untrusted() -> None:
+    with pytest.raises(ValueError, match="--new-tag"):
+        cli.main(
+            [
+                "install",
+                "--update",
+                "--untrusted",
+                "--owner",
+                "apple",
+                "--repo",
+                "swift-protobuf",
+                "tool.zip",
+            ]
+        )
 
 
 def test_uninstall_command_passes_selectors(monkeypatch, capsys, tmp_path) -> None:

@@ -11,7 +11,7 @@ import yaml
 
 from .config import CONF
 from .remotes import CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, TagInfo
-from .utils import EnsurePathInfo, InstallInfo, UninstallInfo, ensure_path, install, uninstall
+from .utils import EnsurePathInfo, InstallInfo, UninstallInfo, UpdateInfo, ensure_path, install, uninstall
 
 
 @dataclass(frozen=True)
@@ -78,6 +78,16 @@ def _print_install(info: InstallInfo, *, yaml_output: bool) -> None:
     print(
         f"Installed {info.source_path.name} as {info.kind} into {info.destination} "
         f"source_removed={info.source_removed}{process}"
+    )
+
+
+def _print_update(info: UpdateInfo, *, yaml_output: bool) -> None:
+    if yaml_output:
+        _print_yaml(info)
+        return
+    print(
+        f"Updated {info.owner}/{info.repo} {info.old_tag} -> {info.new_tag} "
+        f"old_id={info.old_install_id} new_kind={info.install.kind}"
     )
 
 
@@ -175,11 +185,18 @@ def _parse_link(value: str) -> tuple[str, str]:
 
 def _install(args: Namespace) -> None:
     has_context = args.owner is not None or args.repo is not None or args.tag is not None
-    if args.untrusted:
+    if args.update:
+        if args.untrusted and (args.owner is None or args.repo is None or args.new_tag is None):
+            raise ValueError("--owner, --repo, and --new-tag must be provided with --untrusted --update")
+        if not args.untrusted and (args.owner is not None or args.repo is not None or args.new_tag is not None):
+            raise ValueError("--owner, --repo, and --new-tag can only be used with --untrusted --update")
+    elif args.untrusted:
         if args.owner is None or args.repo is None or args.tag is None:
             raise ValueError("--owner, --repo, and --tag must be provided with --untrusted")
     elif has_context:
         raise ValueError("--owner, --repo, and --tag can only be used with --untrusted")
+    if not args.update and (args.new_tag is not None or args.id is not None):
+        raise ValueError("--new-tag and --id can only be used with --update")
     if args.name is not None and not args.pipx:
         raise ValueError("--name can only be used with --pipx")
 
@@ -197,8 +214,14 @@ def _install(args: Namespace) -> None:
         venv=args.venv,
         pipx=args.pipx,
         pipx_name=args.name,
+        update=args.update,
+        new_tag=args.new_tag,
+        install_id=args.id,
     )
-    _print_install(info, yaml_output=args.yaml)
+    if isinstance(info, UpdateInfo):
+        _print_update(info, yaml_output=args.yaml)
+    else:
+        _print_install(info, yaml_output=args.yaml)
 
 
 def _uninstall(args: Namespace) -> None:
@@ -286,6 +309,9 @@ def _parser() -> ArgumentParser:
     install_parser.add_argument("-o", "--owner")
     install_parser.add_argument("-r", "--repo")
     install_parser.add_argument("-t", "--tag")
+    install_parser.add_argument("--new-tag")
+    install_parser.add_argument("--id")
+    install_parser.add_argument("--update", action="store_true")
     install_parser.add_argument("--venv", help="virtual environment root for Python wheel installs")
     install_parser.add_argument("--pipx", action="store_true", help="install a Python app asset with pipx")
     install_parser.add_argument("--name", help="pipx suffix name for --pipx installs")

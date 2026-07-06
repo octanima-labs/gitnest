@@ -1,6 +1,6 @@
 from .config import CONF
 from .remotes import AssetInfo, CommitInfo, CommitTarget, DownloadInfo, Github, ReleaseInfo, Remote, TagInfo
-from .utils import EnsurePathInfo, InstallInfo, UninstallInfo, ensure_path, install, uninstall
+from .utils import EnsurePathInfo, InstallInfo, UninstallInfo, UpdateInfo, ensure_path, install, uninstall, update
 
 __all__ = [
     "AssetInfo",
@@ -15,7 +15,9 @@ __all__ = [
     "Remote",
     "TagInfo",
     "UninstallInfo",
+    "UpdateInfo",
     "ensure_path",
     "install",
     "uninstall",
+    "update",
 ]

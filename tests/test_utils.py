@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from gtr import DownloadInfo, InstallInfo, ReleaseInfo, install, uninstall
+from gtr import DownloadInfo, InstallInfo, ReleaseInfo, install, uninstall, update
 from gtr import utils
 
 
@@ -416,6 +416,187 @@ def test_uninstall_windows_installer_removes_source_only_and_notes_manual_uninst
     assert destination.exists()
     assert not source_path.exists()
     assert result.notes == ("System uninstall for Windows installer records is not supported yet.",)
+
+
+def test_update_trusted_archive_replaces_old_record_and_infers_links(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    home = tmp_path / "home"
+    old_link = app_dir / "bin" / "Toolbox"
+    old_link.parent.mkdir(parents=True)
+    old_link.write_bytes(b"old link")
+    old_destination = _write_install_record(app_dir, link_paths=(old_link,))
+    new_archive = _downloaded_tag_path(app_dir, "v2.0.0", "tool.zip")
+    _zip_archive(new_archive, {"tool/bin/tool": b"#!/bin/sh\nexit 0\n"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+
+    result = update(new_archive)
+
+    new_destination = app_dir / "apple" / "swift-protobuf" / "v2.0.0"
+    assert result.old_tag == "v1.0.0"
+    assert result.new_tag == "v2.0.0"
+    assert result.uninstall.removed_paths == (old_link, old_destination)
+    assert result.install.link_paths == (old_link,)
+    assert not old_destination.exists()
+    assert (new_destination / "bin" / "tool").exists()
+    assert old_link.is_symlink()
+    assert old_link.resolve() == new_destination / "bin" / "tool"
+    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
+    installs = metadata["repos"]["apple/swift-protobuf"]["installs"]
+    assert [record["tag"] for record in installs] == ["v2.0.0"]
+
+
+def test_install_update_delegates_to_update(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    old_destination = _write_install_record(app_dir)
+    new_archive = _downloaded_tag_path(app_dir, "v2.0.0", "tool.zip")
+    _zip_archive(new_archive, {"tool/bin/tool": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(new_archive, update=True)
+
+    assert not old_destination.exists()
+    assert result.new_tag == "v2.0.0"
+
+
+def test_update_untrusted_archive_uses_new_tag_context(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    old_destination = _write_install_record(app_dir)
+    new_archive = tmp_path / "tool.zip"
+    _zip_archive(new_archive, {"tool/bin/tool": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = update(
+        new_archive,
+        untrusted=True,
+        owner="apple",
+        repo="swift-protobuf",
+        tag="v1.0.0",
+        new_tag="v2.0.0",
+    )
+
+    new_destination = app_dir / "apple" / "swift-protobuf" / "v2.0.0"
+    assert result.old_tag == "v1.0.0"
+    assert result.new_tag == "v2.0.0"
+    assert not old_destination.exists()
+    assert (new_destination / "bin" / "tool").exists()
+    assert not new_archive.exists()
+
+
+def test_update_keep_source_keeps_old_destination_and_new_source(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    old_destination = _write_install_record(app_dir)
+    new_archive = _downloaded_tag_path(app_dir, "v2.0.0", "tool.zip")
+    _zip_archive(new_archive, {"tool/bin/tool": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = update(new_archive, keep_source=True)
+
+    assert result.uninstall.kept_paths == (old_destination,)
+    assert old_destination.exists()
+    assert new_archive.exists()
+    assert (new_archive.parent / "bin" / "tool").exists()
+
+
+def test_update_fails_when_target_tag_is_already_installed(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    old_destination = _write_install_record(app_dir, tag="v1.0.0", install_id="old")
+    target_destination = _write_install_record(app_dir, tag="v2.0.0", install_id="target")
+    new_archive = _downloaded_tag_path(app_dir, "v2.0.0", "new.zip")
+    _zip_archive(new_archive, {"tool/bin/tool": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(ValueError, match="already installed"):
+        update(new_archive, tag="v1.0.0")
+
+    assert old_destination.exists()
+    assert target_destination.exists()
+
+
+def test_update_uses_selectors_for_old_record(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    first = _write_install_record(app_dir, tag="v1.0.0", install_id="first")
+    second = _write_install_record(app_dir, tag="v1.1.0", install_id="second")
+    new_archive = _downloaded_tag_path(app_dir, "v2.0.0", "tool.zip")
+    _zip_archive(new_archive, {"tool/bin/tool": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = update(new_archive, tag="v1.1.0", install_id="second")
+
+    assert result.old_install_id == "second"
+    assert first.exists()
+    assert not second.exists()
+
+
+def test_update_fails_on_ambiguous_old_record_without_tty(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _write_install_record(app_dir, tag="v1.0.0", install_id="first")
+    _write_install_record(app_dir, tag="v1.1.0", install_id="second")
+    new_archive = _downloaded_tag_path(app_dir, "v2.0.0", "tool.zip")
+    _zip_archive(new_archive, {"tool/bin/tool": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(ValueError, match="Multiple install records match"):
+        update(new_archive)
+
+
+def test_update_explicit_links_replace_inferred_links(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    home = tmp_path / "home"
+    old_link = app_dir / "bin" / "Toolbox"
+    old_link.parent.mkdir(parents=True)
+    old_link.write_bytes(b"old link")
+    _write_install_record(app_dir, link_paths=(old_link,))
+    new_archive = _downloaded_tag_path(app_dir, "v2.0.0", "tool.zip")
+    _zip_archive(new_archive, {"tool/bin/tool": b"#!/bin/sh\nexit 0\n"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+
+    result = update(new_archive, links=(("Other", "bin/tool"),))
+
+    new_link = app_dir / "bin" / "Other"
+    assert result.install.link_paths == (new_link,)
+    assert not old_link.exists()
+    assert new_link.is_symlink()
+
+
+def test_update_reuses_old_pipx_name(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _write_install_record(app_dir, install_id="pipx-old", kind="pipx", pipx_name="tool")
+    new_archive = _downloaded_tag_path(app_dir, "v2.0.0", "tool.zip")
+    new_archive.write_bytes(b"archive")
+    calls: list[list[str]] = []
+
+    def popen(command: list[str], **kwargs: object) -> _OutputProcess:
+        calls.append(command)
+        return _OutputProcess(pid=123 + len(calls), exit_code=0)
+
+    monkeypatch.setattr(utils.subprocess, "Popen", popen)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = update(new_archive)
+
+    assert calls == [
+        [sys.executable, "-m", "pipx", "uninstall", "tool"],
+        [sys.executable, "-m", "pipx", "install", "--suffix", "tool", str(new_archive)],
+    ]
+    assert result.install.kind == "pipx"
+    assert result.install.pipx_name == "tool"
+
+
+def test_update_rejects_unsupported_wheel_without_pipx(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    old_destination = _write_install_record(app_dir)
+    wheel = _downloaded_tag_path(app_dir, "v2.0.0", "tool-1.0.0-py3-none-any.whl")
+    wheel.write_bytes(b"wheel")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(ValueError, match="Unsupported update source"):
+        update(wheel)
+
+    assert old_destination.exists()
 
 
 def test_install_zip_prompts_for_detected_executables(monkeypatch, tmp_path) -> None:

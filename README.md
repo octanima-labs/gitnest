@@ -24,7 +24,7 @@ Remotes:
 ### Library usage
 
 ```python
-from gtr import Github, Remote, ensure_path, install
+from gtr import Github, Remote, ensure_path, install, update
 
 
 my_repo = Github(owner='owner', repo='repo')
@@ -35,6 +35,7 @@ my_repo.list_releases()
 my_repo.list_tags()
 download = my_repo.download_asset(tag=None, ext='.tar.gz')
 install(download)
+update(download)
 ensure_path()
 ```
 
@@ -59,6 +60,9 @@ gtr install -u|--untrusted -o|--owner OWNER -r|--repo REPO -t|--tag TAG \
   [-l|--link NAME:PATH ... | --no-links] PATH
 gtr install --venv PATH PATH_TO_WHEEL.whl
 gtr install --pipx [--name NAME] PATH
+gtr install --update [-k|--keep-source] [--tag OLD_TAG] [--id ID] PATH
+gtr install --update --untrusted --owner OWNER --repo REPO --new-tag NEW_TAG \
+  [--tag OLD_TAG] [--id ID] PATH
 gtr uninstall [-k|--keep-source] [--tag TAG] [--id ID] NAME
 
 gtr ensurepath
@@ -78,6 +82,8 @@ Use `gtr install --pipx PATH` for Python application archives or wheels that exp
 Successful installs are recorded as YAML metadata in `APP_DIR/.gtr`, grouped by `owner/repo` with multiple install records per repo. Records include the installed tag, source and destination paths, extracted executables, created links and shortcuts, process details, notes, and the pipx package name when applicable. Failed process installs are not recorded. For pipx installs, GTR stores `--name` when provided; otherwise it parses pipx output and raises if the installed package name cannot be determined.
 
 Use `gtr uninstall NAME` to remove an installed record from metadata and clean up recorded artifacts. `NAME` can be exact `owner/repo` or a unique repo name. If multiple records match, use `--tag TAG` or `--id ID`; when stdin is interactive, GTR prompts for a record, otherwise it fails with choices. By default uninstall removes recorded links and shortcuts, runs best-effort `pipx uninstall` when a pipx package name is known, and removes the whole `APP_DIR/{owner}/{repo}/{tag}` directory. Use `--keep-source` to keep destination files while still removing links/shortcuts and pipx installs. Windows installer-like records do not attempt system uninstall yet and report a manual uninstall note.
+
+Use `gtr install --update PATH` or `gtr.update(PATH)` to update from an explicit new source. Trusted update sources must follow `APP_DIR/{owner}/{repo}/{new-tag}/{filename}`; for local files outside `APP_DIR`, use `--untrusted --owner OWNER --repo REPO --new-tag NEW_TAG`. In update mode, `--tag` selects the old installed record, `--id` disambiguates records, and GTR prompts on interactive ambiguity. Updates fail if the target tag is already installed, uninstall the old record before installing the new source, infer old links best-effort unless new `--link` flags are provided, and reuse old pipx names. `--keep-source` keeps both old destination files and the new source. This milestone supports archives, AppImage, standalone `.exe`, and pipx updates; wheels without pipx, app bundles, and installer-like Windows records are deferred.
 
 Use `gtr install --untrusted --owner OWNER --repo REPO --tag TAG PATH` to install a local file outside `APP_DIR`. The provided owner/repo/tag context determines the destination under `APP_DIR`; slash-containing tags replace `/` with `-` only for the directory name.
 
