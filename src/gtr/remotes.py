@@ -22,6 +22,7 @@ RELEASE_STABLE = "stable"
 DOWNLOAD_SOURCE_ASSET = "asset"
 DOWNLOAD_SOURCE_ARCHIVE = "archive"
 ARCHIVE_EXTENSIONS = {".zip", ".tar.gz", ".tgz"}
+COMPOUND_EXTENSIONS = (".tar.gz",)
 EXTENSION_CONTENT_TYPES = {
     ".tar": {"application/x-tar"},
     ".tar.gz": {"application/gzip", "application/x-gzip", "application/x-gtar"},
@@ -46,6 +47,17 @@ class CommitInfo:
 class CommitTarget:
     remote: Remote
     commit_id: str
+
+
+@dataclass(frozen=True)
+class RemoteURLTarget:
+    remote: Remote
+    kind: str
+    commit_id: str | None = None
+    tag: str | None = None
+    filename: str | None = None
+    ext: str | None = None
+    latest: bool = False
 
 
 @dataclass(frozen=True)
@@ -148,19 +160,83 @@ class Remote:
 
     @staticmethod
     def parse_commit_url(url: str) -> CommitTarget:
-        split = urlsplit(url)
-        path_parts = split.path.strip("/").split("/")
-        if not split.scheme or not split.netloc or len(path_parts) < 4:
+        target = Remote.parse_url_target(url)
+        if target.kind != "commit" or target.commit_id is None:
             raise ValueError(f"Invalid commit URL: {url}")
-        if path_parts[2] != "commit" or not path_parts[3]:
-            raise ValueError(f"Invalid commit URL: {url}")
+        if not isinstance(target.remote, Github):
+            raise ValueError(f"Commit tracking is not implemented for provider: {target.remote.provider}")
+        return CommitTarget(remote=target.remote, commit_id=target.commit_id)
 
+    @staticmethod
+    def _path_parts(url: str) -> list[str]:
+        split = urlsplit(url)
+        if not split.scheme or not split.netloc:
+            return []
+        return [unquote(part) for part in split.path.strip("/").split("/") if part]
+
+    @staticmethod
+    def _ext_from_filename(filename: str) -> str | None:
+        lower = filename.lower()
+        for ext in COMPOUND_EXTENSIONS:
+            if lower.endswith(ext):
+                return filename[-len(ext) :]
+        suffix = Path(filename).suffix
+        return suffix or None
+
+    @staticmethod
+    def _split_archive_tag(path_tail: list[str]) -> tuple[str, str] | None:
+        filename = "/".join(path_tail)
+        ext = Remote._ext_from_filename(filename)
+        if ext is None:
+            return None
+        tag = filename[: -len(ext)]
+        if not tag:
+            return None
+        return tag, ext
+
+    @staticmethod
+    def parse_url_target(url: str) -> RemoteURLTarget:
         remote = Remote.parse_url(url)
         if remote is None:
             raise ValueError(f"Unknown provider for URL: {url}")
-        if not isinstance(remote, Github):
-            raise ValueError(f"Commit tracking is not implemented for provider: {remote.provider}")
-        return CommitTarget(remote=remote, commit_id=path_parts[3])
+
+        path_parts = Remote._path_parts(url)
+        if len(path_parts) < 2:
+            raise ValueError(f"Invalid repository URL: {url}")
+        repo_tail = path_parts[2:]
+        if not repo_tail:
+            return RemoteURLTarget(remote=remote, kind="repo")
+
+        if repo_tail[0] == "commit" and len(repo_tail) >= 2 and repo_tail[1]:
+            return RemoteURLTarget(remote=remote, kind="commit", commit_id=repo_tail[1])
+
+        if repo_tail[0] == "tree" and len(repo_tail) >= 2 and repo_tail[1]:
+            return RemoteURLTarget(remote=remote, kind="tag", tag="/".join(repo_tail[1:]))
+
+        if repo_tail[0:2] == ["releases", "latest"]:
+            return RemoteURLTarget(remote=remote, kind="release", latest=True)
+
+        if repo_tail[0:2] == ["releases", "tag"] and len(repo_tail) >= 3:
+            return RemoteURLTarget(remote=remote, kind="release", tag="/".join(repo_tail[2:]))
+
+        if repo_tail[0:2] == ["releases", "download"] and len(repo_tail) >= 4:
+            tag = repo_tail[2]
+            filename = repo_tail[-1]
+            return RemoteURLTarget(
+                remote=remote,
+                kind="asset",
+                tag=tag,
+                filename=filename,
+                ext=Remote._ext_from_filename(filename),
+            )
+
+        if repo_tail[0:3] == ["archive", "refs", "tags"] and len(repo_tail) >= 4:
+            archive = Remote._split_archive_tag(repo_tail[3:])
+            if archive is not None:
+                tag, ext = archive
+                return RemoteURLTarget(remote=remote, kind="archive", tag=tag, ext=ext)
+
+        return RemoteURLTarget(remote=remote, kind="repo")
 
     @staticmethod
     def track_commit_url(url: str) -> list[CommitInfo]:

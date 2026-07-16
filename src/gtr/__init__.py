@@ -1,9 +1,25 @@
 from .config import CONF
-from .remotes import AssetInfo, CommitInfo, CommitTarget, DownloadInfo, Github, ReleaseInfo, Remote, TagInfo
-from .utils import EnsurePathInfo, InstallInfo, UninstallInfo, UpdateInfo, ensure_path, install, uninstall, update
+from .remotes import AssetInfo, CommitInfo, CommitTarget, DownloadInfo, Github, ReleaseInfo, Remote, RemoteURLTarget, TagInfo
+from .utils import (
+    AppListInfo,
+    EnsurePathInfo,
+    InstallInfo,
+    ListItemInfo,
+    OwnerListInfo,
+    RepoListInfo,
+    TagListInfo,
+    UninstallInfo,
+    UpdateInfo,
+    ensure_path,
+    install,
+    list_apps,
+    uninstall,
+    update,
+)
 
 __all__ = [
     "AssetInfo",
+    "AppListInfo",
     "CONF",
     "CommitInfo",
     "CommitTarget",
@@ -11,13 +27,19 @@ __all__ = [
     "EnsurePathInfo",
     "Github",
     "InstallInfo",
+    "ListItemInfo",
+    "OwnerListInfo",
+    "RepoListInfo",
     "ReleaseInfo",
     "Remote",
+    "RemoteURLTarget",
     "TagInfo",
+    "TagListInfo",
     "UninstallInfo",
     "UpdateInfo",
     "ensure_path",
     "install",
+    "list_apps",
     "uninstall",
     "update",
 ]

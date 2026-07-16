@@ -6,11 +6,12 @@ import tarfile
 import types
 import zipfile
 from pathlib import Path
+from shutil import rmtree
 
 import pytest
 import yaml
 
-from gtr import DownloadInfo, InstallInfo, ReleaseInfo, install, uninstall, update
+from gtr import DownloadInfo, InstallInfo, ReleaseInfo, install, list_apps, uninstall, update
 from gtr import utils
 
 
@@ -220,6 +221,85 @@ def test_install_metadata_keeps_multiple_records_per_repo(monkeypatch, tmp_path)
     installs = metadata["repos"]["apple/swift-protobuf"]["installs"]
     assert [record["tag"] for record in installs] == ["v1.0.0", "v2.0.0"]
     assert installs[0]["id"] != installs[1]["id"]
+
+
+def test_list_apps_empty_when_app_dir_and_metadata_missing(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = list_apps()
+
+    assert result.app_dir == app_dir
+    assert result.installed_only is False
+    assert result.owners == ()
+    assert not app_dir.exists()
+
+
+def test_list_apps_collapses_tag_directory_to_one_download_item(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    archive_path.write_bytes(b"archive")
+    extracted = archive_path.parent / "bin"
+    extracted.mkdir()
+    (extracted / "tool").write_bytes(b"run")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = list_apps()
+
+    tag = result.owners[0].repos[0].tags[0]
+    assert tag.name == "v1.0.0"
+    assert tag.path == archive_path.parent
+    assert tag.items[0].name == "v1.0.0"
+    assert tag.items[0].kind == "mixed"
+    assert tag.items[0].installed is False
+    assert tag.items[0].content_counts == {"archive": 1, "directory": 1}
+    assert len(tag.items) == 1
+
+
+def test_list_apps_overlays_installed_records(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    destination = _write_install_record(app_dir, install_id="installed-1")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = list_apps()
+
+    tag = result.owners[0].repos[0].tags[0]
+    downloaded, installed = tag.items
+    assert downloaded.installed is False
+    assert installed.installed is True
+    assert installed.install_id == "installed-1"
+    assert installed.kind == "archive"
+    assert installed.path == destination
+    assert installed.missing is False
+
+
+def test_list_apps_installed_only_includes_missing_metadata_records(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    destination = _write_install_record(app_dir, install_id="missing-1")
+    rmtree(destination)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = list_apps(installed=True)
+
+    tag = result.owners[0].repos[0].tags[0]
+    assert result.installed_only is True
+    assert len(tag.items) == 1
+    assert tag.items[0].installed is True
+    assert tag.items[0].missing is True
+    assert tag.items[0].install_id == "missing-1"
+
+
+def test_list_apps_shows_multiple_installs_under_one_tag(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _write_install_record(app_dir, install_id="first")
+    _write_install_record(app_dir, install_id="second")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = list_apps(installed=True)
+
+    tag = result.owners[0].repos[0].tags[0]
+    assert [item.install_id for item in tag.items] == ["first", "second"]
+    assert all(item.installed for item in tag.items)
 
 
 def test_install_zip_creates_explicit_shortcut_and_bin_link(monkeypatch, tmp_path) -> None:

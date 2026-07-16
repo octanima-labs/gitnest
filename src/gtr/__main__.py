@@ -8,10 +8,24 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from rich.console import Console, Group
+from rich.markup import escape
+from rich.panel import Panel
 
 from .config import CONF
-from .remotes import CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, TagInfo
-from .utils import EnsurePathInfo, InstallInfo, UninstallInfo, UpdateInfo, ensure_path, install, uninstall
+from .remotes import CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, RemoteURLTarget, TagInfo
+from .utils import (
+    AppListInfo,
+    EnsurePathInfo,
+    InstallInfo,
+    ListItemInfo,
+    UninstallInfo,
+    UpdateInfo,
+    ensure_path,
+    install,
+    list_apps,
+    uninstall,
+)
 
 
 @dataclass(frozen=True)
@@ -102,6 +116,43 @@ def _print_uninstall(info: UninstallInfo, *, yaml_output: bool) -> None:
     )
 
 
+def _list_item_line(item: ListItemInfo) -> str:
+    marker = "*" if item.installed else " "
+    parts = [f"{marker} {escape(item.name)}", escape(item.kind)]
+    if item.install_id is not None:
+        parts.append(f"id={escape(item.install_id)}")
+    if item.missing:
+        parts.append("missing")
+    if item.content_counts:
+        counts = " ".join(f"{escape(kind)}={count}" for kind, count in sorted(item.content_counts.items()))
+        parts.append(counts)
+    return "  ".join(parts)
+
+
+def _print_app_list(info: AppListInfo, *, yaml_output: bool) -> None:
+    if yaml_output:
+        _print_yaml(info)
+        return
+
+    console = Console()
+    if not info.owners:
+        message = "No installed apps found." if info.installed_only else "No apps found."
+        console.print(Panel(message, title="gtr"))
+        return
+
+    owner_panels = []
+    for owner in info.owners:
+        repo_panels = []
+        for repo in owner.repos:
+            lines: list[str] = []
+            for tag in repo.tags:
+                lines.append(f"[bold]{escape(tag.name)}[/bold]")
+                lines.extend(_list_item_line(item) for item in tag.items)
+            repo_panels.append(Panel("\n".join(lines), title=escape(repo.name)))
+        owner_panels.append(Panel(Group(*repo_panels), title=escape(owner.name)))
+    console.print(Group(*owner_panels))
+
+
 def _print_ensure_path(info: EnsurePathInfo, *, yaml_output: bool) -> None:
     if yaml_output:
         _print_yaml(info)
@@ -131,15 +182,51 @@ def _write_commit_csv(path: Path, commits: Sequence[CommitInfo]) -> None:
             writer.writerow({"sha": commit.sha, "message": commit.message, "date": commit.date})
 
 
-def _github(args: Namespace) -> Github:
-    return Github(owner=args.owner, repo=args.repo)
+def _url_target(args: Namespace, command: str) -> RemoteURLTarget | None:
+    url = getattr(args, "url", None)
+    if url is None:
+        return None
+    if getattr(args, "owner", None) is not None or getattr(args, "repo", None) is not None:
+        raise ValueError("--url cannot be used with --owner or --repo")
+    target = Remote.parse_url_target(url)
+    if not isinstance(target.remote, Github):
+        raise ValueError(f"{command} is not implemented for provider: {target.remote.provider}")
+    return target
+
+
+def _github(args: Namespace, command: str) -> tuple[Github, RemoteURLTarget | None]:
+    target = _url_target(args, command)
+    if target is not None:
+        if not isinstance(target.remote, Github):
+            raise ValueError(f"{command} is not implemented for provider: {target.remote.provider}")
+        return target.remote, target
+    if args.owner is None or args.repo is None:
+        raise ValueError("--owner and --repo are required unless --url is provided")
+    return Github(owner=args.owner, repo=args.repo), None
+
+
+def _target_tag(target: RemoteURLTarget | None, explicit: str | None, *, name: str = "TAG") -> str:
+    if target is not None:
+        if explicit is not None:
+            raise ValueError(f"--url cannot be used with {name}")
+        if target.tag is None:
+            raise ValueError(f"--url must include a tag for {name}")
+        return target.tag
+    if explicit is None:
+        raise ValueError(f"{name} is required unless --url includes a tag")
+    return explicit
 
 
 def _track(args: Namespace) -> None:
-    if (args.owner is None) != (args.repo is None):
+    if args.url is not None:
+        if args.owner is not None or args.repo is not None or args.commits:
+            raise ValueError("--url cannot be used with --owner, --repo, or commits")
+        commits = Remote.track_commit_url(args.url)
+    elif not args.commits:
+        raise ValueError("At least one commit ID or URL is required")
+    elif (args.owner is None) != (args.repo is None):
         raise ValueError("--owner and --repo must be provided together")
-
-    if args.owner and args.repo:
+    elif args.owner and args.repo:
         commits = Github(owner=args.owner, repo=args.repo).track_commit(*args.commits)
     else:
         commits = []
@@ -152,27 +239,39 @@ def _track(args: Namespace) -> None:
 
 
 def _tag(args: Namespace) -> None:
-    github = _github(args)
+    github, target = _github(args, "Tag lookup")
     if args.tag_command == "list":
         _print_tags(github.list_tags(), yaml_output=args.yaml)
     elif args.tag_command == "latest":
         _print_tags([github.get_latest_tag()], yaml_output=args.yaml)
     elif args.tag_command == "get":
-        _print_tags([github.get_tag(args.tag)], yaml_output=args.yaml)
+        tag = _target_tag(target, args.tag)
+        _print_tags([github.get_tag(tag)], yaml_output=args.yaml)
 
 
 def _release(args: Namespace) -> None:
-    github = _github(args)
+    github, target = _github(args, "Release lookup")
     if args.release_command == "list":
         _print_releases(github.list_releases(), yaml_output=args.yaml)
     elif args.release_command == "latest":
         _print_releases([github.get_latest_release()], yaml_output=args.yaml)
     elif args.release_command == "get":
-        _print_releases([github.get_release(args.tag)], yaml_output=args.yaml)
+        tag = _target_tag(target, args.tag)
+        _print_releases([github.get_release(tag)], yaml_output=args.yaml)
 
 
 def _download(args: Namespace) -> None:
-    download = _github(args).download_asset(args.tag, args.ext)
+    github, target = _github(args, "Download")
+    tag = args.tag
+    ext = args.ext
+    if target is not None:
+        if args.tag is not None:
+            raise ValueError("--url cannot be used with --tag")
+        tag = target.tag
+        ext = ext or target.ext
+    if ext is None:
+        raise ValueError("--ext is required unless --url includes a filename extension")
+    download = github.download_asset(tag, ext)
     _print_download(download, yaml_output=args.yaml)
 
 
@@ -234,6 +333,10 @@ def _uninstall(args: Namespace) -> None:
     _print_uninstall(info, yaml_output=args.yaml)
 
 
+def _list_apps(args: Namespace) -> None:
+    _print_app_list(list_apps(installed=args.installed), yaml_output=args.yaml)
+
+
 def _ensure_path(args: Namespace) -> None:
     _print_ensure_path(ensure_path(), yaml_output=args.yaml)
 
@@ -250,8 +353,9 @@ def _config(args: Namespace) -> None:
 
 
 def _add_repo_args(parser: ArgumentParser) -> None:
-    parser.add_argument("--owner", required=True)
-    parser.add_argument("--repo", required=True)
+    parser.add_argument("--owner")
+    parser.add_argument("--repo")
+    parser.add_argument("--url", help="derive provider, owner, repo, and optional tag from URL")
 
 
 def _parser() -> ArgumentParser:
@@ -263,8 +367,9 @@ def _parser() -> ArgumentParser:
     track.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     track.add_argument("--owner")
     track.add_argument("--repo")
+    track.add_argument("--url", help="track one commit URL")
     track.add_argument("--output", help="write tracked commits to a CSV file")
-    track.add_argument("commits", nargs="+")
+    track.add_argument("commits", nargs="*")
     track.set_defaults(func=_track)
 
     tag = subparsers.add_parser("tag")
@@ -278,7 +383,7 @@ def _parser() -> ArgumentParser:
     tag_latest.set_defaults(func=_tag)
     tag_get = tag_subparsers.add_parser("get")
     _add_repo_args(tag_get)
-    tag_get.add_argument("tag")
+    tag_get.add_argument("tag", nargs="?")
     tag_get.set_defaults(func=_tag)
 
     release = subparsers.add_parser("release")
@@ -292,14 +397,14 @@ def _parser() -> ArgumentParser:
     release_latest.set_defaults(func=_release)
     release_get = release_subparsers.add_parser("get")
     _add_repo_args(release_get)
-    release_get.add_argument("tag")
+    release_get.add_argument("tag", nargs="?")
     release_get.set_defaults(func=_release)
 
     download = subparsers.add_parser("download")
     download.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     _add_repo_args(download)
     download.add_argument("--tag")
-    download.add_argument("--ext", required=True)
+    download.add_argument("--ext")
     download.set_defaults(func=_download)
 
     install_parser = subparsers.add_parser("install")
@@ -333,6 +438,11 @@ def _parser() -> ArgumentParser:
     uninstall_parser.add_argument("--id")
     uninstall_parser.add_argument("name")
     uninstall_parser.set_defaults(func=_uninstall)
+
+    list_parser = subparsers.add_parser("list")
+    list_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
+    list_parser.add_argument("-i", "--installed", action="store_true")
+    list_parser.set_defaults(func=_list_apps)
 
     ensurepath = subparsers.add_parser("ensurepath")
     ensurepath.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")

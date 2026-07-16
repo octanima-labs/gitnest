@@ -27,6 +27,7 @@ dependencies = [
   "pipx",
   "PyYAML",
   "requests",
+  "rich",
 ]
 
 

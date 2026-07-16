@@ -24,7 +24,7 @@ Remotes:
 ### Library usage
 
 ```python
-from gtr import Github, Remote, ensure_path, install, update
+from gtr import Github, Remote, ensure_path, install, list_apps, update
 
 
 my_repo = Github(owner='owner', repo='repo')
@@ -36,6 +36,7 @@ my_repo.list_tags()
 download = my_repo.download_asset(tag=None, ext='.tar.gz')
 install(download)
 update(download)
+list_apps()
 ensure_path()
 ```
 
@@ -43,18 +44,26 @@ ensure_path()
 
 ```text
 gtr track URL [URL ...]
+gtr track --url URL
 gtr track --owner OWNER --repo REPO SHA [SHA ...]
 gtr track --output commits.csv URL [URL ...]
 
 gtr tag list --owner OWNER --repo REPO
+gtr tag list --url URL
 gtr tag latest --owner OWNER --repo REPO
+gtr tag latest --url URL
 gtr tag get --owner OWNER --repo REPO TAG
+gtr tag get --url URL
 
 gtr release list --owner OWNER --repo REPO
+gtr release list --url URL
 gtr release latest --owner OWNER --repo REPO
+gtr release latest --url URL
 gtr release get --owner OWNER --repo REPO TAG
+gtr release get --url URL
 
 gtr download --owner OWNER --repo REPO --ext .tar.gz [--tag TAG]
+gtr download --url URL [--ext .tar.gz]
 gtr install [-k|--keep-source] [-l|--link NAME:PATH ... | --no-links] PATH
 gtr install -u|--untrusted -o|--owner OWNER -r|--repo REPO -t|--tag TAG \
   [-l|--link NAME:PATH ... | --no-links] PATH
@@ -64,6 +73,7 @@ gtr install --update [-k|--keep-source] [--tag OLD_TAG] [--id ID] PATH
 gtr install --update --untrusted --owner OWNER --repo REPO --new-tag NEW_TAG \
   [--tag OLD_TAG] [--id ID] PATH
 gtr uninstall [-k|--keep-source] [--tag TAG] [--id ID] NAME
+gtr list [-i|--installed]
 
 gtr ensurepath
 gtr config
@@ -72,6 +82,8 @@ Add `--yaml` for structured YAML output.
 ```
 
 Downloads are saved under `APP_DIR/{owner}/{repo}/{tag}/{filename}`. If a tag contains `/`, only the directory name replaces `/` with `-`; API lookups still use the exact tag.
+
+GitHub URL context is supported for `track`, `tag`, `release`, and `download`. `--url` is mutually exclusive with explicit `--owner`, `--repo`, and tag selectors. Direct asset/archive URLs infer `--ext` from the filename; release or tag URLs still need `--ext` for downloads. Supported canonical URL forms include `/commit/SHA`, `/releases/tag/TAG`, `/releases/latest`, `/releases/download/TAG/FILE`, `/archive/refs/tags/TAG.ext`, and `/tree/TAG`.
 
 By default, `gtr install` only accepts paths inside that downloaded layout. Archives are extracted into the same `APP_DIR/{owner}/{repo}/{tag}` directory as the downloaded asset, and AppImage files are marked executable in place.
 
@@ -84,6 +96,8 @@ Successful installs are recorded as YAML metadata in `APP_DIR/.gtr`, grouped by 
 Use `gtr uninstall NAME` to remove an installed record from metadata and clean up recorded artifacts. `NAME` can be exact `owner/repo` or a unique repo name. If multiple records match, use `--tag TAG` or `--id ID`; when stdin is interactive, GTR prompts for a record, otherwise it fails with choices. By default uninstall removes recorded links and shortcuts, runs best-effort `pipx uninstall` when a pipx package name is known, and removes the whole `APP_DIR/{owner}/{repo}/{tag}` directory. Use `--keep-source` to keep destination files while still removing links/shortcuts and pipx installs. Windows installer-like records do not attempt system uninstall yet and report a manual uninstall note.
 
 Use `gtr install --update PATH` or `gtr.update(PATH)` to update from an explicit new source. Trusted update sources must follow `APP_DIR/{owner}/{repo}/{new-tag}/{filename}`; for local files outside `APP_DIR`, use `--untrusted --owner OWNER --repo REPO --new-tag NEW_TAG`. In update mode, `--tag` selects the old installed record, `--id` disambiguates records, and GTR prompts on interactive ambiguity. Updates fail if the target tag is already installed, uninstall the old record before installing the new source, infer old links best-effort unless new `--link` flags are provided, and reuse old pipx names. `--keep-source` keeps both old destination files and the new source. This milestone supports archives, AppImage, standalone `.exe`, and pipx updates; wheels without pipx, app bundles, and installer-like Windows records are deferred.
+
+Use `gtr list` or `gtr.list_apps()` to inspect downloaded and installed apps under `APP_DIR`. The default view scans `APP_DIR/{owner}/{repo}/{tag}` and overlays install metadata; each tag directory is one downloaded item with top-level content counts, and each installed metadata record is shown as a separate starred row. Use `gtr list --installed` to show metadata-installed records only, including records whose destination is missing. Human output uses Rich panels grouped by owner and repo; add `--yaml` for the same grouped structure as data.
 
 Use `gtr install --untrusted --owner OWNER --repo REPO --tag TAG PATH` to install a local file outside `APP_DIR`. The provided owner/repo/tag context determines the destination under `APP_DIR`; slash-containing tags replace `/` with `-` only for the directory name.
 

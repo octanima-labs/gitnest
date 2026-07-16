@@ -91,6 +91,46 @@ class UpdateInfo:
 
 
 @dataclass(frozen=True)
+class ListItemInfo:
+    name: str
+    kind: str
+    path: Path | None
+    installed: bool = False
+    missing: bool = False
+    install_id: str | None = None
+    source_path: Path | None = None
+    destination: Path | None = None
+    content_counts: dict[str, int] | None = None
+
+
+@dataclass(frozen=True)
+class TagListInfo:
+    name: str
+    path: Path | None
+    items: tuple[ListItemInfo, ...]
+
+
+@dataclass(frozen=True)
+class RepoListInfo:
+    owner: str
+    name: str
+    tags: tuple[TagListInfo, ...]
+
+
+@dataclass(frozen=True)
+class OwnerListInfo:
+    name: str
+    repos: tuple[RepoListInfo, ...]
+
+
+@dataclass(frozen=True)
+class AppListInfo:
+    app_dir: Path
+    installed_only: bool
+    owners: tuple[OwnerListInfo, ...]
+
+
+@dataclass(frozen=True)
 class EnsurePathInfo:
     target_path: Path
     changed: bool
@@ -482,6 +522,146 @@ def _infer_link_specs(record: InstallRecord) -> tuple[tuple[str, str], ...]:
         name = link_path.stem if link_path.suffix == ".cmd" else link_path.name
         specs.append((name, executable.as_posix()))
     return tuple(specs)
+
+
+def _list_item_kind(path: Path) -> str:
+    if path.is_dir():
+        if _check_file_ext(path, ".app"):
+            return INSTALL_APP_BUNDLE
+        return "directory"
+    if _check_file_ext(path, [".tar", ".tgz", ".tar.gz", ".zip"]):
+        return INSTALL_ARCHIVE
+    if _check_file_ext(path, [".appimage", ".AppImage"]):
+        return INSTALL_APPIMAGE
+    if _check_file_ext(path, [".exe", ".msi"]):
+        return _windows_kind(path)
+    if _check_file_ext(path, ".whl"):
+        return INSTALL_PYTHON_WHEEL
+    return "file"
+
+
+def _tag_content_counts(tag_path: Path) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    try:
+        children = sorted(tag_path.iterdir(), key=lambda child: child.name.lower())
+    except FileNotFoundError:
+        return counts
+    for child in children:
+        kind = _list_item_kind(child)
+        counts[kind] = counts.get(kind, 0) + 1
+    return counts
+
+
+def _downloaded_tag_kind(counts: dict[str, int]) -> str:
+    if not counts:
+        return "directory"
+    if len(counts) == 1:
+        return next(iter(counts))
+    return "mixed"
+
+
+def _add_list_item(
+    groups: dict[str, dict[str, dict[str, dict[str, Any]]]],
+    *,
+    owner: str,
+    repo: str,
+    tag: str,
+    tag_path: Path | None,
+    item: ListItemInfo,
+) -> None:
+    owner_group = groups.setdefault(owner, {})
+    repo_group = owner_group.setdefault(repo, {})
+    tag_group = repo_group.setdefault(tag, {"path": tag_path, "items": []})
+    if tag_group["path"] is None and tag_path is not None:
+        tag_group["path"] = tag_path
+    tag_group["items"].append(item)
+
+
+def _scan_downloads(groups: dict[str, dict[str, dict[str, dict[str, Any]]]], app_dir: Path) -> None:
+    if not app_dir.is_dir():
+        return
+    for owner_path in sorted(app_dir.iterdir(), key=lambda path: path.name.lower()):
+        if not owner_path.is_dir() or owner_path.name.startswith(".") or owner_path.name == "bin":
+            continue
+        for repo_path in sorted(owner_path.iterdir(), key=lambda path: path.name.lower()):
+            if not repo_path.is_dir() or repo_path.name.startswith("."):
+                continue
+            for tag_path in sorted(repo_path.iterdir(), key=lambda path: path.name.lower()):
+                if not tag_path.is_dir() or tag_path.name.startswith("."):
+                    continue
+                counts = _tag_content_counts(tag_path)
+                _add_list_item(
+                    groups,
+                    owner=owner_path.name,
+                    repo=repo_path.name,
+                    tag=tag_path.name,
+                    tag_path=tag_path,
+                    item=ListItemInfo(
+                        name=tag_path.name,
+                        kind=_downloaded_tag_kind(counts),
+                        path=tag_path,
+                        content_counts=counts,
+                    ),
+                )
+
+
+def _scan_installs(groups: dict[str, dict[str, dict[str, dict[str, Any]]]], data: dict[str, Any]) -> None:
+    for record in installed_records(data):
+        source_path = _record_path(record, "source_path")
+        _add_list_item(
+            groups,
+            owner=record.owner,
+            repo=record.repo,
+            tag=record.tag,
+            tag_path=record.destination,
+            item=ListItemInfo(
+                name=record.tag,
+                kind=str(record.data.get("kind") or "file"),
+                path=record.destination,
+                installed=True,
+                missing=not record.destination.exists(),
+                install_id=record.id,
+                source_path=source_path,
+                destination=record.destination,
+            ),
+        )
+
+
+def _list_info_from_groups(
+    app_dir: Path,
+    installed_only: bool,
+    groups: dict[str, dict[str, dict[str, dict[str, Any]]]],
+) -> AppListInfo:
+    owners: list[OwnerListInfo] = []
+    for owner_name, owner_group in sorted(groups.items()):
+        repos: list[RepoListInfo] = []
+        for repo_name, repo_group in sorted(owner_group.items()):
+            tags: list[TagListInfo] = []
+            for tag_name, tag_group in sorted(repo_group.items()):
+                items = tuple(tag_group["items"])
+                if items:
+                    tags.append(
+                        TagListInfo(
+                            name=tag_name,
+                            path=tag_group["path"],
+                            items=items,
+                        )
+                    )
+            if tags:
+                repos.append(RepoListInfo(owner=owner_name, name=repo_name, tags=tuple(tags)))
+        if repos:
+            owners.append(OwnerListInfo(name=owner_name, repos=tuple(repos)))
+    return AppListInfo(app_dir=app_dir, installed_only=installed_only, owners=tuple(owners))
+
+
+def list_apps(*, installed: bool = False) -> AppListInfo:
+    app_dir = _app_dir()
+    groups: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
+    if not installed:
+        _scan_downloads(groups, app_dir)
+    data = load_metadata(_metadata_file())
+    _scan_installs(groups, data)
+    return _list_info_from_groups(app_dir, installed, groups)
 
 
 def _registry_string(key: Any, name: str, registry: Any) -> str | None:

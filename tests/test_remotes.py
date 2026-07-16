@@ -2,7 +2,7 @@ import pytest
 import requests
 import responses
 
-from gtr import AssetInfo, CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, TagInfo
+from gtr import AssetInfo, CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, RemoteURLTarget, TagInfo
 from gtr import remotes
 from gtr.sessions import clear_provider_sessions, get_provider_session
 
@@ -68,6 +68,56 @@ def test_parse_commit_url_returns_target() -> None:
     assert isinstance(target.remote, Github)
     assert target.remote.url == "https://github.com/apple/swift-protobuf"
     assert target.commit_id == "abc123"
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        (
+            "https://github.com/apple/swift-protobuf/commit/abc123?diff=split#files",
+            {"kind": "commit", "commit_id": "abc123", "tag": None, "filename": None, "ext": None, "latest": False},
+        ),
+        (
+            "https://github.com/apple/swift-protobuf/releases/tag/v1.0.0",
+            {"kind": "release", "commit_id": None, "tag": "v1.0.0", "filename": None, "ext": None, "latest": False},
+        ),
+        (
+            "https://github.com/apple/swift-protobuf/releases/latest",
+            {"kind": "release", "commit_id": None, "tag": None, "filename": None, "ext": None, "latest": True},
+        ),
+        (
+            "https://github.com/apple/swift-protobuf/releases/download/v1.0.0/tool.tar.gz",
+            {
+                "kind": "asset",
+                "commit_id": None,
+                "tag": "v1.0.0",
+                "filename": "tool.tar.gz",
+                "ext": ".tar.gz",
+                "latest": False,
+            },
+        ),
+        (
+            "https://github.com/apple/swift-protobuf/archive/refs/tags/v1.0.0.zip",
+            {"kind": "archive", "commit_id": None, "tag": "v1.0.0", "filename": None, "ext": ".zip", "latest": False},
+        ),
+        (
+            "https://github.com/apple/swift-protobuf/tree/v1.0.0",
+            {"kind": "tag", "commit_id": None, "tag": "v1.0.0", "filename": None, "ext": None, "latest": False},
+        ),
+    ],
+)
+def test_parse_url_target_returns_github_context(url: str, expected: dict[str, object]) -> None:
+    target = Remote.parse_url_target(url)
+
+    assert isinstance(target, RemoteURLTarget)
+    assert isinstance(target.remote, Github)
+    assert target.remote.url == "https://github.com/apple/swift-protobuf"
+    assert target.kind == expected["kind"]
+    assert target.commit_id == expected["commit_id"]
+    assert target.tag == expected["tag"]
+    assert target.filename == expected["filename"]
+    assert target.ext == expected["ext"]
+    assert target.latest == expected["latest"]
 
 
 @pytest.mark.parametrize(
