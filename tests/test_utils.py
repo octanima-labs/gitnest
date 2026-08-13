@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import sys
 import tarfile
 import types
@@ -323,6 +324,7 @@ def test_install_zip_creates_explicit_shortcut_and_bin_link(monkeypatch, tmp_pat
     assert result.link_paths == (link,)
     assert result.shortcut_paths == (shortcut,)
     assert link.is_symlink()
+    assert os.readlink(link) == str(executable)
     assert link.resolve() == executable
     assert "Name=Toolbox" in shortcut.read_text()
     assert executable.stat().st_mode & 0o111
@@ -1166,6 +1168,42 @@ def test_install_appimage_marks_downloaded_file_executable(monkeypatch, tmp_path
     assert result.source_removed is False
     assert path.exists()
     assert path.stat().st_mode & 0o111
+
+
+def test_install_appimage_bin_link_uses_absolute_target(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    home = tmp_path / "home"
+    path = _downloaded_path(app_dir, "Tool.AppImage")
+    path.write_bytes(b"appimage")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+
+    result = install(path, links=(("Toolbox", "Tool.AppImage"),))
+
+    link = app_dir / "bin" / "Toolbox"
+    assert result.executable_paths == (path,)
+    assert result.link_paths == (link,)
+    assert link.is_symlink()
+    assert os.readlink(link) == str(path)
+
+
+def test_install_appimage_bin_link_resolves_relative_app_dir(monkeypatch, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
+    app_dir = Path("apps")
+    path = _downloaded_path(app_dir, "Tool.AppImage")
+    path.write_bytes(b"appimage")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+
+    result = install(path, links=(("Toolbox", "Tool.AppImage"),))
+
+    link = app_dir / "bin" / "Toolbox"
+    expected = (tmp_path / path).resolve(strict=False)
+    assert result.executable_paths == (expected,)
+    assert link.is_symlink()
+    assert os.readlink(link) == str(expected)
 
 
 def test_install_untrusted_appimage_moves_to_repo_tag_directory(monkeypatch, tmp_path) -> None:

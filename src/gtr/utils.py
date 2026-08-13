@@ -1010,6 +1010,7 @@ def _create_launchers(
     link_paths: list[Path] = []
     shortcut_paths: list[Path] = []
     for launcher_name, target in selected:
+        target = target.resolve(strict=False)
         _make_executable(target)
         executable_paths.append(target)
         link_paths.append(_create_bin_link(launcher_name, target))
@@ -1732,6 +1733,7 @@ def install_windows(
                 raise FileExistsError(executable_path)
             move(str(source_path), str(executable_path))
             source_removed = True
+        executable_path = executable_path.resolve(strict=False)
         _selected, link_paths, shortcut_paths = _create_launchers(
             context,
             (executable_path,),
@@ -1826,6 +1828,7 @@ def install_appimage(
     context = _install_context(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
     destination = context.destination
     destination.mkdir(parents=True, exist_ok=True)
+    source_removed = False
     if _is_relative_to(source_path, destination):
         installed_path = source_path
     else:
@@ -1833,7 +1836,9 @@ def install_appimage(
         if installed_path.exists():
             raise FileExistsError(installed_path)
         move(str(source_path), str(installed_path))
+        source_removed = True
 
+    installed_path = installed_path.resolve(strict=False)
     installed_path.chmod(installed_path.stat().st_mode | 0o111)
     _selected, link_paths, shortcut_paths = _create_launchers(
         context,
@@ -1850,7 +1855,7 @@ def install_appimage(
         link_paths=link_paths,
         shortcut_paths=shortcut_paths,
         notes=("AppImage marked executable.",),
-        source_removed=source_path != installed_path,
+        source_removed=source_removed,
     )
 
 
