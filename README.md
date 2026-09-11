@@ -4,16 +4,16 @@ CLI and library to interact with different repository providers' APIs.
 
 Functionalities:
 
-- [ ] Check releases (tags)
-- [ ] Check assets inside a tag
-- [ ] Download asset (latest or specific version)
-- [ ] "Install" asset. Download and performs some actions to make the tool executable.
-- [ ] track commits
+- [x] Check releases (tags)
+- [x] Check assets inside a tag
+- [x] Download asset (latest or specific version)
+- [x] "Install" asset. Download and performs some actions to make the tool executable.
+- [x] track commits
 
 
 Remotes:
 
-- [ ] Github
+- [x] Github
 - [ ] Gitlab
 - [ ] Gitea
 
