@@ -1,14 +1,98 @@
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+import requests
 import yaml
 
 from gtr import __main__ as cli
 from gtr.remotes import AssetInfo, CommitInfo, DownloadInfo, Github, ReleaseInfo, TagInfo
 from gtr.utils import EnsurePathInfo, InstallInfo, UninstallInfo, UpdateInfo
 from gtr.utils import AppListInfo, ListItemInfo, OwnerListInfo, RepoListInfo, TagListInfo
+
+
+def test_repository_url_reports_commit_url_guidance_without_traceback(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    url = "https://github.com/octanima-labs/edital"
+
+    result = subprocess.run(
+        [sys.executable, "-m", "gtr", "track", "--url", url],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.startswith(f"gtr: error: Invalid commit URL: {url}")
+    assert "/commit/SHA" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert "ValueError" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (ValueError("Invalid metadata; check APP_DIR/.gtr"), "Invalid metadata"),
+        (FileNotFoundError("Asset does not exist: tool.zip"), "Asset does not exist"),
+        (PermissionError("Cannot write to destination"), "Cannot write"),
+        (requests.HTTPError("404 Not Found"), "404 Not Found"),
+        (requests.Timeout("Request timed out"), "Request timed out"),
+        (yaml.YAMLError("Invalid YAML"), "Invalid YAML"),
+        (NotImplementedError("Provider is not supported"), "Provider is not supported"),
+        (RuntimeError("An interactive terminal is required"), "interactive terminal"),
+        (KeyError("unexpected_field"), "unexpected_field"),
+        (Exception(), "Exception"),
+    ],
+)
+def test_command_failures_use_stderr_and_nonzero_exit(monkeypatch, capsys, error, message) -> None:
+    def fail(args):
+        raise error
+
+    monkeypatch.setattr(cli, "_list_apps", fail)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["list", "--yaml"])
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("gtr: error: ")
+    assert message in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_command_failure_preserves_recovery_notes(monkeypatch, capsys) -> None:
+    def fail(args):
+        error = OSError("Could not save configuration")
+        error.add_note("Accepted text retained at /recovery/conf.yaml")
+        raise error
+
+    monkeypatch.setattr(cli, "_config", fail)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["config"])
+
+    assert exc.value.code == 1
+    assert "/recovery/conf.yaml" in capsys.readouterr().err
+
+
+def test_keyboard_interrupt_exits_without_traceback(monkeypatch, capsys) -> None:
+    def interrupt(args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_list_apps", interrupt)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["list"])
+
+    assert exc.value.code == 130
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "gtr: interrupted\n"
 
 
 def _release() -> ReleaseInfo:
@@ -119,9 +203,11 @@ def test_track_accepts_url_flag(monkeypatch, capsys) -> None:
     assert "Tracked https://github.com/apple/swift-protobuf/commit/abc123" in capsys.readouterr().out
 
 
-def test_track_requires_owner_and_repo_together() -> None:
-    with pytest.raises(ValueError, match="--owner and --repo"):
+def test_track_requires_owner_and_repo_together(capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
         cli.main(["track", "--owner", "apple", "abc123"])
+    assert exc.value.code == 1
+    assert "--owner and --repo" in capsys.readouterr().err
 
 
 def test_tag_latest_yaml_output(monkeypatch, capsys) -> None:
@@ -154,8 +240,8 @@ def test_tag_get_accepts_url(monkeypatch, capsys) -> None:
     assert capsys.readouterr().out == "v1.0.0 abc123\n"
 
 
-def test_tag_get_rejects_url_and_tag() -> None:
-    with pytest.raises(ValueError, match="--url cannot be used with TAG"):
+def test_tag_get_rejects_url_and_tag(capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
         cli.main(
             [
                 "tag",
@@ -165,6 +251,8 @@ def test_tag_get_rejects_url_and_tag() -> None:
                 "v1.0.1",
             ]
         )
+    assert exc.value.code == 1
+    assert "--url cannot be used with TAG" in capsys.readouterr().err
 
 
 def test_release_list_prints_human(monkeypatch, capsys) -> None:
@@ -244,13 +332,15 @@ def test_download_url_infers_tag_and_ext(monkeypatch, capsys, tmp_path) -> None:
     assert capsys.readouterr().out == f"Downloaded tool.tar.gz to {tmp_path / 'tool.tar.gz'}\n"
 
 
-def test_download_release_url_requires_ext() -> None:
-    with pytest.raises(ValueError, match="--ext is required"):
+def test_download_release_url_requires_ext(capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
         cli.main(["download", "--url", "https://github.com/apple/swift-protobuf/releases/tag/v1.0.0"])
+    assert exc.value.code == 1
+    assert "--ext is required" in capsys.readouterr().err
 
 
-def test_url_rejects_owner_repo_overlap() -> None:
-    with pytest.raises(ValueError, match="--url cannot be used with --owner or --repo"):
+def test_url_rejects_owner_repo_overlap(capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
         cli.main(
             [
                 "release",
@@ -263,6 +353,8 @@ def test_url_rejects_owner_repo_overlap() -> None:
                 "swift-protobuf",
             ]
         )
+    assert exc.value.code == 1
+    assert "--url cannot be used with --owner or --repo" in capsys.readouterr().err
 
 
 def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None:
@@ -643,14 +735,21 @@ def test_install_command_passes_pipx_options(monkeypatch, tmp_path) -> None:
     }
 
 
-def test_install_command_rejects_invalid_link() -> None:
-    with pytest.raises(ValueError, match="name:PATH"):
+def test_install_command_rejects_invalid_link(capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
         cli.main(["install", "--link", "Toolbox", "tool.zip"])
+    assert exc.value.code == 1
+    assert "name:PATH" in capsys.readouterr().err
 
 
-def test_install_command_rejects_link_with_no_links() -> None:
-    with pytest.raises(SystemExit):
+def test_install_command_rejects_link_with_no_links(capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
         cli.main(["install", "--link", "Toolbox:bin/tool", "--no-links", "tool.zip"])
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "not allowed with argument" in captured.err
+    assert "Traceback" not in captured.err
 
 
 def test_install_command_rejects_old_shortcut_flags() -> None:
@@ -660,14 +759,18 @@ def test_install_command_rejects_old_shortcut_flags() -> None:
         cli.main(["install", "--no-shortcuts", "tool.zip"])
 
 
-def test_install_command_requires_context_with_untrusted() -> None:
-    with pytest.raises(ValueError, match="--owner, --repo, and --tag"):
+def test_install_command_requires_context_with_untrusted(capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
         cli.main(["install", "--untrusted", "tool.zip"])
+    assert exc.value.code == 1
+    assert "--owner, --repo, and --tag" in capsys.readouterr().err
 
 
-def test_install_command_rejects_context_without_untrusted() -> None:
-    with pytest.raises(ValueError, match="can only be used with --untrusted"):
+def test_install_command_rejects_context_without_untrusted(capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
         cli.main(["install", "--owner", "apple", "tool.zip"])
+    assert exc.value.code == 1
+    assert "can only be used with --untrusted" in capsys.readouterr().err
 
 
 def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_path) -> None:
@@ -771,8 +874,8 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
     )
 
 
-def test_install_update_command_requires_new_tag_for_untrusted() -> None:
-    with pytest.raises(ValueError, match="--new-tag"):
+def test_install_update_command_requires_new_tag_for_untrusted(capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
         cli.main(
             [
                 "install",
@@ -785,6 +888,8 @@ def test_install_update_command_requires_new_tag_for_untrusted() -> None:
                 "tool.zip",
             ]
         )
+    assert exc.value.code == 1
+    assert "--new-tag" in capsys.readouterr().err
 
 
 def test_uninstall_command_passes_selectors(monkeypatch, capsys, tmp_path) -> None:

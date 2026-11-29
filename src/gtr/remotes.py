@@ -162,7 +162,11 @@ class Remote:
     def parse_commit_url(url: str) -> CommitTarget:
         target = Remote.parse_url_target(url)
         if target.kind != "commit" or target.commit_id is None:
-            raise ValueError(f"Invalid commit URL: {url}")
+            raise ValueError(
+                f"Invalid commit URL: {url}. Expected a URL ending in /commit/SHA, "
+                "not a repository or release URL. "
+                "Use gtr track --owner OWNER --repo REPO SHA if you have a commit ID."
+            )
         if not isinstance(target.remote, Github):
             raise ValueError(f"Commit tracking is not implemented for provider: {target.remote.provider}")
         return CommitTarget(remote=target.remote, commit_id=target.commit_id)

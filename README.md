@@ -114,6 +114,19 @@ gtr list --installed --yaml
 `track --output PATH` writes CSV **and** prints results; an existing CSV is overwritten.
 Download URLs select by format, not exact asset filename; multiple matching assets cause an error.
 
+### Errors and exit codes
+
+`gtr track --url` requires a commit URL such as
+`https://github.com/OWNER/REPO/commit/SHA`, not the repository homepage.
+Alternatively, pass a commit ID with `gtr track --owner OWNER --repo REPO SHA`.
+
+Command failures print `gtr: error: ...` to stderr without a Python traceback,
+including when `--yaml` is used. Exit codes are `0` for success/help, `1` for
+command failures, `2` for argument-parser errors, and `130` for Ctrl-C.
+Library calls still raise their original exceptions.
+
+### Downloads and installation
+
 Downloads are saved under `APP_DIR/{owner}/{repo}/{tag}/{filename}`. If a tag contains `/`, only the directory name replaces `/` with `-`; API lookups still use the exact tag.
 
 GitHub URL context is supported for `track`, `tag`, `release`, and `download`. `--url` is mutually exclusive with explicit `--owner`, `--repo`, and tag selectors. Direct asset/archive URLs infer `--ext` from the filename; release or tag URLs still need `--ext` for downloads. Supported canonical URL forms include `/commit/SHA`, `/releases/tag/TAG`, `/releases/latest`, `/releases/download/TAG/FILE`, `/archive/refs/tags/TAG.ext`, and `/tree/TAG`.

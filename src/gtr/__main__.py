@@ -549,8 +549,17 @@ def _parser() -> ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    args = _parser().parse_args(argv)
-    args.func(args)
+    parser = _parser()
+    try:
+        args = parser.parse_args(argv)
+        args.func(args)
+    except KeyboardInterrupt:
+        parser.exit(130, "gtr: interrupted\n")
+    except Exception as error:  # noqa: BLE001
+        # The CLI owns presentation; library callers still receive the original exceptions.
+        message = str(error) or type(error).__name__
+        notes = getattr(error, "__notes__", ())
+        parser.exit(1, "\n".join((f"gtr: error: {message}", *notes)) + "\n")
 
 
 if __name__ == "__main__":
