@@ -4,14 +4,29 @@ import runpy
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from gtr import __main__ as cli
 from gtr import config
 
+DEFAULTS = {
+    "APP_DIR": "~/Apps",
+    "github": {"token": None},
+    "gitlab": {"token": None},
+    "gitea": {"token": None},
+}
+
 
 @pytest.fixture
-def user_config(monkeypatch, tmp_path):
+def system_config(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_DIRS", str(tmp_path / "etc-xdg"))
+    return tmp_path / "etc-xdg" / "gtr" / "conf.yaml"
+
+
+@pytest.fixture
+def user_config(monkeypatch, tmp_path, system_config):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
     return tmp_path / ".config" / "gtr" / "conf.yaml"
 
 
@@ -26,8 +41,22 @@ def test_defaults_load_without_creating_user_file(user_config) -> None:
     assert conf.get("github.token") is None
     assert conf.get("gitlab.token") is None
     assert conf.get("gitea.token") is None
-    assert conf.get("custom_repo.provider") == "gitea"
+    assert conf.get("custom_repo.provider") is None
+    assert conf.app == "gtr"
+    assert conf._path == user_config
     assert not user_config.parent.exists()
+
+
+def test_system_values_apply_below_user_values(user_config, system_config) -> None:
+    system_config.parent.mkdir(parents=True)
+    system_config.write_text("APP_DIR: /opt/apps\ngithub:\n  token: site-token\n")
+    user_config.parent.mkdir(parents=True)
+    user_config.write_text("github:\n  token: user-token\n")
+
+    conf = _fresh_conf()
+
+    assert conf.get("APP_DIR") == "/opt/apps"
+    assert conf.get("github.token") == "user-token"
 
 
 def test_existing_user_values_override_defaults(user_config) -> None:
@@ -56,6 +85,18 @@ def test_help_works_with_malformed_configuration(user_config, monkeypatch, capsy
     assert user_config.read_text() == "github: [\n"
 
 
+def test_accepting_unchanged_defaults_buffer_keeps_runtime_defaults(user_config) -> None:
+    conf = _fresh_conf()
+    conf.editor = SimpleNamespace(edit=lambda text, **kwargs: SimpleNamespace(outcome="accepted", text=text))
+
+    conf.edit_file()
+
+    assert user_config.read_text().startswith("# Built-in defaults.")
+    assert yaml.safe_load(user_config.read_text()) is None
+    assert conf.get("APP_DIR") == "~/Apps"
+    assert conf.get("github.token") is None
+
+
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize("outcome", ["accepted", "cancelled"])
 def test_config_editor_can_create_repair_or_cancel(
@@ -78,7 +119,12 @@ def test_config_editor_can_create_repair_or_cancel(
 
     cli.main(["config", "--yaml"])
 
-    assert seen == [invalid if existing else ""]
+    if existing:
+        assert seen == [invalid]
+    else:
+        assert seen[0].startswith("# Built-in defaults.")
+        uncommented = "\n".join(line.removeprefix("# ") for line in seen[0].splitlines()[1:])
+        assert yaml.safe_load(uncommented) == DEFAULTS
     assert "edited:" not in capsys.readouterr().out
     if outcome == "accepted":
         assert user_config.read_text() == replacement

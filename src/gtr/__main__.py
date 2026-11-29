@@ -537,7 +537,8 @@ def _parser() -> ArgumentParser:
 
     config = subparsers.add_parser(
         "config", help="Edit the user configuration",
-        description="Open ~/.config/gtr/conf.yaml in Confease's embedded terminal editor. "
+        description="Open the user configuration file (on Linux, ~/.config/gtr/conf.yaml) in Confease's "
+        "embedded terminal editor. A missing file opens with the built-in defaults as comments. "
         "Configure APP_DIR and github.token here; malformed files can be repaired.",
         epilog="F2/F3 validates and saves; Ctrl-Q cancels without changes. An interactive terminal is required. "
         "Example: gtr config. --yaml reports the config path, not configuration values.",

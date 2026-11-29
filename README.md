@@ -162,33 +162,45 @@ preserves destination files but still removes launchers, metadata, and pipx apps
 
 ## Configuration
 
-User configuration lives in `~/.config/gtr/conf.yaml`, managed by Confease 6.0.1.
-Values override the built-in defaults when first accessed. `token` may be null;
+Configuration is managed by Confease in the platform's standard locations:
+
+- **User file** (editable): `conf.yaml` in the per-user config directory, e.g.
+  `~/.config/gtr/conf.yaml` on Linux and macOS (or `$XDG_CONFIG_HOME/gtr/conf.yaml`);
+  Windows uses its native per-user config directory.
+- **System files** (read-only): `gtr/conf.yaml` in each `$XDG_CONFIG_DIRS` entry
+  (default `/etc/xdg/gtr/conf.yaml`), useful for machine-wide settings.
+
+Precedence is user file > system files > built-in defaults.
+`gtr config --yaml` prints the resolved user path. `token` may be null;
 unauthenticated GitHub requests are still attempted when possible.
 
 Use `gtr config` to open the user file in Confease's embedded terminal editor,
 including malformed files that need repair. An interactive terminal is required.
 Press **F2/F3** to validate and save or **Ctrl-Q** to cancel without changing the file.
-A missing file starts empty and is created only on acceptance; use the example
-below for configuration values. Defaults are not copied into an existing file.
+When the file is missing, the editor opens with the built-in defaults as comments;
+uncomment a setting (and its parent section) to override it. The file is created
+only on acceptance. Defaults are not copied into an existing file.
 The command reports the configuration path on return; `--yaml` returns only
 `path`, not configuration values or an assertion that changes were saved.
 
 ```yaml
 APP_DIR: ~/Apps
 github:
-  token:
+  token: null
 gitlab:
-  token:
+  token: null
 gitea:
-  token:
-
-punki:
-  url: https://punki.dominus.local/owner/provider
-  provider: gitea
+  token: null
 ```
 
 Custom providers are arbitrary top-level entries with `url` and `provider` keys.
+None is defined by default; add one to recognize URLs from a self-hosted instance:
+
+```yaml
+my-forge:
+  url: https://git.example.com
+  provider: gitea
+```
 
 ## Documentation
 
