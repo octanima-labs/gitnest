@@ -35,6 +35,52 @@ def _release() -> ReleaseInfo:
     )
 
 
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ([], "Use gtr COMMAND --help"),
+        (["track"], "overwriting PATH"),
+        (["tag"], "Place --yaml before"),
+        (["tag", "list"], "commit IDs"),
+        (["tag", "latest"], "not a semantic-version maximum"),
+        (["tag", "get"], "tag-bearing --url"),
+        (["release"], "Place --yaml before"),
+        (["release", "list"], "classification"),
+        (["release", "latest"], "not the latest repository tag"),
+        (["release", "get"], "tag-bearing --url"),
+        (["download"], "not an exact asset name"),
+        (["install"], "no automatic rollback"),
+        (["uninstall"], "whole repo/tag directory"),
+        (["list"], "including missing destinations"),
+        (["ensurepath"], "Open a new shell"),
+        (["config"], "not configuration values"),
+    ],
+)
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_help_exits_successfully(command, expected, flag, capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*command, flag])
+
+    assert exc.value.code == 0
+    captured = capsys.readouterr()
+    assert expected in " ".join(captured.out.split())
+    assert captured.err == ""
+
+
+def test_all_parser_arguments_have_help() -> None:
+    from argparse import _SubParsersAction
+
+    pending = [cli._parser()]
+    while pending:
+        parser = pending.pop()
+        assert parser.description
+        for action in parser._actions:
+            if isinstance(action, _SubParsersAction):
+                pending.extend(action.choices.values())
+            else:
+                assert action.help, (parser.prog, action.dest)
+
+
 def test_track_with_owner_repo_prints_human_and_writes_csv(monkeypatch, capsys, tmp_path) -> None:
     def track_commit(self: Github, *commit_ids: str) -> list[CommitInfo]:
         assert commit_ids == ("abc123",)
@@ -960,23 +1006,23 @@ def test_ensurepath_command_prints_yaml_output(monkeypatch, capsys, tmp_path) ->
     }
 
 
-def test_config_command_edits_effective_config_and_prints_path(monkeypatch, capsys, tmp_path) -> None:
+def test_config_command_opens_editor_and_prints_path(monkeypatch, capsys, tmp_path) -> None:
     called: dict[str, object] = {}
     config_path = tmp_path / "conf.yaml"
 
     class FakeConf:
         _path = config_path
 
-        def edit_file(self, *, user_only: bool) -> FakeConf:
-            called["user_only"] = user_only
+        def edit_file(self) -> FakeConf:
+            called["opened"] = True
             return self
 
     monkeypatch.setattr(cli, "CONF", FakeConf())
 
     cli.main(["config"])
 
-    assert called == {"user_only": False}
-    assert capsys.readouterr().out == f"Updated config: {config_path}\n"
+    assert called == {"opened": True}
+    assert capsys.readouterr().out == f"Configuration editor closed: {config_path}\n"
 
 
 def test_config_command_prints_yaml_metadata(monkeypatch, capsys, tmp_path) -> None:
@@ -986,17 +1032,15 @@ def test_config_command_prints_yaml_metadata(monkeypatch, capsys, tmp_path) -> N
     class FakeConf:
         _path = config_path
 
-        def edit_file(self, *, user_only: bool) -> FakeConf:
-            called["user_only"] = user_only
+        def edit_file(self) -> FakeConf:
+            called["opened"] = True
             return self
 
     monkeypatch.setattr(cli, "CONF", FakeConf())
 
     cli.main(["config", "--yaml"])
 
-    assert called == {"user_only": False}
+    assert called == {"opened": True}
     assert yaml.safe_load(capsys.readouterr().out) == {
         "path": str(config_path),
-        "user_only": False,
-        "edited": True,
     }

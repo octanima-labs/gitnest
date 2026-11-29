@@ -1,6 +1,7 @@
 # GTR - Git Toolkit for Remotes
 
-CLI and library to interact with different repository providers' APIs.
+A CLI and Python library to track GitHub commits, inspect releases, and download and manage app assets.
+GitLab and Gitea operations are not implemented yet.
 
 Functionalities:
 
@@ -42,6 +43,26 @@ ensure_path()
 
 ### CLI usage
 
+Start with help, then explore a command:
+
+```sh
+gtr --help
+gtr download --help
+gtr install --help
+gtr tag get --help
+```
+
+For example, inspect a repository's latest release or list installed apps:
+
+```sh
+gtr release latest --owner astral-sh --repo uv
+gtr list --installed
+```
+
+The release lookup uses the GitHub API and requires network access.
+In the reference below, uppercase values such as `OWNER`, `TAG`, and `PATH`
+are placeholders for your repository, version, or local path.
+
 ```text
 gtr track URL [URL ...]
 gtr track --url URL
@@ -78,8 +99,20 @@ gtr list [-i|--installed]
 gtr ensurepath
 gtr config
 
-Add `--yaml` for structured YAML output.
 ```
+
+Use `--yaml` for structured output. For nested `tag` and `release` commands,
+place it before the action, not after it:
+
+```sh
+gtr tag --yaml latest --owner astral-sh --repo uv
+gtr release --yaml latest --owner astral-sh --repo uv
+gtr list --installed --yaml
+```
+
+`--yaml` also works before the top-level command (`gtr --yaml list`).
+`track --output PATH` writes CSV **and** prints results; an existing CSV is overwritten.
+Download URLs select by format, not exact asset filename; multiple matching assets cause an error.
 
 Downloads are saved under `APP_DIR/{owner}/{repo}/{tag}/{filename}`. If a tag contains `/`, only the directory name replaces `/` with `-`; API lookups still use the exact tag.
 
@@ -105,11 +138,28 @@ Link creation creates command links/wrappers in `APP_DIR/bin` and user-menu shor
 
 Use `gtr ensurepath` or `gtr.ensure_path()` to ensure `APP_DIR/bin` is available on `PATH`. On Linux and macOS, GTR detects the current shell and appends to the matching user shell file. On Windows, GTR updates the current user's PATH registry entry and falls back to the PowerShell profile if registry updates are unavailable.
 
+### Installation safety
+
+`gtr install` accepts local paths, not URLs. Download first, then install the saved path.
+`--untrusted` permits sources outside the downloaded layout; it is not a sandbox.
+Only install assets you trust: Windows installer-like assets execute programs.
+Updates uninstall the old record before installing the replacement and have no automatic rollback.
+Uninstall normally removes the entire recorded repo/tag directory; `--keep-source`
+preserves destination files but still removes launchers, metadata, and pipx apps.
+
 ## Configuration
 
-User can save configuration values in `~/.config/gtr/conf.yaml`. `token` may be null; unauthenticated GitHub requests are still attempted when possible.
+User configuration lives in `~/.config/gtr/conf.yaml`, managed by Confease 6.0.1.
+Values override the built-in defaults when first accessed. `token` may be null;
+unauthenticated GitHub requests are still attempted when possible.
 
-Use `gtr config` to open the effective configuration in the configured editor. The command writes the edited values back to the user config file and prints the updated path; add `--yaml` for structured metadata.
+Use `gtr config` to open the user file in Confease's embedded terminal editor,
+including malformed files that need repair. An interactive terminal is required.
+Press **F2/F3** to validate and save or **Ctrl-Q** to cancel without changing the file.
+A missing file starts empty and is created only on acceptance; use the example
+below for configuration values. Defaults are not copied into an existing file.
+The command reports the configuration path on return; `--yaml` returns only
+`path`, not configuration values or an assertion that changes were saved.
 
 ```yaml
 APP_DIR: ~/Apps

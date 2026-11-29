@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import csv
-from argparse import SUPPRESS, ArgumentParser, Namespace
+from argparse import SUPPRESS, ArgumentParser, Namespace, RawDescriptionHelpFormatter
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
@@ -31,8 +31,6 @@ from .utils import (
 @dataclass(frozen=True)
 class ConfigEditInfo:
     path: Path | None
-    user_only: bool
-    edited: bool
 
 
 def _model(value: Any) -> Any:
@@ -169,9 +167,9 @@ def _print_config_edit(info: ConfigEditInfo, *, yaml_output: bool) -> None:
         _print_yaml(info)
         return
     if info.path is None:
-        print("Updated config")
+        print("Configuration editor closed")
     else:
-        print(f"Updated config: {info.path}")
+        print(f"Configuration editor closed: {info.path}")
 
 
 def _write_commit_csv(path: Path, commits: Sequence[CommitInfo]) -> None:
@@ -342,113 +340,208 @@ def _ensure_path(args: Namespace) -> None:
 
 
 def _config(args: Namespace) -> None:
-    user_only = False
-    CONF.edit_file(user_only=user_only)
+    CONF.edit_file()
     config_path = getattr(CONF, "_path", None)
     path = Path(config_path).expanduser() if config_path is not None else None
     _print_config_edit(
-        ConfigEditInfo(path=path, user_only=user_only, edited=True),
+        ConfigEditInfo(path=path),
         yaml_output=args.yaml,
     )
 
 
 def _add_repo_args(parser: ArgumentParser) -> None:
-    parser.add_argument("--owner")
-    parser.add_argument("--repo")
-    parser.add_argument("--url", help="derive provider, owner, repo, and optional tag from URL")
+    parser.add_argument("--owner", help="GitHub owner; required with --repo unless --url is used")
+    parser.add_argument("--repo", help="GitHub repository name; required with --owner unless --url is used")
+    parser.add_argument("--url", help="GitHub URL supplying repository and optional tag; replaces explicit selectors")
 
 
 def _parser() -> ArgumentParser:
-    parser = ArgumentParser(prog="gtr")
+    parser = ArgumentParser(
+        prog="gtr",
+        description="Track GitHub commits, inspect releases, and download and manage app assets.",
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  gtr release latest --owner astral-sh --repo uv\n"
+            "  gtr list --installed\n"
+            "  gtr download --help\n\n"
+            "Use gtr COMMAND --help for command details.\n"
+            "For tag/release YAML output, place --yaml before the action:\n"
+            "  gtr tag --yaml latest --owner astral-sh --repo uv\n"
+            "Remote operations currently support GitHub only."
+        ),
+    )
     parser.add_argument("--yaml", action="store_true", help="print structured YAML output")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    track = subparsers.add_parser("track")
+    track = subparsers.add_parser(
+        "track", help="Show commit summaries and optionally export CSV",
+        description="Show commit IDs, messages, and dates from commit URLs or repository-scoped IDs.",
+        epilog="Example: gtr track --owner astral-sh --repo uv HEAD. "
+        "Use --url alone, or positional URLs without --owner/--repo.",
+    )
     track.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
-    track.add_argument("--owner")
-    track.add_argument("--repo")
-    track.add_argument("--url", help="track one commit URL")
-    track.add_argument("--output", help="write tracked commits to a CSV file")
-    track.add_argument("commits", nargs="*")
+    track.add_argument("--owner", help="GitHub repository owner; provide together with --repo")
+    track.add_argument("--repo", help="GitHub repository name; provide together with --owner")
+    track.add_argument("--url", help="one commit URL; replaces positional commits and --owner/--repo")
+    track.add_argument("--output", metavar="PATH", help="write CSV (sha, message, date), overwriting PATH; still print results")
+    track.add_argument("commits", nargs="*", metavar="COMMIT", help="commit URLs, or IDs with --owner and --repo")
     track.set_defaults(func=_track)
 
-    tag = subparsers.add_parser("tag")
+    tag = subparsers.add_parser(
+        "tag", help="List or inspect repository tags",
+        description="Inspect GitHub tags. Place --yaml before list, latest, or get.",
+        epilog="Example: gtr tag latest --owner astral-sh --repo uv",
+    )
     tag.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     tag_subparsers = tag.add_subparsers(dest="tag_command", required=True)
-    tag_list = tag_subparsers.add_parser("list")
+    tag_list = tag_subparsers.add_parser(
+        "list", help="List tags returned by GitHub",
+        description="List repository tags and commit IDs returned by GitHub.",
+    )
     _add_repo_args(tag_list)
     tag_list.set_defaults(func=_tag)
-    tag_latest = tag_subparsers.add_parser("latest")
+    tag_latest = tag_subparsers.add_parser(
+        "latest", help="Show the first tag returned by GitHub",
+        description="Show the first tag in GitHub's listing, not a semantic-version maximum.",
+    )
     _add_repo_args(tag_latest)
     tag_latest.set_defaults(func=_tag)
-    tag_get = tag_subparsers.add_parser("get")
+    tag_get = tag_subparsers.add_parser(
+        "get", help="Look up an exact tag",
+        description="Look up an exact tag name, including any v prefix. Supply TAG or a tag-bearing --url.",
+    )
     _add_repo_args(tag_get)
-    tag_get.add_argument("tag", nargs="?")
+    tag_get.add_argument("tag", nargs="?", metavar="TAG", help="exact tag name; omit when --url includes the tag")
     tag_get.set_defaults(func=_tag)
 
-    release = subparsers.add_parser("release")
+    release = subparsers.add_parser(
+        "release", help="List or inspect releases",
+        description="Inspect GitHub releases with draft/prerelease/stable classification. "
+        "Place --yaml before list, latest, or get.",
+        epilog="Example: gtr release latest --owner astral-sh --repo uv",
+    )
     release.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     release_subparsers = release.add_subparsers(dest="release_command", required=True)
-    release_list = release_subparsers.add_parser("list")
+    release_list = release_subparsers.add_parser(
+        "list", help="List releases returned by GitHub",
+        description="List releases returned by GitHub, with tag, classification, and name.",
+    )
     _add_repo_args(release_list)
     release_list.set_defaults(func=_release)
-    release_latest = release_subparsers.add_parser("latest")
+    release_latest = release_subparsers.add_parser(
+        "latest", help="Show GitHub's latest release",
+        description="Show GitHub's latest release, not the latest repository tag.",
+    )
     _add_repo_args(release_latest)
     release_latest.set_defaults(func=_release)
-    release_get = release_subparsers.add_parser("get")
+    release_get = release_subparsers.add_parser(
+        "get", help="Look up a release by exact tag",
+        description="Look up a release by exact tag. Supply TAG or a tag-bearing --url.",
+    )
     _add_repo_args(release_get)
-    release_get.add_argument("tag", nargs="?")
+    release_get.add_argument("tag", nargs="?", metavar="TAG", help="exact release tag; omit when --url includes the tag")
     release_get.set_defaults(func=_release)
 
-    download = subparsers.add_parser("download")
+    download = subparsers.add_parser(
+        "download", help="Download a release asset or source archive",
+        description="Download by format into APP_DIR/owner/repo/tag/filename. "
+        "Existing destinations and multiple matching assets cause an error. "
+        "URL filenames select a format, not an exact asset name.",
+        epilog="Example (replace OWNER/REPO): gtr download --owner OWNER --repo REPO --ext .whl. "
+        "Source-archive fallback is available only for archive formats.",
+    )
     download.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     _add_repo_args(download)
-    download.add_argument("--tag")
-    download.add_argument("--ext")
+    download.add_argument("--tag", help="exact release tag (default: latest release); replaced by --url")
+    download.add_argument("--ext", help="asset format, e.g. .tar.gz, .zip, or .whl; required unless inferred from --url")
     download.set_defaults(func=_download)
 
-    install_parser = subparsers.add_parser("install")
+    install_parser = subparsers.add_parser(
+        "install", help="Install a local asset, or update an existing app",
+        description=(
+            "Install from APP_DIR/owner/repo/tag/filename, or use --untrusted with explicit\n"
+            "context for other local sources. Archives are extracted; installer-like Windows\n"
+            "files execute. Successful installs normally remove disposable sources unless\n"
+            "--keep-source is set."
+        ),
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples (replace paths and repository metadata):\n"
+            "  gtr install --no-links ~/Apps/OWNER/REPO/v1.0.0/app.zip\n"
+            "  gtr install --untrusted --owner OWNER --repo REPO --tag v1.0.0 ./app.AppImage\n"
+            "  gtr install --pipx ~/Apps/OWNER/REPO/v1.0.0/app.whl\n"
+            "  gtr install --update --tag v1.0.0 ~/Apps/OWNER/REPO/v2.0.0/app.zip\n\n"
+            "Without link flags, new installs prompt for executables only on interactive stdin;\n"
+            "non-interactive installs skip links. Explicit links also create user-menu shortcuts.\n"
+            "Updates reuse old links where possible and uninstall the old record first;\n"
+            "a failed replacement has no automatic rollback. Updates support archives,\n"
+            "AppImage, standalone .exe, and pipx, not --venv wheels or system installers."
+        ),
+    )
     install_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
-    install_parser.add_argument("-k", "--keep-source", action="store_true")
-    install_parser.add_argument("-u", "--untrusted", action="store_true")
-    install_parser.add_argument("-o", "--owner")
-    install_parser.add_argument("-r", "--repo")
-    install_parser.add_argument("-t", "--tag")
-    install_parser.add_argument("--new-tag")
-    install_parser.add_argument("--id")
-    install_parser.add_argument("--update", action="store_true")
-    install_parser.add_argument("--venv", help="virtual environment root for Python wheel installs")
+    install_parser.add_argument("-k", "--keep-source", action="store_true", help="keep sources; with --update also keep the old destination")
+    install_parser.add_argument("-u", "--untrusted", action="store_true", help="allow sources outside the downloaded layout; requires explicit context (not a sandbox)")
+    install_parser.add_argument("-o", "--owner", help="repository owner; required with --untrusted")
+    install_parser.add_argument("-r", "--repo", help="repository name; required with --untrusted")
+    install_parser.add_argument("-t", "--tag", help="new install tag with --untrusted; old-record selector with --update")
+    install_parser.add_argument("--new-tag", help="new source tag; required only with --untrusted --update")
+    install_parser.add_argument("--id", help="old install record ID for --update; see gtr list --installed")
+    install_parser.add_argument("--update", action="store_true", help="replace an installed record using PATH as the new source")
+    install_parser.add_argument("--venv", metavar="PATH", help="existing venv root containing pyvenv.cfg for wheels; unavailable with --update")
     install_parser.add_argument("--pipx", action="store_true", help="install a Python app asset with pipx")
     install_parser.add_argument("--name", help="pipx suffix name for --pipx installs")
     link_group = install_parser.add_mutually_exclusive_group()
-    link_group.add_argument("-l", "--link", action="append")
-    link_group.add_argument("--no-links", action="store_true")
-    install_parser.add_argument("path")
+    link_group.add_argument("-l", "--link", action="append", metavar="NAME:PATH", help="name a launcher for an installed executable; repeatable, skips auto-detection")
+    link_group.add_argument("--no-links", action="store_true", help="skip command links and user-menu shortcuts")
+    install_parser.add_argument("path", metavar="PATH", help="local asset path, not a URL; default: APP_DIR/owner/repo/tag/filename")
     install_parser.set_defaults(func=_install)
 
-    uninstall_parser = subparsers.add_parser("uninstall")
+    uninstall_parser = subparsers.add_parser(
+        "uninstall", help="Remove an installed app and its metadata",
+        description="Remove recorded launchers, metadata, and normally the whole repo/tag directory; "
+        "attempt pipx uninstall when recorded. Windows system installers require manual system uninstall.",
+        epilog="Example: gtr uninstall OWNER/REPO --tag v1.0.0. "
+        "Ambiguity prompts on interactive stdin; otherwise select with --tag and/or --id.",
+    )
     uninstall_parser.add_argument(
         "--yaml",
         action="store_true",
         default=SUPPRESS,
         help="print structured YAML output",
     )
-    uninstall_parser.add_argument("-k", "--keep-source", action="store_true")
-    uninstall_parser.add_argument("--tag")
-    uninstall_parser.add_argument("--id")
-    uninstall_parser.add_argument("name")
+    uninstall_parser.add_argument("-k", "--keep-source", action="store_true", help="keep destination files; still remove launchers, metadata, and pipx apps")
+    uninstall_parser.add_argument("--tag", help="select an installed tag; must also match --id if supplied")
+    uninstall_parser.add_argument("--id", help="select an install record ID; see gtr list --installed")
+    uninstall_parser.add_argument("name", metavar="NAME", help="exact owner/repo or a unique repository name")
     uninstall_parser.set_defaults(func=_uninstall)
 
-    list_parser = subparsers.add_parser("list")
+    list_parser = subparsers.add_parser(
+        "list", help="Show downloaded and installed apps",
+        description="Show apps grouped by owner, repository, and tag. Starred rows are installed records. "
+        "Missing APP_DIR or metadata is an empty result.",
+        epilog="Examples: gtr list; gtr list --installed --yaml",
+    )
     list_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
-    list_parser.add_argument("-i", "--installed", action="store_true")
+    list_parser.add_argument("-i", "--installed", action="store_true", help="show metadata-installed records only, including missing destinations")
     list_parser.set_defaults(func=_list_apps)
 
-    ensurepath = subparsers.add_parser("ensurepath")
+    ensurepath = subparsers.add_parser(
+        "ensurepath", help="Add APP_DIR/bin to your user PATH",
+        description="Create APP_DIR/bin and add it to the user PATH if missing. "
+        "Updates shell startup files on POSIX or the user registry/PowerShell profile on Windows.",
+        epilog="Open a new shell after changes. Example: gtr ensurepath",
+    )
     ensurepath.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     ensurepath.set_defaults(func=_ensure_path)
 
-    config = subparsers.add_parser("config")
+    config = subparsers.add_parser(
+        "config", help="Edit the user configuration",
+        description="Open ~/.config/gtr/conf.yaml in Confease's embedded terminal editor. "
+        "Configure APP_DIR and github.token here; malformed files can be repaired.",
+        epilog="F2/F3 validates and saves; Ctrl-Q cancels without changes. An interactive terminal is required. "
+        "Example: gtr config. --yaml reports the config path, not configuration values.",
+    )
     config.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     config.set_defaults(func=_config)
 
