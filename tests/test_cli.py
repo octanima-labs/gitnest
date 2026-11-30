@@ -9,9 +9,16 @@ import requests
 import yaml
 
 from gtr import __main__ as cli
-from gtr.remotes import AssetInfo, CommitInfo, DownloadInfo, Github, ReleaseInfo, TagInfo
-from gtr.utils import EnsurePathInfo, InstallInfo, UninstallInfo, UpdateInfo
+from gtr import platforms
+from gtr.platforms import Platform, SelectionInputs, select_assets
+from gtr.remotes import AssetInfo, AssetResolution, CommitInfo, DownloadInfo, Github, ReleaseInfo, TagInfo
+from gtr.utils import DownloadInstallInfo, EnsurePathInfo, InstallInfo, UninstallInfo, UpdateInfo
 from gtr.utils import AppListInfo, ListItemInfo, OwnerListInfo, RepoListInfo, TagListInfo
+
+
+@pytest.fixture(autouse=True)
+def _linux_host(monkeypatch) -> None:
+    monkeypatch.setattr(platforms, "detect_platform", lambda: Platform("linux", "x86_64", "gnu"))
 
 
 def test_repository_url_reports_commit_url_guidance_without_traceback(monkeypatch, tmp_path) -> None:
@@ -132,7 +139,7 @@ def _release() -> ReleaseInfo:
         (["release", "list"], "classification"),
         (["release", "latest"], "not the latest repository tag"),
         (["release", "get"], "tag-bearing --url"),
-        (["download"], "not an exact asset name"),
+        (["download"], "Release asset URLs download that exact file"),
         (["install"], "no automatic rollback"),
         (["uninstall"], "whole repo/tag directory"),
         (["list"], "including missing destinations"),
@@ -291,15 +298,14 @@ def test_download_command_prints_destination(monkeypatch, capsys, tmp_path) -> N
         release=release,
         asset=release.assets[0],
     )
-    monkeypatch.setattr(Github, "download_asset", lambda self, tag, ext: download)
+    monkeypatch.setattr(Github, "download_asset", lambda self, tag, ext, **kwargs: download)
 
     cli.main(["download", "--owner", "apple", "--repo", "swift-protobuf", "--ext", ".tar.gz"])
 
     assert capsys.readouterr().out == f"Downloaded tool.tar.gz to {tmp_path / 'tool.tar.gz'}\n"
 
 
-def test_download_url_infers_tag_and_ext(monkeypatch, capsys, tmp_path) -> None:
-    called: dict[str, object] = {}
+def _capture_download(monkeypatch, tmp_path, called: dict[str, object], selection=None) -> None:
     release = _release()
     download = DownloadInfo(
         path=tmp_path / "tool.tar.gz",
@@ -310,15 +316,19 @@ def test_download_url_infers_tag_and_ext(monkeypatch, capsys, tmp_path) -> None:
         size=12,
         release=release,
         asset=release.assets[0],
+        selection=selection,
     )
 
-    def download_asset(self: Github, tag: str | None, ext: str) -> DownloadInfo:
-        called["url"] = self.url
-        called["tag"] = tag
-        called["ext"] = ext
+    def download_asset(self: Github, tag: str | None, ext: str | None, **kwargs: object) -> DownloadInfo:
+        called.update({"url": self.url, "tag": tag, "ext": ext, **kwargs})
         return download
 
     monkeypatch.setattr(Github, "download_asset", download_asset)
+
+
+def test_download_asset_url_selects_exact_file(monkeypatch, capsys, tmp_path) -> None:
+    called: dict[str, object] = {}
+    _capture_download(monkeypatch, tmp_path, called)
 
     cli.main(
         [
@@ -328,15 +338,125 @@ def test_download_url_infers_tag_and_ext(monkeypatch, capsys, tmp_path) -> None:
         ]
     )
 
-    assert called == {"url": "https://github.com/apple/swift-protobuf", "tag": "v1.0.0", "ext": ".tar.gz"}
+    assert called["url"] == "https://github.com/apple/swift-protobuf"
+    assert called["tag"] == "v1.0.0"
+    assert called["ext"] is None
+    assert called["filename"] == "tool.tar.gz"
+    assert called["platform"] is None
     assert capsys.readouterr().out == f"Downloaded tool.tar.gz to {tmp_path / 'tool.tar.gz'}\n"
 
 
-def test_download_release_url_requires_ext(capsys) -> None:
+def test_download_release_url_without_ext_uses_platform_selection(monkeypatch, capsys, tmp_path) -> None:
+    called: dict[str, object] = {}
+    selection = SelectionInputs(os="linux", arch="x86_64", libc="gnu")
+    _capture_download(monkeypatch, tmp_path, called, selection=selection)
+
+    cli.main(
+        [
+            "download",
+            "--url",
+            "https://github.com/apple/swift-protobuf/releases/tag/v1.0.0",
+            "--asset",
+            "musl",
+            "--asset",
+            "^debug",
+        ]
+    )
+
+    assert called["tag"] == "v1.0.0"
+    assert called["ext"] is None
+    assert called["platform"] == Platform("linux", "x86_64", "gnu")
+    assert called["filters"] == ("musl", "^debug")
+    assert called["filename"] is None
+    assert capsys.readouterr().out == (
+        "Selected tool.tar.gz for linux/x86_64 (gnu)\n"
+        f"Downloaded tool.tar.gz to {tmp_path / 'tool.tar.gz'}\n"
+    )
+
+
+def test_download_platform_overrides(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+    _capture_download(monkeypatch, tmp_path, called)
+
+    cli.main(["download", "--url", "https://github.com/apple/swift-protobuf", "--os", "darwin", "--arch", "aarch64"])
+
+    assert called["platform"] == Platform("macos", "arm64")
+
+
+def test_download_archive_url_downloads_source_archive(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+    _capture_download(monkeypatch, tmp_path, called)
+
+    cli.main(["download", "--url", "https://github.com/apple/swift-protobuf/archive/refs/tags/v1.0.0.zip"])
+
+    assert called["ext"] == ".zip"
+    assert called["source_archive"] is True
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (
+            ["--url", "https://github.com/apple/swift-protobuf/releases/download/v1.0.0/tool.zip", "--os", "linux"],
+            "--os cannot be used with a URL that names a file",
+        ),
+        (["--url", "https://github.com/apple/swift-protobuf/commit/abc"], "Commit URLs cannot be downloaded"),
+        (["--url", "https://github.com/apple/swift-protobuf", "--arch", "sparc"], "Unknown architecture: sparc"),
+    ],
+)
+def test_download_rejects_invalid_selection(argv, message, capsys) -> None:
     with pytest.raises(SystemExit) as exc:
-        cli.main(["download", "--url", "https://github.com/apple/swift-protobuf/releases/tag/v1.0.0"])
+        cli.main(["download", *argv])
     assert exc.value.code == 1
-    assert "--ext is required" in capsys.readouterr().err
+    assert message in capsys.readouterr().err
+
+
+def _resolution() -> AssetResolution:
+    release = _release()
+    other = AssetInfo(
+        id=8,
+        name="tool-darwin-arm64.tar.gz",
+        size=1,
+        download_url="https://example.test/tool-darwin-arm64.tar.gz",
+        content_type=None,
+        created_at=None,
+        updated_at=None,
+        raw={},
+    )
+    assets = (*release.assets, other)
+    target = Platform("linux", "x86_64", "gnu")
+    selection = select_assets(assets, target)
+    return AssetResolution(
+        release=release,
+        inputs=SelectionInputs(os="linux", arch="x86_64", libc="gnu"),
+        selection=selection,
+    )
+
+
+def test_download_dry_run_prints_report_without_downloading(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(Github, "resolve_asset", lambda self, *args, **kwargs: _resolution())
+    monkeypatch.setattr(Github, "download_asset", lambda *args, **kwargs: pytest.fail("downloaded"))
+
+    cli.main(["download", "--dry-run", "--url", "https://github.com/apple/swift-protobuf"])
+
+    assert capsys.readouterr().out == (
+        "Release v1.0.0 for linux/x86_64 (gnu)\n"
+        "  selected   tool.tar.gz\n"
+        "  excluded   tool-darwin-arm64.tar.gz (built for macos)\n"
+        "Result: selected tool.tar.gz\n"
+    )
+
+
+def test_download_dry_run_yaml(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(Github, "resolve_asset", lambda self, *args, **kwargs: _resolution())
+
+    cli.main(["download", "--yaml", "--dry-run", "--url", "https://github.com/apple/swift-protobuf"])
+
+    report = yaml.safe_load(capsys.readouterr().out)
+    assert report["result"] == "selected"
+    assert report["selected"] == "tool.tar.gz"
+    assert report["platform"] == {"os": "linux", "arch": "x86_64", "libc": "gnu"}
+    assert report["assets"][1] == {"name": "tool-darwin-arm64.tar.gz", "status": "excluded", "reason": "built for macos"}
 
 
 def test_url_rejects_owner_repo_overlap(capsys) -> None:
@@ -1063,6 +1183,7 @@ def test_list_command_prints_grouped_yaml(monkeypatch, capsys, tmp_path) -> None
                                             / "v1.0.0"
                                         ),
                                         "content_counts": None,
+                                        "selection": None,
                                     }
                                 ],
                             }
@@ -1149,3 +1270,157 @@ def test_config_command_prints_yaml_metadata(monkeypatch, capsys, tmp_path) -> N
     assert yaml.safe_load(capsys.readouterr().out) == {
         "path": str(config_path),
     }
+
+
+def _download_install_info(tmp_path: Path, *, reused: bool = False, update: bool = False) -> DownloadInstallInfo:
+    release = _release()
+    path = tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0" / "tool.tar.gz"
+    download = DownloadInfo(
+        path=path,
+        source_url="https://example.test/tool.tar.gz",
+        filename="tool.tar.gz",
+        tag_name="v1.0.0",
+        source="asset",
+        size=12,
+        release=release,
+        asset=release.assets[0],
+        reused=reused,
+        selection=SelectionInputs(
+            os="linux", arch="x86_64", libc="gnu", source_url="https://github.com/apple/swift-protobuf"
+        ),
+    )
+    installed = InstallInfo(
+        source_path=path,
+        destination=path.parent,
+        extracted_paths=(),
+        kind="archive",
+        source_removed=True,
+    )
+    if update:
+        updated = UpdateInfo(
+            owner="apple",
+            repo="swift-protobuf",
+            old_tag="v0.9.0",
+            new_tag="v1.0.0",
+            old_install_id="old",
+            uninstall=UninstallInfo(
+                name="apple/swift-protobuf",
+                owner="apple",
+                repo="swift-protobuf",
+                tag="v0.9.0",
+                install_id="old",
+                destination=path.parent,
+            ),
+            install=installed,
+        )
+        return DownloadInstallInfo(download=download, update=updated)
+    return DownloadInstallInfo(download=download, install=installed)
+
+
+def test_install_download_calls_install_from_url(monkeypatch, capsys, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_install_from_url(url: str, **kwargs: object) -> DownloadInstallInfo:
+        called.update({"url": url, **kwargs})
+        return _download_install_info(tmp_path)
+
+    monkeypatch.setattr(cli, "install_from_url", fake_install_from_url)
+    monkeypatch.setattr(cli, "install", lambda *args, **kwargs: pytest.fail("local install called"))
+
+    cli.main(["install", "-D", "https://github.com/apple/swift-protobuf", "--asset", "musl", "--no-links"])
+
+    assert called["url"] == "https://github.com/apple/swift-protobuf"
+    assert called["filters"] == ("musl",)
+    assert called["target_os"] is None
+    assert called["no_links"] is True
+    assert called["update"] is False
+    path = tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0" / "tool.tar.gz"
+    assert capsys.readouterr().out == (
+        "Selected tool.tar.gz for linux/x86_64 (gnu)\n"
+        f"Downloaded tool.tar.gz to {path}\n"
+        f"Installed tool.tar.gz as archive into {path.parent} source_removed=True\n"
+    )
+
+
+def test_install_download_reports_reuse_and_update(monkeypatch, capsys, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_install_from_url(url: str, **kwargs: object) -> DownloadInstallInfo:
+        called.update(kwargs)
+        return _download_install_info(tmp_path, reused=True, update=True)
+
+    monkeypatch.setattr(cli, "install_from_url", fake_install_from_url)
+
+    cli.main(["install", "--update", "--id", "old", "-D", "https://github.com/apple/swift-protobuf"])
+
+    assert called["update"] is True
+    assert called["install_id"] == "old"
+    out = capsys.readouterr().out
+    assert "Reusing downloaded tool.tar.gz at" in out
+    assert "Updated apple/swift-protobuf v0.9.0 -> v1.0.0 old_id=old new_kind=archive" in out
+
+
+def test_install_download_yaml_has_download_and_install_keys(monkeypatch, capsys, tmp_path) -> None:
+    monkeypatch.setattr(cli, "install_from_url", lambda url, **kwargs: _download_install_info(tmp_path))
+
+    cli.main(["install", "--yaml", "-D", "https://github.com/apple/swift-protobuf"])
+
+    payload = yaml.safe_load(capsys.readouterr().out)
+    assert set(payload) == {"download", "install"}
+    assert payload["download"]["filename"] == "tool.tar.gz"
+    assert payload["download"]["reused"] is False
+    assert payload["download"]["selection"]["source_url"] == "https://github.com/apple/swift-protobuf"
+    assert payload["install"]["kind"] == "archive"
+
+
+def test_install_download_dry_run_uses_resolution(monkeypatch, capsys) -> None:
+    called: dict[str, object] = {}
+
+    def fake_resolve(url: str, **kwargs: object) -> AssetResolution:
+        called.update({"url": url, **kwargs})
+        return _resolution()
+
+    monkeypatch.setattr(cli, "resolve_install_url", fake_resolve)
+    monkeypatch.setattr(cli, "install_from_url", lambda *args, **kwargs: pytest.fail("installed"))
+
+    cli.main(["install", "-D", "--dry-run", "--os", "linux", "https://github.com/apple/swift-protobuf"])
+
+    assert called["target_os"] == "linux"
+    assert "Result: selected tool.tar.gz" in capsys.readouterr().out
+
+
+def test_install_url_without_download_flag_suggests_d(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(cli, "install", lambda *args, **kwargs: pytest.fail("install called"))
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["install", "https://github.com/OWNER/REPO"])
+
+    assert exc.value.code == 1
+    assert "gtr install -D https://github.com/OWNER/REPO" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["-D", "--tag", "v1.0.0", "https://github.com/o/r"], "the version comes from the URL"),
+        (["-D", "--untrusted", "https://github.com/o/r"], "-D/--download cannot be used with --untrusted"),
+        (["-D", "./tool.zip"], "-D/--download requires a GitHub URL"),
+        (["-D", "--id", "x", "https://github.com/o/r"], "--id can only be used with --update"),
+        (["--asset", "musl", "./app.tar.gz"], "--asset requires -D/--download"),
+        (["--os", "linux", "--dry-run", "./app.tar.gz"], "--os, --dry-run require -D/--download"),
+    ],
+)
+def test_install_download_option_constraints(argv, message, capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["install", *argv])
+    assert exc.value.code == 1
+    assert message in capsys.readouterr().err
+
+
+def test_install_help_shows_one_step_install(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["install", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "-D, --download" in out
+    assert "gtr install -D https://github.com/OWNER/REPO" in out
+    assert "--dry-run" in out

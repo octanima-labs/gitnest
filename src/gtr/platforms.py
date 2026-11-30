@@ -1,0 +1,936 @@
+"""Host platform detection and release asset selection.
+
+Selection is a pure function of the release assets, a target :class:`Platform`,
+and the user's narrowing options, so it can be tested with plain asset names.
+"""
+
+from __future__ import annotations
+
+import os
+import platform as _platform
+import re
+import subprocess
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Generic, Protocol, TypeVar
+
+from packaging.tags import Tag, sys_tags
+from packaging.utils import InvalidWheelFilename, parse_wheel_filename
+
+OS_LINUX = "linux"
+OS_WINDOWS = "windows"
+OS_MACOS = "macos"
+OS_VALUES = (OS_LINUX, OS_WINDOWS, OS_MACOS)
+
+ARCH_X86_64 = "x86_64"
+ARCH_ARM64 = "arm64"
+ARCH_X86 = "x86"
+ARCH_ARMV7 = "armv7"
+ARCH_VALUES = (ARCH_X86_64, ARCH_ARM64, ARCH_X86, ARCH_ARMV7)
+
+LIBC_GNU = "gnu"
+LIBC_MUSL = "musl"
+LIBC_VALUES = (LIBC_GNU, LIBC_MUSL)
+
+OS_ALIASES = {
+    "linux": OS_LINUX,
+    "windows": OS_WINDOWS,
+    "win": OS_WINDOWS,
+    "win32": OS_WINDOWS,
+    "win64": OS_WINDOWS,
+    "macos": OS_MACOS,
+    "macosx": OS_MACOS,
+    "darwin": OS_MACOS,
+    "mac": OS_MACOS,
+    "osx": OS_MACOS,
+}
+ARCH_ALIASES = {
+    "x86_64": ARCH_X86_64,
+    "x86-64": ARCH_X86_64,
+    "amd64": ARCH_X86_64,
+    "x64": ARCH_X86_64,
+    "arm64": ARCH_ARM64,
+    "aarch64": ARCH_ARM64,
+    "armv8": ARCH_ARM64,
+    "x86": ARCH_X86,
+    "i386": ARCH_X86,
+    "i486": ARCH_X86,
+    "i586": ARCH_X86,
+    "i686": ARCH_X86,
+    "386": ARCH_X86,
+    "ia32": ARCH_X86,
+    "armv7": ARCH_ARMV7,
+    "armv7l": ARCH_ARMV7,
+    "armhf": ARCH_ARMV7,
+    "arm": ARCH_ARMV7,
+}
+LIBC_ALIASES = {"gnu": LIBC_GNU, "glibc": LIBC_GNU, "musl": LIBC_MUSL}
+
+# Tokens found in release asset names. Values outside OS_VALUES/ARCH_VALUES name
+# platforms gtr does not target; they only serve to exclude assets.
+_NAME_OS_TOKENS = {
+    "linux": OS_LINUX,
+    "linux64": OS_LINUX,
+    "linux32": OS_LINUX,
+    "windows": OS_WINDOWS,
+    "win": OS_WINDOWS,
+    "win32": OS_WINDOWS,
+    "win64": OS_WINDOWS,
+    "mingw": OS_WINDOWS,
+    "mingw32": OS_WINDOWS,
+    "mingw64": OS_WINDOWS,
+    "msvc": OS_WINDOWS,
+    "macos": OS_MACOS,
+    "macosx": OS_MACOS,
+    "darwin": OS_MACOS,
+    "mac": OS_MACOS,
+    "osx": OS_MACOS,
+    "apple": OS_MACOS,
+    **{
+        name: name
+        for name in (
+            "freebsd",
+            "netbsd",
+            "openbsd",
+            "dragonfly",
+            "dragonflybsd",
+            "android",
+            "illumos",
+            "solaris",
+            "sunos",
+            "aix",
+            "ios",
+            "plan9",
+            "haiku",
+            "wasi",
+        )
+    },
+}
+_VERSIONED_MACOS_TOKEN = re.compile(r"(?:macos|macosx|osx|darwin)\d+")
+_NAME_IMPLIED_ARCH = {
+    "linux64": ARCH_X86_64,
+    "linux32": ARCH_X86,
+    "win64": ARCH_X86_64,
+    "win32": ARCH_X86,
+}
+_X86_64_PLACEHOLDER = "x8664"
+_X86_64_PATTERN = re.compile(r"x86[-_]64")
+_NAME_ARCH_TOKENS = {
+    _X86_64_PLACEHOLDER: ARCH_X86_64,
+    "amd64": ARCH_X86_64,
+    "x64": ARCH_X86_64,
+    "arm64": ARCH_ARM64,
+    "arm64e": ARCH_ARM64,
+    "aarch64": ARCH_ARM64,
+    "armv8": ARCH_ARM64,
+    "x86": ARCH_X86,
+    "i386": ARCH_X86,
+    "i486": ARCH_X86,
+    "i586": ARCH_X86,
+    "i686": ARCH_X86,
+    "386": ARCH_X86,
+    "ia32": ARCH_X86,
+    "armv7": ARCH_ARMV7,
+    "armv7l": ARCH_ARMV7,
+    "armv7a": ARCH_ARMV7,
+    "armhf": ARCH_ARMV7,
+    "arm": ARCH_ARMV7,
+    **{
+        name: name
+        for name in (
+            "armv5",
+            "armv6",
+            "armv6l",
+            "armel",
+            "mips",
+            "mipsel",
+            "mips64",
+            "mips64el",
+            "mips64le",
+            "ppc",
+            "ppc64",
+            "ppc64le",
+            "powerpc",
+            "powerpc64",
+            "powerpc64le",
+            "s390x",
+            "riscv64",
+            "riscv64gc",
+            "loong64",
+            "loongarch64",
+            "sparc64",
+            "wasm",
+            "wasm32",
+        )
+    },
+}
+_NAME_LIBC_TOKENS = {
+    "gnu": LIBC_GNU,
+    "glibc": LIBC_GNU,
+    "gnueabi": LIBC_GNU,
+    "gnueabihf": LIBC_GNU,
+    "musl": LIBC_MUSL,
+    "musleabi": LIBC_MUSL,
+    "musleabihf": LIBC_MUSL,
+}
+_UNIVERSAL_TOKENS = {"universal", "universal2", "fat"}
+_TOKEN_SPLIT = re.compile(r"[-_.\s+]+")
+
+COMPOUND_ASSET_EXTENSIONS = (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst")
+KNOWN_ASSET_EXTENSIONS = {
+    ".tgz",
+    ".txz",
+    ".tbz",
+    ".tar",
+    ".zip",
+    ".7z",
+    ".gz",
+    ".xz",
+    ".bz2",
+    ".zst",
+    ".whl",
+    ".exe",
+    ".msi",
+    ".msix",
+    ".appimage",
+    ".dmg",
+    ".pkg",
+    ".deb",
+    ".rpm",
+    ".apk",
+    ".snap",
+    ".flatpak",
+    ".jar",
+    ".pyz",
+    ".sh",
+    ".ps1",
+    ".json",
+    ".txt",
+}
+INSTALLABLE_KINDS = {
+    OS_LINUX: (".appimage", ".tar", ".tar.gz", ".tgz", ".zip", ".whl"),
+    OS_WINDOWS: (".zip", ".exe", ".msi", ".whl"),
+    OS_MACOS: (".tar", ".tar.gz", ".tgz", ".zip", ".whl"),
+}
+UNSUPPORTED_ARCHIVE_EXTENSIONS = {
+    ".tar.xz",
+    ".tar.bz2",
+    ".tar.zst",
+    ".txz",
+    ".tbz",
+    ".7z",
+    ".gz",
+    ".xz",
+    ".bz2",
+    ".zst",
+}
+_IMPLIED_OS_BY_EXTENSION = {
+    ".appimage": OS_LINUX,
+    ".deb": OS_LINUX,
+    ".rpm": OS_LINUX,
+    ".snap": OS_LINUX,
+    ".flatpak": OS_LINUX,
+    ".exe": OS_WINDOWS,
+    ".msi": OS_WINDOWS,
+    ".msix": OS_WINDOWS,
+    ".dmg": OS_MACOS,
+    ".pkg": OS_MACOS,
+}
+SIDECAR_SUFFIXES = (
+    ".sha256",
+    ".sha256sum",
+    ".sha512",
+    ".sha512sum",
+    ".sha1",
+    ".md5",
+    ".sum",
+    ".sig",
+    ".asc",
+    ".minisig",
+    ".pem",
+    ".crt",
+    ".cert",
+    ".sbom",
+    ".spdx",
+    ".spdx.json",
+    ".cdx.json",
+    ".bom.json",
+    ".intoto.jsonl",
+    ".sigstore",
+    ".sigstore.json",
+    ".zsync",
+)
+_SIDECAR_NAMES = {"checksums", "sha256sums", "sha512sums", "md5sums"}
+EXTENSION_CONTENT_TYPES = {
+    ".tar": {"application/x-tar"},
+    ".tar.gz": {"application/gzip", "application/x-gzip", "application/x-gtar"},
+    ".tgz": {"application/gzip", "application/x-gzip", "application/x-gtar"},
+    ".zip": {"application/zip", "application/x-zip-compressed"},
+    ".whl": {"application/x-wheel+zip", "application/vnd.python-wheel"},
+}
+SELECTION_HINT = "Narrow the selection with --asset, --os, --arch, or --ext."
+
+_WHEEL_LINUX_PLATFORM = re.compile(r"^(?P<family>manylinux|musllinux|linux)(?:\d+|_\d+_\d+)?_(?P<arch>.+)$")
+_WHEEL_MACOS_PLATFORM = re.compile(r"^macosx_\d+_\d+_(?P<arch>.+)$")
+_WHEEL_MACOS_UNIVERSAL = {"universal", "universal2"}
+_WHEEL_MACOS_X86_64 = {"intel", "fat64", "fat3"}
+_WHEEL_WINDOWS_PLATFORMS = {"win32": ARCH_X86, "win_amd64": ARCH_X86_64, "win_arm64": ARCH_ARM64}
+
+
+class _AssetLike(Protocol):
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def content_type(self) -> str | None: ...
+
+
+A = TypeVar("A", bound=_AssetLike)
+
+
+@dataclass(frozen=True)
+class Platform:
+    """Target platform for asset selection.
+
+    :param os: one of :data:`OS_VALUES`.
+    :param arch: one of :data:`ARCH_VALUES`.
+    :param libc: ``gnu`` or ``musl`` for Linux targets, otherwise ``None``.
+    """
+
+    os: str
+    arch: str
+    libc: str | None = None
+
+    def __str__(self) -> str:
+        suffix = f" ({self.libc})" if self.libc else ""
+        return f"{self.os}/{self.arch}{suffix}"
+
+
+@dataclass(frozen=True)
+class SelectionInputs:
+    """Inputs used to choose a downloaded asset, as stored in install records.
+
+    ``os``, ``arch``, and ``libc`` are the resolved target platform, ``ext`` and
+    ``filters`` are the user's narrowing options, and ``source_url`` is the URL
+    the user installed from.
+    """
+
+    os: str | None = None
+    arch: str | None = None
+    libc: str | None = None
+    ext: str | None = None
+    filters: tuple[str, ...] = ()
+    source_url: str | None = None
+
+    def as_record(self) -> dict[str, Any]:
+        """Return a YAML-safe mapping for install metadata."""
+        return {
+            "os": self.os,
+            "arch": self.arch,
+            "libc": self.libc,
+            "ext": self.ext,
+            "filters": list(self.filters),
+            "source_url": self.source_url,
+        }
+
+    @classmethod
+    def from_record(cls, data: Any) -> SelectionInputs | None:
+        """Load inputs written by :meth:`as_record`; return ``None`` for missing data."""
+        if not isinstance(data, dict):
+            return None
+        filters = data.get("filters") or ()
+        if not isinstance(filters, list | tuple):
+            filters = ()
+
+        def text(key: str) -> str | None:
+            value = data.get(key)
+            return str(value) if value is not None else None
+
+        return cls(
+            os=text("os"),
+            arch=text("arch"),
+            libc=text("libc"),
+            ext=text("ext"),
+            filters=tuple(str(item) for item in filters),
+            source_url=text("source_url"),
+        )
+
+
+@dataclass(frozen=True)
+class AssetDecision:
+    """Whether one release asset survived selection, and why not if excluded."""
+
+    name: str
+    kept: bool
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class SelectionResult(Generic[A]):
+    """Outcome of :func:`select_assets`.
+
+    ``candidates`` keeps release order. ``decisions`` covers every input asset.
+    ``kind_matched`` is false when no asset had the requested or an installable kind.
+    """
+
+    platform: Platform
+    ext: str | None
+    filters: tuple[str, ...]
+    candidates: tuple[A, ...]
+    decisions: tuple[AssetDecision, ...]
+    kind_matched: bool
+
+    @property
+    def selected(self) -> A | None:
+        """Return the single remaining candidate, or ``None`` on a tie or no match."""
+        return self.candidates[0] if len(self.candidates) == 1 else None
+
+
+class AssetSelectionError(ValueError):
+    """Raised when selection ends without exactly one asset and no choice is possible."""
+
+
+@dataclass(frozen=True)
+class _Traits:
+    oses: frozenset[str]
+    arches: frozenset[str]
+    libcs: frozenset[str]
+    universal: bool
+    wheel_tags: frozenset[Tag] | None = None
+
+
+def _accepted(values: Iterable[str]) -> str:
+    return ", ".join(values)
+
+
+def normalize_os(value: str) -> str:
+    """Return the canonical OS name for a user value such as ``darwin`` or ``win``."""
+    normalized = OS_ALIASES.get(value.strip().lower())
+    if normalized is None:
+        raise ValueError(f"Unknown operating system: {value}. Accepted values: {_accepted(OS_ALIASES)}")
+    return normalized
+
+
+def normalize_arch(value: str) -> str:
+    """Return the canonical architecture for a user value such as ``amd64`` or ``aarch64``."""
+    normalized = ARCH_ALIASES.get(value.strip().lower())
+    if normalized is None:
+        raise ValueError(f"Unknown architecture: {value}. Accepted values: {_accepted(ARCH_ALIASES)}")
+    return normalized
+
+
+def normalize_libc(value: str) -> str:
+    """Return ``gnu`` or ``musl`` for a libc value."""
+    normalized = LIBC_ALIASES.get(value.strip().lower())
+    if normalized is None:
+        raise ValueError(f"Unknown libc: {value}. Accepted values: {_accepted(LIBC_ALIASES)}")
+    return normalized
+
+
+def _system() -> str:
+    return _platform.system()
+
+
+def _machine() -> str:
+    return _platform.machine()
+
+
+def _macos_translated() -> bool:
+    try:
+        result = subprocess.run(
+            ["sysctl", "-n", "sysctl.proc_translated"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.stdout.strip() == "1"
+
+
+def _windows_native_machine() -> str | None:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32: Any = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+        process_machine = wintypes.USHORT()
+        native_machine = wintypes.USHORT()
+        if kernel32.IsWow64Process2(
+            kernel32.GetCurrentProcess(),
+            ctypes.byref(process_machine),
+            ctypes.byref(native_machine),
+        ):
+            machine = {0xAA64: "ARM64", 0x8664: "AMD64", 0x014C: "x86"}.get(native_machine.value)
+            if machine is not None:
+                return machine
+    except (AttributeError, ImportError, OSError):
+        pass
+    return os.environ.get("PROCESSOR_ARCHITEW6432") or None
+
+
+def _linux_libc() -> str:
+    name, _version = _platform.libc_ver()
+    if name == "glibc":
+        return LIBC_GNU
+    if any(Path("/lib").glob("ld-musl-*")):
+        return LIBC_MUSL
+    return LIBC_GNU
+
+
+def _host_os() -> str:
+    system = _system()
+    try:
+        return normalize_os(system)
+    except ValueError as exc:
+        raise ValueError(f"Unsupported host operating system: {system}. Use --os with one of: {_accepted(OS_VALUES)}") from exc
+
+
+def _host_arch(os_name: str) -> str:
+    machine = _machine()
+    if os_name == OS_WINDOWS:
+        machine = _windows_native_machine() or machine
+    try:
+        arch = normalize_arch(machine)
+    except ValueError as exc:
+        raise ValueError(
+            f"Unsupported host architecture: {machine}. Use --arch with one of: {_accepted(ARCH_VALUES)}"
+        ) from exc
+    if os_name == OS_MACOS and arch == ARCH_X86_64 and _macos_translated():
+        return ARCH_ARM64
+    return arch
+
+
+def detect_platform() -> Platform:
+    """Detect the native OS, CPU architecture, and Linux libc of this machine.
+
+    The native architecture is reported even when Python runs under translation
+    (Rosetta on Apple silicon, x64 emulation on Windows ARM64).
+    """
+    os_name = _host_os()
+    return Platform(
+        os=os_name,
+        arch=_host_arch(os_name),
+        libc=_linux_libc() if os_name == OS_LINUX else None,
+    )
+
+
+def resolve_platform(os_name: str | None = None, arch: str | None = None, libc: str | None = None) -> Platform:
+    """Return the target platform, filling missing values from the host.
+
+    :param os_name: OS override, any value accepted by :func:`normalize_os`.
+    :param arch: architecture override, any value accepted by :func:`normalize_arch`.
+    :param libc: libc override for Linux targets; defaults to the host libc on Linux hosts, else ``gnu``.
+    """
+    host: Platform | None = None
+
+    def get_host() -> Platform:
+        nonlocal host
+        if host is None:
+            host = detect_platform()
+        return host
+
+    target_os = normalize_os(os_name) if os_name else get_host().os
+    target_arch = normalize_arch(arch) if arch else get_host().arch
+    target_libc: str | None = None
+    if target_os == OS_LINUX:
+        if libc:
+            target_libc = normalize_libc(libc)
+        elif os_name is None or get_host().os == OS_LINUX:
+            target_libc = get_host().libc or LIBC_GNU
+        else:
+            target_libc = LIBC_GNU
+    return Platform(os=target_os, arch=target_arch, libc=target_libc)
+
+
+def is_host_platform(target: Platform) -> bool:
+    """Return whether ``target`` is the machine gtr runs on (OS and architecture)."""
+    try:
+        host = detect_platform()
+    except ValueError:
+        return False
+    return host.os == target.os and host.arch == target.arch
+
+
+def _interpreter_tags() -> frozenset[Tag]:
+    return frozenset(sys_tags())
+
+
+def asset_extension(name: str) -> str | None:
+    """Return the lowercase recognized extension of an asset name, or ``None``."""
+    lower = name.lower()
+    for ext in COMPOUND_ASSET_EXTENSIONS:
+        if lower.endswith(ext):
+            return ext
+    suffix = Path(lower).suffix
+    return suffix if suffix in KNOWN_ASSET_EXTENSIONS else None
+
+
+def is_sidecar(name: str) -> bool:
+    """Return whether an asset is a checksum, signature, certificate, SBOM, or attestation file."""
+    lower = name.lower()
+    if lower.endswith(SIDECAR_SUFFIXES):
+        return True
+    stem = lower.split(".", maxsplit=1)[0]
+    return stem in _SIDECAR_NAMES
+
+
+def tokenize(name: str) -> tuple[str, ...]:
+    """Split an asset name into lowercase tokens, keeping ``x86_64``/``x86-64`` together."""
+    lower = name.lower()
+    ext = asset_extension(lower)
+    if ext is not None:
+        lower = lower[: -len(ext)]
+    lower = _X86_64_PATTERN.sub(_X86_64_PLACEHOLDER, lower)
+    return tuple(token for token in _TOKEN_SPLIT.split(lower) if token)
+
+
+def _name_traits(name: str) -> _Traits:
+    oses: set[str] = set()
+    arches: set[str] = set()
+    implied_arches: set[str] = set()
+    libcs: set[str] = set()
+    universal = False
+    for token in tokenize(name):
+        if token in _NAME_OS_TOKENS:
+            oses.add(_NAME_OS_TOKENS[token])
+        elif _VERSIONED_MACOS_TOKEN.fullmatch(token):
+            oses.add(OS_MACOS)
+        if token in _NAME_IMPLIED_ARCH:
+            implied_arches.add(_NAME_IMPLIED_ARCH[token])
+        if token in _NAME_ARCH_TOKENS:
+            arches.add(_NAME_ARCH_TOKENS[token])
+        if token in _NAME_LIBC_TOKENS:
+            libcs.add(_NAME_LIBC_TOKENS[token])
+        if token in _UNIVERSAL_TOKENS:
+            universal = True
+    ext = asset_extension(name)
+    if not oses and ext in _IMPLIED_OS_BY_EXTENSION:
+        oses.add(_IMPLIED_OS_BY_EXTENSION[ext])
+    return _Traits(
+        oses=frozenset(oses),
+        arches=frozenset(arches or implied_arches),
+        libcs=frozenset(libcs),
+        universal=universal,
+    )
+
+
+def _wheel_arch(value: str) -> str:
+    return ARCH_ALIASES.get(value, value)
+
+
+def _wheel_traits(name: str) -> _Traits | None:
+    try:
+        _name, _version, _build, tags = parse_wheel_filename(name)
+    except InvalidWheelFilename:
+        return None
+    oses: set[str] = set()
+    arches: set[str] = set()
+    libcs: set[str] = set()
+    universal = False
+    for tag in tags:
+        platform_tag = tag.platform
+        if platform_tag == "any":
+            continue
+        linux = _WHEEL_LINUX_PLATFORM.match(platform_tag)
+        macos = _WHEEL_MACOS_PLATFORM.match(platform_tag)
+        if linux is not None:
+            oses.add(OS_LINUX)
+            arches.add(_wheel_arch(linux.group("arch")))
+            family = linux.group("family")
+            if family == "manylinux":
+                libcs.add(LIBC_GNU)
+            elif family == "musllinux":
+                libcs.add(LIBC_MUSL)
+        elif macos is not None:
+            oses.add(OS_MACOS)
+            arch = macos.group("arch")
+            if arch in _WHEEL_MACOS_UNIVERSAL:
+                universal = True
+            elif arch in _WHEEL_MACOS_X86_64:
+                arches.add(ARCH_X86_64)
+            else:
+                arches.add(_wheel_arch(arch))
+        elif platform_tag in _WHEEL_WINDOWS_PLATFORMS:
+            oses.add(OS_WINDOWS)
+            arches.add(_WHEEL_WINDOWS_PLATFORMS[platform_tag])
+        else:
+            oses.add(platform_tag)
+    return _Traits(
+        oses=frozenset(oses),
+        arches=frozenset(arches),
+        libcs=frozenset(libcs),
+        universal=universal,
+        wheel_tags=frozenset(tags),
+    )
+
+
+def _asset_traits(name: str) -> _Traits:
+    if name.lower().endswith(".whl"):
+        traits = _wheel_traits(name)
+        if traits is not None:
+            return traits
+    return _name_traits(name)
+
+
+def normalize_ext(ext: str) -> str:
+    """Return a lowercase, dot-prefixed extension."""
+    value = ext.strip().lower()
+    if not value or value == ".":
+        raise ValueError("Extension cannot be empty")
+    return value if value.startswith(".") else f".{value}"
+
+
+def _matches_ext(asset: _AssetLike, ext: str) -> bool:
+    if asset.name.lower().endswith(ext):
+        return True
+    content_type = (asset.content_type or "").lower()
+    return bool(content_type) and content_type in EXTENSION_CONTENT_TYPES.get(ext, set())
+
+
+def _kind_reason(name: str, target_os: str) -> str:
+    kind = asset_extension(name)
+    if kind in UNSUPPORTED_ARCHIVE_EXTENSIONS:
+        return f"format {kind} is not supported for installation"
+    if kind is None:
+        return "no installable file extension"
+    return f"format {kind} is not installable on {target_os}"
+
+
+def _arch_tiers(target: Platform) -> list[tuple[str, frozenset[str] | None]]:
+    """Return architecture preference tiers; ``None`` marks the universal tier."""
+    tiers: list[tuple[str, frozenset[str] | None]] = [("native", frozenset({target.arch}))]
+    if target.os == OS_MACOS:
+        tiers.append(("universal", None))
+    tiers.append(("architecture-neutral", frozenset()))
+    if target.os == OS_MACOS and target.arch == ARCH_ARM64:
+        tiers.append(("x86_64 (Rosetta)", frozenset({ARCH_X86_64})))
+    if target.os == OS_WINDOWS and target.arch == ARCH_ARM64:
+        tiers.append(("x86_64 (emulated)", frozenset({ARCH_X86_64})))
+        tiers.append(("32-bit x86 (emulated)", frozenset({ARCH_X86})))
+    if target.arch == ARCH_X86_64 and target.os in {OS_LINUX, OS_WINDOWS}:
+        tiers.append(("32-bit x86", frozenset({ARCH_X86})))
+    return tiers
+
+
+def _in_arch_tier(traits: _Traits, tier: frozenset[str] | None) -> bool:
+    if tier is None:
+        return traits.universal
+    if not tier:
+        return not traits.arches and not traits.universal
+    return bool(traits.arches & tier)
+
+
+def _libc_tiers(libc: str) -> list[tuple[str, frozenset[str]]]:
+    tiers = [(libc, frozenset({libc})), ("libc-neutral", frozenset())]
+    if libc == LIBC_GNU:
+        tiers.append((LIBC_MUSL, frozenset({LIBC_MUSL})))
+    return tiers
+
+
+def _in_libc_tier(traits: _Traits, tier: frozenset[str]) -> bool:
+    if not tier:
+        return not traits.libcs
+    return bool(traits.libcs & tier)
+
+
+def _constant_reason(text: str) -> Callable[[int], str]:
+    return lambda _index: text
+
+
+def _wheel_compatible(traits: _Traits, interpreter_tags: frozenset[Tag]) -> bool:
+    if traits.wheel_tags is None:
+        return True
+    return bool(traits.wheel_tags & interpreter_tags)
+
+
+def _validate_filters(filters: Sequence[str]) -> tuple[str, ...]:
+    result: list[str] = []
+    for item in filters:
+        value = item.strip()
+        if not value or value == "^":
+            raise ValueError("--asset filters cannot be empty")
+        result.append(value)
+    return tuple(result)
+
+
+def select_assets(
+    assets: Sequence[A],
+    target: Platform,
+    *,
+    ext: str | None = None,
+    filters: Sequence[str] = (),
+    check_interpreter: bool = False,
+) -> SelectionResult[A]:
+    """Choose the release assets that fit ``target``.
+
+    Stages, in order: drop sidecar files; keep the ``ext`` kind (or kinds gtr
+    can install on the target OS); apply ``filters`` (``^`` prefix excludes);
+    keep the target OS, then the best architecture tier, then the best Linux
+    libc tier. Assets naming no OS are used only when no OS-specific asset fits.
+    Wheels are judged by their compatibility tags, and by the running
+    interpreter's tags when ``check_interpreter`` is true.
+
+    :returns: a :class:`SelectionResult`; a single candidate is the selection.
+    """
+    normalized_ext = normalize_ext(ext) if ext else None
+    asset_filters = _validate_filters(filters)
+    reasons: dict[int, str] = {}
+    traits = [_asset_traits(asset.name) for asset in assets]
+    pool = list(range(len(assets)))
+
+    def keep(indices: list[int], reason: Callable[[int], str]) -> list[int]:
+        kept = set(indices)
+        for index in pool:
+            if index not in kept:
+                reasons[index] = reason(index)
+        return indices
+
+    pool = keep([i for i in pool if not is_sidecar(assets[i].name)], lambda i: "checksum or signature file")
+
+    if normalized_ext is not None:
+        pool = keep(
+            [i for i in pool if _matches_ext(assets[i], normalized_ext)],
+            lambda i: f"not a {normalized_ext} asset",
+        )
+    else:
+        installable = INSTALLABLE_KINDS.get(target.os, ())
+        pool = keep(
+            [i for i in pool if asset_extension(assets[i].name) in installable],
+            lambda i: _kind_reason(assets[i].name, target.os),
+        )
+    kind_matched = bool(pool)
+
+    for asset_filter in asset_filters:
+        if asset_filter.startswith("^"):
+            needle = asset_filter[1:].lower()
+            pool = keep(
+                [i for i in pool if needle not in assets[i].name.lower()],
+                _constant_reason(f"excluded by --asset {asset_filter}"),
+            )
+        else:
+            needle = asset_filter.lower()
+            pool = keep(
+                [i for i in pool if needle in assets[i].name.lower()],
+                _constant_reason(f"does not contain --asset {asset_filter}"),
+            )
+
+    if check_interpreter:
+        interpreter_tags = _interpreter_tags()
+        pool = keep(
+            [i for i in pool if _wheel_compatible(traits[i], interpreter_tags)],
+            _constant_reason("wheel tags are incompatible with this Python"),
+        )
+
+    exact_os = [i for i in pool if target.os in traits[i].oses]
+    neutral_os = [i for i in pool if not traits[i].oses]
+    if exact_os:
+        pool = keep(
+            exact_os,
+            lambda i: "names no operating system while OS-specific assets fit"
+            if not traits[i].oses
+            else f"built for {', '.join(sorted(traits[i].oses))}",
+        )
+    else:
+        pool = keep(neutral_os, lambda i: f"built for {', '.join(sorted(traits[i].oses))}")
+
+    if pool:
+        tiers = _arch_tiers(target)
+        for label, tier in tiers:
+            tier_pool = [i for i in pool if _in_arch_tier(traits[i], tier)]
+            if tier_pool:
+
+                def arch_reason(i: int, label: str = label) -> str:
+                    if any(_in_arch_tier(traits[i], other) for _name, other in tiers):
+                        return f"lower architecture priority than {label} assets"
+                    return f"built for {', '.join(sorted(traits[i].arches))}"
+
+                pool = keep(tier_pool, arch_reason)
+                break
+        else:
+            pool = keep([], lambda i: f"built for {', '.join(sorted(traits[i].arches))}")
+
+    if pool and target.os == OS_LINUX and target.libc:
+        libc_tiers = _libc_tiers(target.libc)
+        for label, libc_tier in libc_tiers:
+            tier_pool = [i for i in pool if _in_libc_tier(traits[i], libc_tier)]
+            if tier_pool:
+
+                def libc_reason(i: int, label: str = label) -> str:
+                    if any(_in_libc_tier(traits[i], other) for _name, other in libc_tiers):
+                        return f"lower libc priority than {label} assets"
+                    return f"built for {', '.join(sorted(traits[i].libcs))} libc"
+
+                pool = keep(tier_pool, libc_reason)
+                break
+        else:
+            pool = keep([], lambda i: f"built for {', '.join(sorted(traits[i].libcs))} libc")
+
+    candidates = tuple(assets[i] for i in pool)
+    decisions = tuple(
+        AssetDecision(name=asset.name, kept=index in pool, reason=reasons.get(index))
+        for index, asset in enumerate(assets)
+    )
+    return SelectionResult(
+        platform=target,
+        ext=normalized_ext,
+        filters=asset_filters,
+        candidates=candidates,
+        decisions=decisions,
+        kind_matched=kind_matched,
+    )
+
+
+def _decision_lines(result: SelectionResult[Any]) -> str:
+    if not result.decisions:
+        return "Release assets: none"
+    lines = ["Release assets:"]
+    for decision in result.decisions:
+        status = "candidate" if decision.kept else decision.reason
+        lines.append(f"  {decision.name}: {status}")
+    return "\n".join(lines)
+
+
+def no_match_message(result: SelectionResult[Any]) -> str:
+    """Describe why no asset fits, listing every release asset and the selection hint."""
+    if result.ext is not None and not result.kind_matched:
+        headline = f"No release asset matches extension: {result.ext}"
+    else:
+        headline = f"No release asset fits {result.platform}"
+    parts = [headline, _decision_lines(result)]
+    unsupported = sorted(
+        {
+            kind
+            for decision in result.decisions
+            if (kind := asset_extension(decision.name)) in UNSUPPORTED_ARCHIVE_EXTENSIONS
+        }
+    )
+    if unsupported:
+        parts.append(f"Formats gtr cannot install yet: {', '.join(unsupported)}")
+    parts.append(SELECTION_HINT)
+    return "\n".join(parts)
+
+
+def ambiguity_message(result: SelectionResult[Any]) -> str:
+    """Describe a tie, listing the remaining candidates and the selection hint."""
+    names = "\n".join(f"  {asset.name}" for asset in result.candidates)
+    return f"Multiple release assets match {result.platform}:\n{names}\n{SELECTION_HINT}"
+
+
+def pick_asset(result: SelectionResult[A], *, choose: Callable[[Sequence[A]], A] | None = None) -> A:
+    """Return the selected asset, asking ``choose`` to break ties.
+
+    :raises AssetSelectionError: when nothing fits, or several fit and ``choose`` is ``None``.
+    """
+    if len(result.candidates) == 1:
+        return result.candidates[0]
+    if not result.candidates:
+        raise AssetSelectionError(no_match_message(result))
+    if choose is None:
+        raise AssetSelectionError(ambiguity_message(result))
+    chosen = choose(result.candidates)
+    if chosen not in result.candidates:
+        raise AssetSelectionError(f"Selected asset is not a candidate: {chosen.name}")
+    return chosen

@@ -5,8 +5,8 @@ import re
 import shlex
 import tarfile
 import zipfile
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from shutil import move, rmtree
 import subprocess
@@ -25,7 +25,8 @@ from .metadata import (
     resolve_repo_key,
     save_metadata,
 )
-from .remotes import DownloadInfo
+from .platforms import Platform, SelectionInputs, resolve_platform
+from .remotes import AssetInfo, AssetResolution, DownloadInfo, Github, Remote
 
 INSTALL_ARCHIVE = "archive"
 INSTALL_WINDOWS_EXECUTABLE = "windows_executable"
@@ -101,6 +102,28 @@ class ListItemInfo:
     source_path: Path | None = None
     destination: Path | None = None
     content_counts: dict[str, int] | None = None
+    selection: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class DownloadInstallInfo:
+    """Result of :func:`install_from_url`: the download plus the install or update."""
+
+    download: DownloadInfo
+    install: InstallInfo | None = None
+    update: UpdateInfo | None = None
+
+
+@dataclass(frozen=True)
+class _UrlPlan:
+    github: Github
+    tag: str | None
+    filename: str | None
+    source_archive: bool
+    platform: Platform | None
+    ext: str | None
+    filters: tuple[str, ...]
+    old_record: InstallRecord | None
 
 
 @dataclass(frozen=True)
@@ -314,7 +337,11 @@ def _install_succeeded(info: InstallInfo) -> bool:
     return True
 
 
-def _record_successful_install(context: _InstallContext, info: InstallInfo) -> None:
+def _record_successful_install(
+    context: _InstallContext,
+    info: InstallInfo,
+    selection: SelectionInputs | None = None,
+) -> None:
     if not _install_succeeded(info):
         return
     install_id, installed_at = new_install_id(context.tag, info.source_path.name)
@@ -343,6 +370,7 @@ def _record_successful_install(context: _InstallContext, info: InstallInfo) -> N
             success_verified=info.success_verified,
             verified_paths=info.verified_paths,
             installed_programs=info.installed_programs,
+            selection=selection.as_record() if selection is not None else None,
         ),
         path=metadata_file,
     )
@@ -623,6 +651,7 @@ def _scan_installs(groups: dict[str, dict[str, dict[str, dict[str, Any]]]], data
                 install_id=record.id,
                 source_path=source_path,
                 destination=record.destination,
+                selection=record.data.get("selection") if isinstance(record.data.get("selection"), dict) else None,
             ),
         )
 
@@ -1281,7 +1310,12 @@ def update(
     no_links: bool = False,
     pipx: bool = False,
     pipx_name: str | None = None,
+    selection: SelectionInputs | None = None,
 ) -> UpdateInfo:
+    """Replace an installed record of the same repository with ``source``.
+
+    ``selection`` is stored on the new install record (see :func:`install_from_url`).
+    """
     path = _install_path(source)
     if untrusted:
         context = _untrusted_context(owner, repo, new_tag)
@@ -1329,6 +1363,7 @@ def update(
         no_links=no_links,
         pipx=update_pipx,
         pipx_name=update_pipx_name,
+        selection=selection,
     )
     if isinstance(installed, UpdateInfo):
         raise RuntimeError("Unexpected nested update result")
@@ -1361,7 +1396,13 @@ def install(
     update: bool = False,
     new_tag: str | None = None,
     install_id: str | None = None,
+    selection: SelectionInputs | None = None,
 ) -> InstallInfo | UpdateInfo:
+    """Install a local release file and record it in ``APP_DIR/.gtr``.
+
+    ``selection`` stores the asset selection inputs on the install record; it is
+    set by :func:`install_from_url` and left empty for local-path installs.
+    """
     path = _install_path(source)
     if update:
         if venv is not None or expected_paths is not None:
@@ -1379,6 +1420,7 @@ def install(
             no_links=no_links,
             pipx=pipx,
             pipx_name=pipx_name,
+            selection=selection,
         )
     if new_tag is not None or install_id is not None:
         raise ValueError("new_tag and install_id can only be used with update=True")
@@ -1452,8 +1494,211 @@ def install(
     else:
         raise ValueError(f"Unsupported install archive: {path.name}")
 
-    _record_successful_install(context, info)
+    _record_successful_install(context, info, selection)
     return info
+
+
+def _selection_requested(
+    target_os: str | None,
+    arch: str | None,
+    ext: str | None,
+    filters: Sequence[str],
+) -> bool:
+    return bool(target_os or arch or ext or filters)
+
+
+def _select_update_record(
+    data: dict[str, Any],
+    repo_key: str,
+    install_id: str | None,
+    *,
+    interactive: bool,
+) -> InstallRecord:
+    matches = _matching_update_records(data, repo_key, tag=None, install_id=install_id)
+    if interactive:
+        return _select_uninstall_record(matches)
+    if len(matches) > 1:
+        raise _selection_error(matches)
+    return matches[0]
+
+
+def _plan_url_install(
+    url: str,
+    *,
+    target_os: str | None,
+    arch: str | None,
+    ext: str | None,
+    filters: Sequence[str],
+    update: bool,
+    install_id: str | None,
+    interactive: bool,
+) -> _UrlPlan:
+    target = Remote.parse_url_target(url)
+    if not isinstance(target.remote, Github):
+        raise NotImplementedError(f"Install from URL is not implemented for provider: {target.remote.provider}")
+    if target.kind == "commit":
+        raise ValueError(
+            f"Commit URLs cannot be installed: {url}. Use a repository, release, tag, or release asset URL."
+        )
+    names_file = target.kind in {"asset", "archive"}
+    if names_file and _selection_requested(target_os, arch, ext, filters):
+        raise ValueError("--ext, --os, --arch, and --asset cannot be used with a URL that names a file")
+    if install_id is not None and not update:
+        raise ValueError("install_id can only be used with update=True")
+
+    old_record: InstallRecord | None = None
+    libc: str | None = None
+    if update:
+        owner, repo = target.remote._repo_path()
+        data = load_metadata(_metadata_file())
+        old_record = _select_update_record(data, f"{owner}/{repo}", install_id, interactive=interactive)
+        recorded = SelectionInputs.from_record(old_record.data.get("selection"))
+        if not _selection_requested(target_os, arch, ext, filters) and recorded is not None and recorded.os:
+            target_os, arch, libc, ext, filters = recorded.os, recorded.arch, recorded.libc, recorded.ext, recorded.filters
+
+    return _UrlPlan(
+        github=target.remote,
+        tag=target.tag,
+        filename=target.filename if target.kind == "asset" else None,
+        source_archive=target.kind == "archive",
+        platform=None if names_file else resolve_platform(target_os, arch, libc),
+        ext=target.ext if target.kind == "archive" else ext,
+        filters=tuple(filters),
+        old_record=old_record,
+    )
+
+
+def _resolve_plan(plan: _UrlPlan) -> AssetResolution:
+    return plan.github.resolve_asset(
+        plan.tag,
+        plan.ext,
+        platform=plan.platform,
+        filters=plan.filters,
+        filename=plan.filename,
+        source_archive=plan.source_archive,
+    )
+
+
+def resolve_install_url(
+    url: str,
+    *,
+    target_os: str | None = None,
+    arch: str | None = None,
+    ext: str | None = None,
+    filters: Sequence[str] = (),
+    update: bool = False,
+    install_id: str | None = None,
+) -> AssetResolution:
+    """Resolve what :func:`install_from_url` would download, without side effects.
+
+    Used for dry runs. With ``update=True`` the recorded selection inputs of the
+    old install are applied as they would be for a real update; an ambiguous old
+    record raises instead of prompting.
+    """
+    plan = _plan_url_install(
+        url,
+        target_os=target_os,
+        arch=arch,
+        ext=ext,
+        filters=filters,
+        update=update,
+        install_id=install_id,
+        interactive=False,
+    )
+    return _resolve_plan(plan)
+
+
+def install_from_url(
+    url: str,
+    *,
+    target_os: str | None = None,
+    arch: str | None = None,
+    ext: str | None = None,
+    filters: Sequence[str] = (),
+    keep_source: bool = False,
+    links: Sequence[tuple[str, str]] | None = None,
+    no_links: bool = False,
+    venv: str | Path | None = None,
+    pipx: bool = False,
+    pipx_name: str | None = None,
+    update: bool = False,
+    install_id: str | None = None,
+    choose: Callable[[Sequence[AssetInfo]], AssetInfo] | None = None,
+) -> DownloadInstallInfo:
+    """Download a GitHub release asset into the trusted layout, then install or update it.
+
+    :param url: repository, ``/releases/latest``, ``/releases/tag/TAG``, ``/tree/TAG``,
+        ``/releases/download/TAG/FILE``, or ``/archive/refs/tags/TAG.ext`` URL.
+    :param target_os: OS override for asset selection.
+    :param arch: architecture override for asset selection.
+    :param ext: asset kind that narrows selection.
+    :param filters: ``--asset`` substrings; a ``^`` prefix excludes.
+    :param update: replace an installed record of the repository; the target tag is
+        checked before downloading, and the old record's selection inputs are reused
+        when no selection option is given.
+    :param install_id: old install record ID for updates.
+    :param choose: callback that picks one asset when several fit; ties raise without it.
+
+    An existing downloaded file with the expected size is reused. When the install
+    fails after the download, the file is kept and the exception notes name it.
+    """
+    if update and venv is not None:
+        raise ValueError("--venv is not supported for updates")
+    plan = _plan_url_install(
+        url,
+        target_os=target_os,
+        arch=arch,
+        ext=ext,
+        filters=filters,
+        update=update,
+        install_id=install_id,
+        interactive=sys.stdin.isatty(),
+    )
+    resolution = _resolve_plan(plan)
+    if plan.old_record is not None:
+        target_tag = _tag_path_segment(resolution.release.tag_name)
+        data = load_metadata(_metadata_file())
+        if any(
+            record.repo_key == plan.old_record.repo_key and record.tag == target_tag
+            for record in installed_records(data)
+        ):
+            raise ValueError(f"Target tag is already installed: {resolution.release.tag_name}")
+
+    download = plan.github.download_asset(
+        plan.tag,
+        plan.ext,
+        platform=plan.platform,
+        filters=plan.filters,
+        filename=plan.filename,
+        source_archive=plan.source_archive,
+        choose=choose,
+        reuse=True,
+        release=resolution.release,
+    )
+    inputs = replace(download.selection or SelectionInputs(), source_url=url)
+    download = replace(download, selection=inputs)
+
+    try:
+        result = install(
+            download.path,
+            keep_source=keep_source,
+            links=links,
+            no_links=no_links,
+            venv=venv,
+            pipx=pipx,
+            pipx_name=pipx_name,
+            update=update,
+            install_id=plan.old_record.id if plan.old_record is not None else None,
+            selection=inputs,
+        )
+    except Exception as exc:
+        if download.path.exists():
+            exc.add_note(f"Downloaded file kept at {download.path}")
+            exc.add_note(f"Retry with: gtr install {shlex.quote(str(download.path))}")
+        raise
+    if isinstance(result, UpdateInfo):
+        return DownloadInstallInfo(download=download, update=result)
+    return DownloadInstallInfo(download=download, install=result)
 
 
 def install_tar(

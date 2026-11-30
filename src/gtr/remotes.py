@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -9,6 +9,17 @@ from urllib.parse import quote, unquote, urlsplit
 import requests
 
 from .config import CONF
+from .platforms import (
+    COMPOUND_ASSET_EXTENSIONS,
+    Platform,
+    SelectionInputs,
+    SelectionResult,
+    is_host_platform,
+    normalize_ext,
+    pick_asset,
+    resolve_platform,
+    select_assets,
+)
 from .sessions import get_provider_session
 
 GITHUB = "github"
@@ -22,14 +33,7 @@ RELEASE_STABLE = "stable"
 DOWNLOAD_SOURCE_ASSET = "asset"
 DOWNLOAD_SOURCE_ARCHIVE = "archive"
 ARCHIVE_EXTENSIONS = {".zip", ".tar.gz", ".tgz"}
-COMPOUND_EXTENSIONS = (".tar.gz",)
-EXTENSION_CONTENT_TYPES = {
-    ".tar": {"application/x-tar"},
-    ".tar.gz": {"application/gzip", "application/x-gzip", "application/x-gtar"},
-    ".tgz": {"application/gzip", "application/x-gzip", "application/x-gtar"},
-    ".zip": {"application/zip", "application/x-zip-compressed"},
-    ".whl": {"application/x-wheel+zip", "application/vnd.python-wheel"},
-}
+COMPOUND_EXTENSIONS = COMPOUND_ASSET_EXTENSIONS
 RESERVED_CONFIG_KEYS = {"APP_DIR", GITHUB, GITLAB, GITEA}
 
 
@@ -95,6 +99,12 @@ class ReleaseInfo:
 
 @dataclass(frozen=True)
 class DownloadInfo:
+    """A release file stored under ``APP_DIR/owner/repo/tag/filename``.
+
+    ``reused`` is true when an existing file was kept instead of downloaded.
+    ``selection`` records the inputs used to choose the asset, when any.
+    """
+
     path: Path
     source_url: str
     filename: str
@@ -103,6 +113,82 @@ class DownloadInfo:
     size: int
     release: ReleaseInfo
     asset: AssetInfo | None
+    reused: bool = False
+    selection: SelectionInputs | None = None
+
+
+@dataclass(frozen=True)
+class AssetResolution:
+    """What a download would fetch, resolved without transferring the file.
+
+    Exactly one of these describes the outcome: ``asset`` for an asset named by
+    URL, ``source_url`` without ``asset`` for a source archive (requested or as a
+    fallback), or ``selection`` for platform-based selection, whose candidates
+    may be zero, one, or several.
+    """
+
+    release: ReleaseInfo
+    inputs: SelectionInputs
+    selection: SelectionResult[AssetInfo] | None = None
+    asset: AssetInfo | None = None
+    source_url: str | None = None
+
+    @property
+    def outcome(self) -> str:
+        """Return ``exact``, ``source_archive``, ``selected``, ``ambiguous``, or ``no_match``."""
+        if self.asset is not None:
+            return "exact"
+        if self.source_url is not None:
+            return "source_archive"
+        if self.selection is None or not self.selection.candidates:
+            return "no_match"
+        return "selected" if len(self.selection.candidates) == 1 else "ambiguous"
+
+    def report(self) -> dict[str, Any]:
+        """Return a YAML-safe dry-run report covering every release asset."""
+        platform = self.selection.platform if self.selection is not None else None
+        selected: str | None = None
+        if self.asset is not None:
+            selected = self.asset.name
+        elif self.source_url is None and self.selection is not None and self.selection.selected is not None:
+            selected = self.selection.selected.name
+
+        assets: list[dict[str, Any]] = []
+        if self.selection is not None:
+            for decision in self.selection.decisions:
+                if decision.name == selected:
+                    status = "selected"
+                elif decision.kept:
+                    status = "candidate"
+                else:
+                    status = "excluded"
+                assets.append({"name": decision.name, "status": status, "reason": decision.reason})
+        else:
+            for item in self.release.assets:
+                if item.name == selected:
+                    assets.append({"name": item.name, "status": "selected", "reason": None})
+                else:
+                    reason = "URL names another asset" if self.asset is not None else "source archive requested"
+                    assets.append({"name": item.name, "status": "excluded", "reason": reason})
+
+        candidates = (
+            [item.name for item in self.selection.candidates]
+            if self.selection is not None and self.source_url is None
+            else ([selected] if selected else [])
+        )
+        return {
+            "release": self.release.tag_name,
+            "platform": None
+            if platform is None
+            else {"os": platform.os, "arch": platform.arch, "libc": platform.libc},
+            "ext": self.inputs.ext,
+            "filters": list(self.inputs.filters),
+            "result": self.outcome,
+            "selected": selected,
+            "candidates": candidates,
+            "source_url": self.source_url,
+            "assets": assets,
+        }
 
 
 def _conf_roots() -> set[str]:
@@ -291,10 +377,47 @@ class Remote:
     def get_release(self, tag: str) -> ReleaseInfo:
         raise NotImplementedError
 
-    def download_asset(self, tag: str | None, ext: str) -> DownloadInfo:
+    def resolve_asset(
+        self,
+        tag: str | None = None,
+        ext: str | None = None,
+        *,
+        platform: Platform | None = None,
+        filters: Sequence[str] = (),
+        filename: str | None = None,
+        source_archive: bool = False,
+        release: ReleaseInfo | None = None,
+    ) -> AssetResolution:
+        """Resolve what :meth:`download_asset` would fetch, without downloading.
+
+        See :meth:`download_asset` for the parameters.
         """
-        :param tag: tag to be downloaded. If None, try to get last tag.
-        :param ext: File extension to be downloaded. Usual '.tar.gz', '.exe', '.zip'
+        raise NotImplementedError
+
+    def download_asset(
+        self,
+        tag: str | None = None,
+        ext: str | None = None,
+        *,
+        platform: Platform | None = None,
+        filters: Sequence[str] = (),
+        filename: str | None = None,
+        source_archive: bool = False,
+        choose: Callable[[Sequence[AssetInfo]], AssetInfo] | None = None,
+        reuse: bool = False,
+        release: ReleaseInfo | None = None,
+    ) -> DownloadInfo:
+        """Download a release asset or source archive into ``APP_DIR/owner/repo/tag/filename``.
+
+        :param tag: exact release tag; ``None`` uses the latest release.
+        :param ext: asset kind such as ``.tar.gz``, ``.zip``, or ``.whl``; narrows selection.
+        :param platform: target platform; ``None`` detects the host.
+        :param filters: ``--asset`` substrings; a ``^`` prefix excludes.
+        :param filename: exact asset name; skips platform selection.
+        :param source_archive: download the repository source archive for ``ext``.
+        :param choose: callback that picks one asset when several fit; ties raise without it.
+        :param reuse: keep an existing destination file whose size matches the asset.
+        :param release: already fetched release to use instead of looking it up.
         """
         raise NotImplementedError
 
@@ -388,12 +511,6 @@ class Github(Remote):
         )
 
     @staticmethod
-    def _normalize_ext(ext: str) -> str:
-        if not ext:
-            raise ValueError("Extension cannot be empty")
-        return ext if ext.startswith(".") else f".{ext}"
-
-    @staticmethod
     def _path_segment(value: str, name: str) -> str:
         if not value or value in {".", ".."} or "/" in value or "\\" in value:
             raise ValueError(f"Invalid {name} path segment: {value!r}")
@@ -410,18 +527,6 @@ class Github(Remote):
             raise ValueError(f"Could not determine filename from URL: {url}")
         return filename
 
-    @classmethod
-    def _matching_assets(cls, release: ReleaseInfo, ext: str) -> list[AssetInfo]:
-        content_types = EXTENSION_CONTENT_TYPES.get(ext, set())
-        content_type_matches = [
-            asset
-            for asset in release.assets
-            if asset.content_type is not None and asset.content_type.lower() in content_types
-        ]
-        if content_type_matches:
-            return content_type_matches
-        return [asset for asset in release.assets if asset.name.lower().endswith(ext.lower())]
-
     @staticmethod
     def _source_archive_url(owner: str, repo: str, tag: str, ext: str) -> str:
         archive_ext = ".tar.gz" if ext == ".tgz" else ext
@@ -437,6 +542,8 @@ class Github(Remote):
         release: ReleaseInfo,
         asset: AssetInfo | None,
         source: str,
+        reuse: bool = False,
+        selection: SelectionInputs | None = None,
     ) -> DownloadInfo:
         owner, repo = self._repo_path()
         app_dir = Path(str(CONF.get("APP_DIR") or "~/Apps")).expanduser()
@@ -447,12 +554,21 @@ class Github(Remote):
             / self._tag_path_segment(release.tag_name)
         )
         path = destination / self._path_segment(filename, "filename")
+        reused = False
         if path.exists():
-            raise FileExistsError(path)
-
-        response = self._get(source_url)
-        destination.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(response.content)
+            if not reuse:
+                raise FileExistsError(path)
+            size = path.stat().st_size
+            if asset is not None and asset.size and size != asset.size:
+                raise FileExistsError(
+                    f"Existing download does not match the release asset size ({size} != {asset.size} bytes): "
+                    f"{path}. Remove it and retry."
+                )
+            reused = True
+        else:
+            response = self._get(source_url)
+            destination.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(response.content)
         return DownloadInfo(
             path=path,
             source_url=source_url,
@@ -462,6 +578,8 @@ class Github(Remote):
             size=path.stat().st_size,
             release=release,
             asset=asset,
+            reused=reused,
+            selection=selection,
         )
 
     def track_commit(self, *commit_ids: str) -> list[CommitInfo]:
@@ -521,29 +639,118 @@ class Github(Remote):
         url = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}"
         return self._release_info(self._get(url).json())
 
-    def download_asset(self, tag: str | None, ext: str) -> DownloadInfo:
+    def _release_for(self, tag: str | None) -> ReleaseInfo:
+        if tag is not None:
+            return self.get_release(tag)
+        try:
+            return self.get_latest_release()
+        except requests.HTTPError as exc:
+            if exc.response is None or exc.response.status_code != 404:
+                raise
+            owner, repo = self._repo_path()
+            raise ValueError(
+                f"Repository {owner}/{repo} has no published releases (or does not exist). "
+                f"Use a release tag URL such as https://github.com/{owner}/{repo}/releases/tag/TAG"
+            ) from exc
+
+    def resolve_asset(
+        self,
+        tag: str | None = None,
+        ext: str | None = None,
+        *,
+        platform: Platform | None = None,
+        filters: Sequence[str] = (),
+        filename: str | None = None,
+        source_archive: bool = False,
+        release: ReleaseInfo | None = None,
+    ) -> AssetResolution:
         owner, repo = self._repo_path()
-        normalized_ext = self._normalize_ext(ext)
-        release = self.get_release(tag) if tag is not None else self.get_latest_release()
-        matching_assets = self._matching_assets(release, normalized_ext)
-        if len(matching_assets) > 1:
-            names = ", ".join(asset.name for asset in matching_assets)
-            raise ValueError(f"Multiple release assets match {normalized_ext}: {names}")
-        if matching_assets:
-            asset = matching_assets[0]
-            return self._download_to_app_dir(
-                source_url=asset.download_url,
-                filename=asset.name,
-                release=release,
-                asset=asset,
-                source=DOWNLOAD_SOURCE_ASSET,
+        normalized_ext = normalize_ext(ext) if ext else None
+        if filename is not None and (normalized_ext or filters or platform or source_archive):
+            raise ValueError("An exact asset filename cannot be combined with ext, platform, or asset filters")
+        resolved_release = release or self._release_for(tag)
+
+        if filename is not None:
+            for item in resolved_release.assets:
+                if item.name == filename:
+                    return AssetResolution(release=resolved_release, inputs=SelectionInputs(), asset=item)
+            raise ValueError(f"Release {resolved_release.tag_name} has no asset named {filename}")
+
+        if source_archive:
+            if normalized_ext is None:
+                raise ValueError("A source archive download requires an extension")
+            return AssetResolution(
+                release=resolved_release,
+                inputs=SelectionInputs(ext=normalized_ext),
+                source_url=self._source_archive_url(owner, repo, resolved_release.tag_name, normalized_ext),
             )
 
-        source_url = self._source_archive_url(owner, repo, release.tag_name, normalized_ext)
-        return self._download_to_app_dir(
-            source_url=source_url,
-            filename=self._filename_from_url(source_url),
+        target = platform or resolve_platform()
+        selection = select_assets(
+            resolved_release.assets,
+            target,
+            ext=normalized_ext,
+            filters=filters,
+            check_interpreter=is_host_platform(target),
+        )
+        inputs = SelectionInputs(
+            os=target.os,
+            arch=target.arch,
+            libc=target.libc,
+            ext=normalized_ext,
+            filters=selection.filters,
+        )
+        source_url: str | None = None
+        archive_ext = ".tar.gz" if normalized_ext == ".tgz" else normalized_ext
+        if normalized_ext is not None and not selection.kind_matched and archive_ext in ARCHIVE_EXTENSIONS:
+            source_url = self._source_archive_url(owner, repo, resolved_release.tag_name, normalized_ext)
+        return AssetResolution(release=resolved_release, inputs=inputs, selection=selection, source_url=source_url)
+
+    def download_asset(
+        self,
+        tag: str | None = None,
+        ext: str | None = None,
+        *,
+        platform: Platform | None = None,
+        filters: Sequence[str] = (),
+        filename: str | None = None,
+        source_archive: bool = False,
+        choose: Callable[[Sequence[AssetInfo]], AssetInfo] | None = None,
+        reuse: bool = False,
+        release: ReleaseInfo | None = None,
+    ) -> DownloadInfo:
+        resolution = self.resolve_asset(
+            tag,
+            ext,
+            platform=platform,
+            filters=filters,
+            filename=filename,
+            source_archive=source_archive,
             release=release,
-            asset=None,
-            source=DOWNLOAD_SOURCE_ARCHIVE,
+        )
+        if resolution.asset is None and resolution.source_url is not None:
+            return self._download_to_app_dir(
+                source_url=resolution.source_url,
+                filename=self._filename_from_url(resolution.source_url),
+                release=resolution.release,
+                asset=None,
+                source=DOWNLOAD_SOURCE_ARCHIVE,
+                reuse=reuse,
+                selection=resolution.inputs,
+            )
+
+        if resolution.asset is not None:
+            asset = resolution.asset
+        elif resolution.selection is not None:
+            asset = pick_asset(resolution.selection, choose=choose)
+        else:
+            raise RuntimeError("Asset resolution produced no outcome")
+        return self._download_to_app_dir(
+            source_url=asset.download_url,
+            filename=asset.name,
+            release=resolution.release,
+            asset=asset,
+            source=DOWNLOAD_SOURCE_ASSET,
+            reuse=reuse,
+            selection=resolution.inputs,
         )

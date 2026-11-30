@@ -37,6 +37,8 @@ class InstallMetadata:
     success_verified: bool = False
     verified_paths: tuple[Path, ...] = ()
     installed_programs: tuple[str, ...] = ()
+    selection: dict[str, Any] | None = None
+    """Asset selection inputs for installs downloaded by ``install -D``; ``None`` otherwise."""
 
 
 @dataclass(frozen=True)
@@ -215,4 +217,5 @@ def _install_metadata_model(metadata: InstallMetadata) -> dict[str, Any]:
         "success_verified": metadata.success_verified,
         "verified_paths": _paths(metadata.verified_paths),
         "installed_programs": list(metadata.installed_programs),
+        "selection": metadata.selection,
     }

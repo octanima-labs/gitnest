@@ -10,10 +10,12 @@ from pathlib import Path
 from shutil import rmtree
 
 import pytest
+import responses
 import yaml
 
-from gtr import DownloadInfo, InstallInfo, ReleaseInfo, install, list_apps, uninstall, update
-from gtr import utils
+from gtr import DownloadInfo, InstallInfo, ReleaseInfo, install, install_from_url, list_apps, resolve_install_url
+from gtr import platforms, remotes, uninstall, update, utils
+from gtr.platforms import Platform
 
 
 class _Conf:
@@ -1490,3 +1492,280 @@ def test_install_rejects_unsupported_files(monkeypatch, tmp_path) -> None:
 
     with pytest.raises(ValueError, match="Unsupported install archive"):
         install(path)
+
+
+# --- install_from_url -------------------------------------------------------
+
+GITHUB_API = "https://api.github.com/repos/apple/swift-protobuf"
+
+
+def _tar_bytes(tmp_path: Path, files: dict[str, bytes]) -> bytes:
+    build = tmp_path / "build"
+    build.mkdir(exist_ok=True)
+    archive = build / f"archive-{len(list(build.iterdir()))}.tar.gz"
+    _tar_archive(archive, files)
+    return archive.read_bytes()
+
+
+def _release_json(tag: str, assets: dict[str, bytes]) -> dict[str, object]:
+    return {
+        "id": 1,
+        "tag_name": tag,
+        "name": tag,
+        "url": f"{GITHUB_API}/releases/1",
+        "html_url": f"https://github.com/apple/swift-protobuf/releases/tag/{tag}",
+        "created_at": None,
+        "published_at": None,
+        "draft": False,
+        "prerelease": False,
+        "assets": [
+            {
+                "id": index,
+                "name": name,
+                "size": len(content),
+                "browser_download_url": f"https://example.test/{tag}/{name}",
+                "content_type": "application/octet-stream",
+                "created_at": None,
+                "updated_at": None,
+            }
+            for index, (name, content) in enumerate(assets.items(), 1)
+        ],
+    }
+
+
+def _serve_release(endpoint: str, tag: str, assets: dict[str, bytes]) -> None:
+    responses.get(f"{GITHUB_API}/{endpoint}", json=_release_json(tag, assets), status=200)
+    for name, content in assets.items():
+        responses.get(f"https://example.test/{tag}/{name}", body=content, status=200)
+
+
+def _url_env(monkeypatch, app_dir: Path) -> None:
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setattr(remotes, "CONF", _Conf(app_dir))
+    monkeypatch.setattr(platforms, "detect_platform", lambda: Platform("linux", "x86_64", "gnu"))
+
+
+def _download_calls() -> list[str]:
+    return [call.request.url for call in responses.calls if call.request.url.startswith("https://example.test/")]
+
+
+def _records(app_dir: Path) -> list[dict]:
+    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
+    return metadata["repos"]["apple/swift-protobuf"]["installs"]
+
+
+def _platform_assets(tmp_path: Path) -> dict[str, bytes]:
+    return {
+        "tool-x86_64-unknown-linux-gnu.tar.gz": _tar_bytes(tmp_path, {"tool/bin/gnu": b"gnu"}),
+        "tool-x86_64-unknown-linux-musl.tar.gz": _tar_bytes(tmp_path, {"tool/bin/musl": b"musl"}),
+        "tool-aarch64-apple-darwin.tar.gz": _tar_bytes(tmp_path, {"tool/bin/mac": b"mac"}),
+    }
+
+
+@responses.activate
+def test_install_from_url_installs_latest_platform_asset(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _serve_release("releases/latest", "v1.0.0", _platform_assets(tmp_path))
+
+    result = install_from_url("https://github.com/apple/swift-protobuf", no_links=True)
+
+    destination = app_dir / "apple" / "swift-protobuf" / "v1.0.0"
+    assert result.download.filename == "tool-x86_64-unknown-linux-gnu.tar.gz"
+    assert result.download.reused is False
+    assert result.install is not None and result.update is None
+    assert (destination / "bin" / "gnu").read_bytes() == b"gnu"
+    assert not (destination / "tool-x86_64-unknown-linux-gnu.tar.gz").exists()
+    [record] = _records(app_dir)
+    assert record["selection"] == {
+        "os": "linux",
+        "arch": "x86_64",
+        "libc": "gnu",
+        "ext": None,
+        "filters": [],
+        "source_url": "https://github.com/apple/swift-protobuf",
+    }
+    [item] = list_apps(installed=True).owners[0].repos[0].tags[0].items
+    assert item.selection == record["selection"]
+
+
+@responses.activate
+def test_install_from_url_installs_specific_release_tag(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _serve_release("releases/tags/v1.2.0", "v1.2.0", _platform_assets(tmp_path))
+
+    result = install_from_url(
+        "https://github.com/apple/swift-protobuf/releases/tag/v1.2.0", filters=["musl"], no_links=True
+    )
+
+    assert result.download.filename == "tool-x86_64-unknown-linux-musl.tar.gz"
+    assert (app_dir / "apple" / "swift-protobuf" / "v1.2.0" / "bin" / "musl").exists()
+    assert _records(app_dir)[0]["selection"]["filters"] == ["musl"]
+
+
+@responses.activate
+def test_install_from_url_pipx_wheel(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _serve_release(
+        "releases/latest",
+        "v1.0.0",
+        {"tool-1.0-py3-none-any.whl": b"wheel", "tool-x86_64-unknown-linux-gnu.tar.gz": b"tar"},
+    )
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str]) -> tuple[int, int, str]:
+        commands.append(command)
+        return 10, 0, "installed package tool 1.0"
+
+    monkeypatch.setattr(utils, "_run_process_output", fake_run)
+
+    result = install_from_url("https://github.com/apple/swift-protobuf", ext=".whl", pipx=True)
+
+    assert result.install is not None
+    assert result.install.pipx_name == "tool"
+    assert commands[0][-1].endswith("tool-1.0-py3-none-any.whl")
+
+
+@responses.activate
+def test_install_from_url_update_rejects_installed_tag_without_download(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _write_install_record(app_dir, tag="v1.0.0")
+    _serve_release("releases/latest", "v1.0.0", _platform_assets(tmp_path))
+
+    with pytest.raises(ValueError, match="Target tag is already installed: v1.0.0"):
+        install_from_url("https://github.com/apple/swift-protobuf", update=True, no_links=True)
+
+    assert _download_calls() == []
+    assert not (app_dir / "apple" / "swift-protobuf" / "v1.0.0" / "tool-x86_64-unknown-linux-gnu.tar.gz").exists()
+
+
+def _set_record_selection(app_dir: Path, selection: dict | None) -> None:
+    metadata_path = app_dir / ".gtr"
+    metadata = yaml.safe_load(metadata_path.read_text())
+    metadata["repos"]["apple/swift-protobuf"]["installs"][0]["selection"] = selection
+    metadata_path.write_text(yaml.safe_dump(metadata, sort_keys=False))
+
+
+@responses.activate
+def test_install_from_url_update_reuses_recorded_selection(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _write_install_record(app_dir, tag="v1.0.0")
+    _set_record_selection(
+        app_dir,
+        {"os": "linux", "arch": "x86_64", "libc": "gnu", "ext": None, "filters": ["musl"], "source_url": "u"},
+    )
+    _serve_release("releases/latest", "v1.1.0", _platform_assets(tmp_path))
+
+    result = install_from_url("https://github.com/apple/swift-protobuf", update=True, no_links=True)
+
+    assert result.update is not None
+    assert result.update.old_tag == "v1.0.0"
+    assert result.update.new_tag == "v1.1.0"
+    assert result.download.filename == "tool-x86_64-unknown-linux-musl.tar.gz"
+    [record] = _records(app_dir)
+    assert record["tag"] == "v1.1.0"
+    assert record["selection"]["filters"] == ["musl"]
+    assert not (app_dir / "apple" / "swift-protobuf" / "v1.0.0").exists()
+
+
+@responses.activate
+def test_install_from_url_update_options_replace_recorded_selection(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _write_install_record(app_dir, tag="v1.0.0")
+    _set_record_selection(
+        app_dir,
+        {"os": "linux", "arch": "x86_64", "libc": "gnu", "ext": None, "filters": ["musl"], "source_url": "u"},
+    )
+    _serve_release("releases/latest", "v1.1.0", _platform_assets(tmp_path))
+
+    result = install_from_url(
+        "https://github.com/apple/swift-protobuf", update=True, filters=["gnu"], no_links=True
+    )
+
+    assert result.download.filename == "tool-x86_64-unknown-linux-gnu.tar.gz"
+
+
+@responses.activate
+def test_install_from_url_update_without_recorded_selection_detects_platform(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _write_install_record(app_dir, tag="v1.0.0")
+    _serve_release("releases/latest", "v1.1.0", _platform_assets(tmp_path))
+
+    result = install_from_url("https://github.com/apple/swift-protobuf", update=True, no_links=True)
+
+    assert result.download.filename == "tool-x86_64-unknown-linux-gnu.tar.gz"
+
+
+@responses.activate
+def test_install_from_url_failure_keeps_download_and_retry_reuses_it(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _serve_release("releases/latest", "v1.0.0", _platform_assets(tmp_path))
+    destination = app_dir / "apple" / "swift-protobuf" / "v1.0.0"
+    conflict = destination / "bin" / "gnu"
+    conflict.parent.mkdir(parents=True)
+    conflict.write_bytes(b"existing")
+    downloaded = destination / "tool-x86_64-unknown-linux-gnu.tar.gz"
+
+    with pytest.raises(FileExistsError) as exc:
+        install_from_url("https://github.com/apple/swift-protobuf", no_links=True)
+
+    notes = "\n".join(getattr(exc.value, "__notes__", ()))
+    assert f"Downloaded file kept at {downloaded}" in notes
+    assert "Retry with: gtr install" in notes
+    assert downloaded.exists()
+    assert not (app_dir / ".gtr").exists()
+
+    rmtree(conflict.parent)
+    result = install_from_url("https://github.com/apple/swift-protobuf", no_links=True)
+
+    assert result.download.reused is True
+    assert len(_download_calls()) == 1
+    assert len(_records(app_dir)) == 1
+
+
+def test_install_from_url_rejects_commit_urls() -> None:
+    with pytest.raises(ValueError, match="Commit URLs cannot be installed"):
+        install_from_url("https://github.com/apple/swift-protobuf/commit/abc123")
+
+
+def test_install_from_url_rejects_selection_options_for_file_urls() -> None:
+    with pytest.raises(ValueError, match="cannot be used with a URL that names a file"):
+        install_from_url(
+            "https://github.com/apple/swift-protobuf/releases/download/v1.0.0/tool.zip", filters=["musl"]
+        )
+
+
+@responses.activate
+def test_install_from_url_exact_asset_skips_detection(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _serve_release("releases/tags/v1.0.0", "v1.0.0", _platform_assets(tmp_path))
+
+    result = install_from_url(
+        "https://github.com/apple/swift-protobuf/releases/download/v1.0.0/tool-aarch64-apple-darwin.tar.gz",
+        no_links=True,
+    )
+
+    assert result.download.filename == "tool-aarch64-apple-darwin.tar.gz"
+    assert _records(app_dir)[0]["selection"]["os"] is None
+
+
+@responses.activate
+def test_resolve_install_url_reports_without_side_effects(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _serve_release("releases/latest", "v1.0.0", _platform_assets(tmp_path))
+
+    resolution = resolve_install_url("https://github.com/apple/swift-protobuf")
+
+    assert resolution.outcome == "selected"
+    assert resolution.report()["selected"] == "tool-x86_64-unknown-linux-gnu.tar.gz"
+    assert _download_calls() == []
+    assert not app_dir.exists()

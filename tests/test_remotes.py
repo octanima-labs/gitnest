@@ -3,7 +3,8 @@ import requests
 import responses
 
 from gtr import AssetInfo, CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, RemoteURLTarget, TagInfo
-from gtr import remotes
+from gtr import platforms, remotes
+from gtr.platforms import AssetSelectionError, Platform, SelectionInputs
 from gtr.sessions import clear_provider_sessions, get_provider_session
 
 
@@ -28,6 +29,11 @@ class _Conf:
 
 def _conf(**values: object) -> _Conf:
     return _Conf(**values)
+
+
+@pytest.fixture(autouse=True)
+def _linux_host(monkeypatch) -> None:
+    monkeypatch.setattr(platforms, "detect_platform", lambda: Platform("linux", "x86_64", "gnu"))
 
 
 def setup_function() -> None:
@@ -68,6 +74,21 @@ def test_parse_commit_url_returns_target() -> None:
     assert isinstance(target.remote, Github)
     assert target.remote.url == "https://github.com/apple/swift-protobuf"
     assert target.commit_id == "abc123"
+
+
+@pytest.mark.parametrize(
+    ("filename", "ext"),
+    [
+        ("tool.tar.gz", ".tar.gz"),
+        ("tool.TAR.XZ", ".TAR.XZ"),
+        ("tool-x86_64.tar.bz2", ".tar.bz2"),
+        ("tool.tar.zst", ".tar.zst"),
+        ("tool.zip", ".zip"),
+        ("tool", None),
+    ],
+)
+def test_ext_from_filename_recognizes_compound_extensions(filename: str, ext: str | None) -> None:
+    assert Remote._ext_from_filename(filename) == ext
 
 
 @pytest.mark.parametrize(
@@ -720,3 +741,199 @@ def test_download_wheel_raises_when_no_asset_matches(monkeypatch, tmp_path) -> N
 
     with pytest.raises(ValueError, match="No release asset matches"):
         Github(owner="apple", repo="swift-protobuf").download_asset(None, ".whl")
+
+
+def _asset_payload(asset_id: int, name: str, size: int = 4, content_type: str = "application/octet-stream") -> dict:
+    return {
+        "id": asset_id,
+        "name": name,
+        "size": size,
+        "browser_download_url": f"https://example.test/{name}",
+        "content_type": content_type,
+        "created_at": None,
+        "updated_at": None,
+    }
+
+
+def _multi_platform_payload() -> dict[str, object]:
+    payload = _release_payload()
+    payload["assets"] = [
+        _asset_payload(1, "tool-x86_64-unknown-linux-gnu.tar.gz"),
+        _asset_payload(2, "tool-aarch64-apple-darwin.tar.gz"),
+        _asset_payload(3, "tool-x86_64-pc-windows-msvc.zip"),
+        _asset_payload(4, "tool-x86_64-unknown-linux-gnu.tar.gz.sha256"),
+    ]
+    return payload
+
+
+LATEST_URL = "https://api.github.com/repos/apple/swift-protobuf/releases/latest"
+
+
+@responses.activate
+def test_download_asset_selects_host_platform_without_ext(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    responses.get(LATEST_URL, json=_multi_platform_payload(), status=200)
+    responses.get("https://example.test/tool-x86_64-unknown-linux-gnu.tar.gz", body=b"data", status=200)
+
+    result = Github(owner="apple", repo="swift-protobuf").download_asset()
+
+    assert result.filename == "tool-x86_64-unknown-linux-gnu.tar.gz"
+    assert result.reused is False
+    assert result.selection == SelectionInputs(os="linux", arch="x86_64", libc="gnu", ext=None, filters=())
+
+
+@responses.activate
+def test_download_asset_uses_platform_override_and_filters(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    responses.get(LATEST_URL, json=_multi_platform_payload(), status=200)
+    responses.get("https://example.test/tool-aarch64-apple-darwin.tar.gz", body=b"data", status=200)
+
+    result = Github(owner="apple", repo="swift-protobuf").download_asset(
+        platform=Platform("macos", "arm64"),
+        filters=["^debug"],
+    )
+
+    assert result.filename == "tool-aarch64-apple-darwin.tar.gz"
+    assert result.selection is not None
+    assert result.selection.filters == ("^debug",)
+
+
+@responses.activate
+def test_download_exact_asset_among_siblings(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/tags/v1.0.0",
+        json=_multi_platform_payload(),
+        status=200,
+    )
+    responses.get("https://example.test/tool-aarch64-apple-darwin.tar.gz", body=b"data", status=200)
+
+    result = Github(owner="apple", repo="swift-protobuf").download_asset(
+        "v1.0.0", filename="tool-aarch64-apple-darwin.tar.gz"
+    )
+
+    assert result.path == tmp_path / "apple" / "swift-protobuf" / "v1.0.0" / "tool-aarch64-apple-darwin.tar.gz"
+
+
+@responses.activate
+def test_download_missing_named_asset_reports_file_and_tag(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/tags/v1.0.0",
+        json=_multi_platform_payload(),
+        status=200,
+    )
+
+    with pytest.raises(ValueError, match="Release v1.0.0 has no asset named missing.zip"):
+        Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", filename="missing.zip")
+
+
+def test_exact_filename_rejects_selection_options() -> None:
+    with pytest.raises(ValueError, match="cannot be combined"):
+        Github(owner="apple", repo="swift-protobuf").resolve_asset("v1.0.0", ".zip", filename="tool.zip")
+
+
+@responses.activate
+def test_download_tie_raises_without_chooser_and_uses_chooser(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    payload = _release_payload()
+    payload["assets"] = [_asset_payload(1, "tool-linux-a.tar.gz"), _asset_payload(2, "tool-linux-b.tar.gz")]
+    responses.get(LATEST_URL, json=payload, status=200)
+    responses.get("https://example.test/tool-linux-b.tar.gz", body=b"data", status=200)
+    github = Github(owner="apple", repo="swift-protobuf")
+
+    with pytest.raises(AssetSelectionError, match="tool-linux-a.tar.gz"):
+        github.download_asset()
+    result = github.download_asset(choose=lambda candidates: candidates[1])
+
+    assert result.filename == "tool-linux-b.tar.gz"
+
+
+@responses.activate
+def test_download_reuses_existing_file_with_matching_size(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    responses.get(LATEST_URL, json=_multi_platform_payload(), status=200)
+    destination = tmp_path / "apple" / "swift-protobuf" / "v1.0.0"
+    destination.mkdir(parents=True)
+    (destination / "tool-x86_64-unknown-linux-gnu.tar.gz").write_bytes(b"four")
+
+    result = Github(owner="apple", repo="swift-protobuf").download_asset(reuse=True)
+
+    assert result.reused is True
+    assert result.path.read_bytes() == b"four"
+    assert len(responses.calls) == 1
+
+
+@responses.activate
+def test_download_reuse_rejects_size_mismatch(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    responses.get(LATEST_URL, json=_multi_platform_payload(), status=200)
+    destination = tmp_path / "apple" / "swift-protobuf" / "v1.0.0"
+    destination.mkdir(parents=True)
+    partial = destination / "tool-x86_64-unknown-linux-gnu.tar.gz"
+    partial.write_bytes(b"x")
+
+    with pytest.raises(FileExistsError, match="does not match the release asset size") as exc:
+        Github(owner="apple", repo="swift-protobuf").download_asset(reuse=True)
+    assert str(partial) in str(exc.value)
+
+
+@responses.activate
+def test_latest_download_without_releases_reports_no_releases(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    responses.get(LATEST_URL, json={"message": "Not Found"}, status=404)
+
+    with pytest.raises(ValueError, match="has no published releases") as exc:
+        Github(owner="apple", repo="swift-protobuf").download_asset()
+    assert "releases/tag/TAG" in str(exc.value)
+
+
+@responses.activate
+def test_source_archive_requested_ignores_matching_release_assets(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    payload = _release_payload()
+    payload["assets"] = [_asset_payload(1, "tool-linux.zip")]
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/tags/v1.0.0",
+        json=payload,
+        status=200,
+    )
+    responses.get(
+        "https://github.com/apple/swift-protobuf/archive/refs/tags/v1.0.0.zip",
+        body=b"archive",
+        status=200,
+    )
+
+    result = Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", ".zip", source_archive=True)
+
+    assert result.source == "archive"
+    assert result.filename == "v1.0.0.zip"
+
+
+@responses.activate
+def test_download_with_ext_does_not_fall_back_when_kind_exists_for_other_platforms(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    payload = _release_payload()
+    payload["assets"] = [_asset_payload(1, "tool-windows-amd64.zip")]
+    responses.get(LATEST_URL, json=payload, status=200)
+
+    with pytest.raises(AssetSelectionError, match="No release asset fits linux/x86_64"):
+        Github(owner="apple", repo="swift-protobuf").download_asset(None, ".zip")
+
+
+@responses.activate
+def test_resolve_asset_report_lists_every_asset(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    responses.get(LATEST_URL, json=_multi_platform_payload(), status=200)
+
+    resolution = Github(owner="apple", repo="swift-protobuf").resolve_asset()
+    report = resolution.report()
+
+    assert resolution.outcome == "selected"
+    assert report["release"] == "v1.0.0"
+    assert report["platform"] == {"os": "linux", "arch": "x86_64", "libc": "gnu"}
+    assert report["selected"] == "tool-x86_64-unknown-linux-gnu.tar.gz"
+    statuses = {item["name"]: (item["status"], item["reason"]) for item in report["assets"]}
+    assert statuses["tool-x86_64-unknown-linux-gnu.tar.gz"] == ("selected", None)
+    assert statuses["tool-aarch64-apple-darwin.tar.gz"] == ("excluded", "built for macos")
+    assert statuses["tool-x86_64-unknown-linux-gnu.tar.gz.sha256"] == ("excluded", "checksum or signature file")

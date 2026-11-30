@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import csv
+import re
+import sys
 from argparse import SUPPRESS, ArgumentParser, Namespace, RawDescriptionHelpFormatter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -13,9 +15,21 @@ from rich.markup import escape
 from rich.panel import Panel
 
 from .config import CONF
-from .remotes import CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, RemoteURLTarget, TagInfo
+from .platforms import SELECTION_HINT, Platform, resolve_platform
+from .remotes import (
+    AssetInfo,
+    AssetResolution,
+    CommitInfo,
+    DownloadInfo,
+    Github,
+    ReleaseInfo,
+    Remote,
+    RemoteURLTarget,
+    TagInfo,
+)
 from .utils import (
     AppListInfo,
+    DownloadInstallInfo,
     EnsurePathInfo,
     InstallInfo,
     ListItemInfo,
@@ -23,9 +37,13 @@ from .utils import (
     UpdateInfo,
     ensure_path,
     install,
+    install_from_url,
     list_apps,
+    resolve_install_url,
     uninstall,
 )
+
+_URL_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
 
 @dataclass(frozen=True)
@@ -73,11 +91,111 @@ def _print_releases(releases: Sequence[ReleaseInfo], *, yaml_output: bool) -> No
         print(f"{release.tag_name} {release.classification} {release.name or ''}".rstrip())
 
 
+def _print_selected(download: DownloadInfo) -> None:
+    selection = download.selection
+    if download.asset is not None and selection is not None and selection.os and selection.arch:
+        target = Platform(os=selection.os, arch=selection.arch, libc=selection.libc)
+        print(f"Selected {download.filename} for {target}")
+
+
 def _print_download(download: DownloadInfo, *, yaml_output: bool) -> None:
     if yaml_output:
         _print_yaml(download)
         return
+    _print_selected(download)
     print(f"Downloaded {download.filename} to {download.path}")
+
+
+def _download_summary(download: DownloadInfo) -> dict[str, Any]:
+    return {
+        "path": download.path,
+        "filename": download.filename,
+        "tag": download.tag_name,
+        "source": download.source,
+        "source_url": download.source_url,
+        "size": download.size,
+        "reused": download.reused,
+        "selection": download.selection,
+    }
+
+
+def _print_resolution(resolution: AssetResolution, *, yaml_output: bool) -> None:
+    report = resolution.report()
+    if yaml_output:
+        _print_yaml(report)
+        return
+    platform = report["platform"]
+    target = f" for {Platform(**platform)}" if platform is not None else ""
+    print(f"Release {report['release']}{target}")
+    for item in report["assets"]:
+        reason = f" ({item['reason']})" if item["reason"] else ""
+        print(f"  {item['status']:<9}  {item['name']}{reason}")
+    result = report["result"]
+    if result == "selected":
+        print(f"Result: selected {report['selected']}")
+    elif result == "exact":
+        print(f"Result: exact asset {report['selected']}")
+    elif result == "source_archive":
+        print(f"Result: source archive {report['source_url']}")
+    elif result == "ambiguous":
+        print(f"Result: ambiguous between {', '.join(report['candidates'])}. {SELECTION_HINT}")
+    else:
+        print(f"Result: no matching asset. {SELECTION_HINT}")
+
+
+def _print_download_install(info: DownloadInstallInfo, *, yaml_output: bool) -> None:
+    if yaml_output:
+        payload: dict[str, Any] = {"download": _download_summary(info.download)}
+        if info.update is not None:
+            payload["update"] = info.update
+        else:
+            payload["install"] = info.install
+        _print_yaml(payload)
+        return
+    download = info.download
+    _print_selected(download)
+    if download.reused:
+        print(f"Reusing downloaded {download.filename} at {download.path}")
+    else:
+        print(f"Downloaded {download.filename} to {download.path}")
+    if info.update is not None:
+        _print_update(info.update, yaml_output=False)
+    elif info.install is not None:
+        _print_install(info.install, yaml_output=False)
+
+
+def _prompt_asset(candidates: Sequence[AssetInfo]) -> AssetInfo:
+    print("Several release assets fit. Select one:")
+    for index, candidate in enumerate(candidates, 1):
+        print(f"{index}. {candidate.name}")
+    selection = input("Selection: ").strip()
+    try:
+        selected = int(selection)
+    except ValueError as exc:
+        raise ValueError(f"Invalid asset selection: {selection}") from exc
+    if selected < 1 or selected > len(candidates):
+        raise ValueError(f"Asset selection out of range: {selected}")
+    return candidates[selected - 1]
+
+
+def _asset_chooser() -> Callable[[Sequence[AssetInfo]], AssetInfo] | None:
+    return _prompt_asset if sys.stdin.isatty() else None
+
+
+def _is_url(value: str) -> bool:
+    return bool(_URL_PATTERN.match(value))
+
+
+def _selection_options(args: Namespace, *, include_dry_run: bool = False) -> list[str]:
+    options = [
+        ("--ext", args.ext),
+        ("--os", args.os),
+        ("--arch", args.arch),
+        ("--asset", args.asset),
+    ]
+    if include_dry_run:
+        options.append(("--dry-run", args.dry_run))
+    return [name for name, value in options if value]
 
 
 def _print_install(info: InstallInfo, *, yaml_output: bool) -> None:
@@ -262,14 +380,48 @@ def _download(args: Namespace) -> None:
     github, target = _github(args, "Download")
     tag = args.tag
     ext = args.ext
+    filename: str | None = None
+    source_archive = False
     if target is not None:
         if args.tag is not None:
             raise ValueError("--url cannot be used with --tag")
+        if target.kind == "commit":
+            raise ValueError(
+                "Commit URLs cannot be downloaded. Use a repository, release, tag, or release asset URL."
+            )
         tag = target.tag
-        ext = ext or target.ext
-    if ext is None:
-        raise ValueError("--ext is required unless --url includes a filename extension")
-    download = github.download_asset(tag, ext)
+        if target.kind in {"asset", "archive"}:
+            used = _selection_options(args)
+            if used:
+                raise ValueError(f"{', '.join(used)} cannot be used with a URL that names a file")
+            if target.kind == "asset":
+                filename = target.filename
+            else:
+                source_archive = True
+                ext = target.ext
+    names_file = filename is not None or source_archive
+    platform = None if names_file else resolve_platform(args.os, args.arch)
+    filters = tuple(args.asset or ())
+    if args.dry_run:
+        resolution = github.resolve_asset(
+            tag,
+            ext,
+            platform=platform,
+            filters=filters,
+            filename=filename,
+            source_archive=source_archive,
+        )
+        _print_resolution(resolution, yaml_output=args.yaml)
+        return
+    download = github.download_asset(
+        tag,
+        ext,
+        platform=platform,
+        filters=filters,
+        filename=filename,
+        source_archive=source_archive,
+        choose=_asset_chooser(),
+    )
     _print_download(download, yaml_output=args.yaml)
 
 
@@ -280,7 +432,80 @@ def _parse_link(value: str) -> tuple[str, str]:
     return name, executable
 
 
+def _links(args: Namespace) -> tuple[tuple[str, str], ...] | None:
+    return tuple(_parse_link(link) for link in args.link) if args.link is not None else None
+
+
+def _install_download(args: Namespace) -> None:
+    conflicts = [
+        name
+        for name, value in (
+            ("--untrusted", args.untrusted),
+            ("--owner", args.owner),
+            ("--repo", args.repo),
+            ("--tag", args.tag),
+            ("--new-tag", args.new_tag),
+        )
+        if value
+    ]
+    if conflicts:
+        raise ValueError(
+            f"-D/--download cannot be used with {', '.join(conflicts)}: "
+            "downloaded sources are trusted and the version comes from the URL"
+        )
+    if not _is_url(args.path):
+        raise ValueError(f"-D/--download requires a GitHub URL as PATH: {args.path}")
+    if args.id is not None and not args.update:
+        raise ValueError("--id can only be used with --update")
+    if args.name is not None and not args.pipx:
+        raise ValueError("--name can only be used with --pipx")
+
+    filters = tuple(args.asset or ())
+    if args.dry_run:
+        resolution = resolve_install_url(
+            args.path,
+            target_os=args.os,
+            arch=args.arch,
+            ext=args.ext,
+            filters=filters,
+            update=args.update,
+            install_id=args.id,
+        )
+        _print_resolution(resolution, yaml_output=args.yaml)
+        return
+    info = install_from_url(
+        args.path,
+        target_os=args.os,
+        arch=args.arch,
+        ext=args.ext,
+        filters=filters,
+        keep_source=args.keep_source,
+        links=_links(args),
+        no_links=args.no_links,
+        venv=args.venv,
+        pipx=args.pipx,
+        pipx_name=args.name,
+        update=args.update,
+        install_id=args.id,
+        choose=_asset_chooser(),
+    )
+    _print_download_install(info, yaml_output=args.yaml)
+
+
 def _install(args: Namespace) -> None:
+    if args.download:
+        _install_download(args)
+        return
+    if _is_url(args.path):
+        raise ValueError(
+            f"PATH is a URL: {args.path}. Add -D/--download to fetch and install it "
+            f"(gtr install -D {args.path}), or run gtr download first."
+        )
+    used = _selection_options(args, include_dry_run=True)
+    if used:
+        verb = "requires" if len(used) == 1 else "require"
+        raise ValueError(f"{', '.join(used)} {verb} -D/--download")
+
     has_context = args.owner is not None or args.repo is not None or args.tag is not None
     if args.update:
         if args.untrusted and (args.owner is None or args.repo is None or args.new_tag is None):
@@ -304,9 +529,7 @@ def _install(args: Namespace) -> None:
         owner=args.owner,
         repo=args.repo,
         tag=args.tag,
-        links=tuple(_parse_link(link) for link in args.link)
-        if args.link is not None
-        else None,
+        links=_links(args),
         no_links=args.no_links,
         venv=args.venv,
         pipx=args.pipx,
@@ -353,6 +576,29 @@ def _add_repo_args(parser: ArgumentParser) -> None:
     parser.add_argument("--owner", help="GitHub owner; required with --repo unless --url is used")
     parser.add_argument("--repo", help="GitHub repository name; required with --owner unless --url is used")
     parser.add_argument("--url", help="GitHub URL supplying repository and optional tag; replaces explicit selectors")
+
+
+def _add_selection_args(parser: ArgumentParser, *, scope: str) -> None:
+    parser.add_argument(
+        "--ext",
+        help=f"asset kind, e.g. .tar.gz, .zip, .AppImage, or .whl; narrows platform selection{scope}",
+    )
+    parser.add_argument("--os", help=f"target OS instead of this machine: linux, windows, or macos{scope}")
+    parser.add_argument(
+        "--arch",
+        help=f"target architecture instead of this machine: x86_64, arm64, x86, or armv7{scope}",
+    )
+    parser.add_argument(
+        "--asset",
+        action="append",
+        metavar="SUBSTR",
+        help=f"keep assets whose name contains SUBSTR; ^SUBSTR excludes; repeatable, case-insensitive{scope}",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=f"show the platform, every asset, and the selection without downloading{scope}",
+    )
 
 
 def _parser() -> ArgumentParser:
@@ -445,33 +691,55 @@ def _parser() -> ArgumentParser:
 
     download = subparsers.add_parser(
         "download", help="Download a release asset or source archive",
-        description="Download by format into APP_DIR/owner/repo/tag/filename. "
-        "Existing destinations and multiple matching assets cause an error. "
-        "URL filenames select a format, not an exact asset name.",
-        epilog="Example (replace OWNER/REPO): gtr download --owner OWNER --repo REPO --ext .whl. "
-        "Source-archive fallback is available only for archive formats.",
+        description=(
+            "Download into APP_DIR/owner/repo/tag/filename. gtr picks the release asset\n"
+            "for this machine (OS, architecture, Linux libc); --ext, --os, --arch, and\n"
+            "--asset narrow or override that choice. Ties prompt on an interactive\n"
+            "terminal and fail otherwise. Release asset URLs download that exact file;\n"
+            "archive URLs download the source archive. Existing destinations cause an error."
+        ),
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples (replace OWNER/REPO):\n"
+            "  gtr download --url https://github.com/OWNER/REPO\n"
+            "  gtr download --url https://github.com/OWNER/REPO --os macos --arch arm64\n"
+            "  gtr download --dry-run --url https://github.com/OWNER/REPO/releases/tag/v1.0.0\n"
+            "  gtr download --owner OWNER --repo REPO --ext .whl\n\n"
+            "Without a matching release asset, archive formats fall back to the source archive."
+        ),
     )
     download.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     _add_repo_args(download)
     download.add_argument("--tag", help="exact release tag (default: latest release); replaced by --url")
-    download.add_argument("--ext", help="asset format, e.g. .tar.gz, .zip, or .whl; required unless inferred from --url")
+    _add_selection_args(download, scope="")
     download.set_defaults(func=_download)
 
     install_parser = subparsers.add_parser(
         "install", help="Install a local asset, or update an existing app",
         description=(
             "Install from APP_DIR/owner/repo/tag/filename, or use --untrusted with explicit\n"
-            "context for other local sources. Archives are extracted; installer-like Windows\n"
-            "files execute. Successful installs normally remove disposable sources unless\n"
-            "--keep-source is set."
+            "context for other local sources. With -D, PATH is a GitHub URL: gtr downloads\n"
+            "the asset for this machine into APP_DIR first, then installs it. Archives are\n"
+            "extracted; installer-like Windows files execute. Successful installs normally\n"
+            "remove disposable sources unless --keep-source is set."
         ),
         formatter_class=RawDescriptionHelpFormatter,
         epilog=(
             "Examples (replace paths and repository metadata):\n"
+            "  gtr install -D https://github.com/OWNER/REPO\n"
+            "  gtr install -D https://github.com/OWNER/REPO/releases/tag/v1.0.0 --asset musl\n"
+            "  gtr install -D --dry-run https://github.com/OWNER/REPO\n"
+            "  gtr install --update -D https://github.com/OWNER/REPO\n"
             "  gtr install --no-links ~/Apps/OWNER/REPO/v1.0.0/app.zip\n"
             "  gtr install --untrusted --owner OWNER --repo REPO --tag v1.0.0 ./app.AppImage\n"
             "  gtr install --pipx ~/Apps/OWNER/REPO/v1.0.0/app.whl\n"
             "  gtr install --update --tag v1.0.0 ~/Apps/OWNER/REPO/v2.0.0/app.zip\n\n"
+            "-D accepts repository, /releases/latest, /releases/tag/TAG, /tree/TAG,\n"
+            "/releases/download/TAG/FILE (exact file), and /archive/refs/tags/TAG.ext URLs.\n"
+            "An already downloaded file of the expected size is reused; if the install\n"
+            "fails, the downloaded file is kept and the error shows how to retry.\n"
+            "--update -D checks the target tag before downloading and reuses the previous\n"
+            "install's selection options unless new ones are given.\n\n"
             "Without link flags, new installs prompt for executables only on interactive stdin;\n"
             "non-interactive installs skip links. Explicit links also create user-menu shortcuts.\n"
             "Updates reuse old links where possible and uninstall the old record first;\n"
@@ -480,6 +748,13 @@ def _parser() -> ArgumentParser:
         ),
     )
     install_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
+    install_parser.add_argument(
+        "-D",
+        "--download",
+        action="store_true",
+        help="treat PATH as a GitHub URL and download it into APP_DIR before installing",
+    )
+    _add_selection_args(install_parser, scope="; requires -D")
     install_parser.add_argument("-k", "--keep-source", action="store_true", help="keep sources; with --update also keep the old destination")
     install_parser.add_argument("-u", "--untrusted", action="store_true", help="allow sources outside the downloaded layout; requires explicit context (not a sandbox)")
     install_parser.add_argument("-o", "--owner", help="repository owner; required with --untrusted")
@@ -494,7 +769,11 @@ def _parser() -> ArgumentParser:
     link_group = install_parser.add_mutually_exclusive_group()
     link_group.add_argument("-l", "--link", action="append", metavar="NAME:PATH", help="name a launcher for an installed executable; repeatable, skips auto-detection")
     link_group.add_argument("--no-links", action="store_true", help="skip command links and user-menu shortcuts")
-    install_parser.add_argument("path", metavar="PATH", help="local asset path, not a URL; default: APP_DIR/owner/repo/tag/filename")
+    install_parser.add_argument(
+        "path",
+        metavar="PATH",
+        help="local asset path under APP_DIR/owner/repo/tag/filename, or a GitHub URL with -D",
+    )
     install_parser.set_defaults(func=_install)
 
     uninstall_parser = subparsers.add_parser(

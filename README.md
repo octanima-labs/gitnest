@@ -25,7 +25,7 @@ Remotes:
 ### Library usage
 
 ```python
-from gtr import Github, Remote, ensure_path, install, list_apps, update
+from gtr import Github, Platform, Remote, ensure_path, install, install_from_url, list_apps, update
 
 
 my_repo = Github(owner='owner', repo='repo')
@@ -34,9 +34,12 @@ remote = Remote.parse_url(url) # Deduce provider, owner, and repo.
 
 my_repo.list_releases()
 my_repo.list_tags()
-download = my_repo.download_asset(tag=None, ext='.tar.gz')
+download = my_repo.download_asset()  # latest release, asset for this machine
+download = my_repo.download_asset(tag='v1.0.0', ext='.tar.gz', filters=['musl'])
+download = my_repo.download_asset(platform=Platform('macos', 'arm64'))
 install(download)
 update(download)
+install_from_url('https://github.com/owner/repo')  # download + install in one step
 list_apps()
 ensure_path()
 ```
@@ -83,8 +86,10 @@ gtr release latest --url URL
 gtr release get --owner OWNER --repo REPO TAG
 gtr release get --url URL
 
-gtr download --owner OWNER --repo REPO --ext .tar.gz [--tag TAG]
-gtr download --url URL [--ext .tar.gz]
+gtr download --owner OWNER --repo REPO [--tag TAG] [SELECTION]
+gtr download --url URL [SELECTION]
+gtr install -D|--download [SELECTION] [-k|--keep-source] [-l|--link NAME:PATH ... | --no-links] URL
+gtr install --update -D|--download [SELECTION] [--id ID] URL
 gtr install [-k|--keep-source] [-l|--link NAME:PATH ... | --no-links] PATH
 gtr install -u|--untrusted -o|--owner OWNER -r|--repo REPO -t|--tag TAG \
   [-l|--link NAME:PATH ... | --no-links] PATH
@@ -99,6 +104,7 @@ gtr list [-i|--installed]
 gtr ensurepath
 gtr config
 
+SELECTION: [--ext EXT] [--os OS] [--arch ARCH] [--asset SUBSTR ...] [--dry-run]
 ```
 
 Use `--yaml` for structured output. For nested `tag` and `release` commands,
@@ -112,7 +118,6 @@ gtr list --installed --yaml
 
 `--yaml` also works before the top-level command (`gtr --yaml list`).
 `track --output PATH` writes CSV **and** prints results; an existing CSV is overwritten.
-Download URLs select by format, not exact asset filename; multiple matching assets cause an error.
 
 ### Errors and exit codes
 
@@ -129,7 +134,42 @@ Library calls still raise their original exceptions.
 
 Downloads are saved under `APP_DIR/{owner}/{repo}/{tag}/{filename}`. If a tag contains `/`, only the directory name replaces `/` with `-`; API lookups still use the exact tag.
 
-GitHub URL context is supported for `track`, `tag`, `release`, and `download`. `--url` is mutually exclusive with explicit `--owner`, `--repo`, and tag selectors. Direct asset/archive URLs infer `--ext` from the filename; release or tag URLs still need `--ext` for downloads. Supported canonical URL forms include `/commit/SHA`, `/releases/tag/TAG`, `/releases/latest`, `/releases/download/TAG/FILE`, `/archive/refs/tags/TAG.ext`, and `/tree/TAG`.
+GitHub URL context is supported for `track`, `tag`, `release`, and `download`. `--url` is mutually exclusive with explicit `--owner`, `--repo`, and tag selectors. Supported canonical URL forms include `/commit/SHA`, `/releases/tag/TAG`, `/releases/latest`, `/releases/download/TAG/FILE`, `/archive/refs/tags/TAG.ext`, and `/tree/TAG`. A release asset URL (`/releases/download/TAG/FILE`) downloads exactly that file; an archive URL downloads the source archive. Neither accepts selection options.
+
+#### Choosing the asset for your machine
+
+For repository, release, and tag targets, `gtr download` and `gtr install -D` pick the release asset that fits this machine:
+
+1. Checksum, signature, certificate, SBOM, and attestation files are ignored.
+2. Only kinds gtr can install on the target OS are considered (Linux: AppImage, `.tar`, `.tar.gz`, `.tgz`, `.zip`, `.whl`; Windows: `.zip`, `.exe`, `.msi`, `.whl`; macOS: `.tar`, `.tar.gz`, `.tgz`, `.zip`, `.whl`). `--ext EXT` restricts this to one kind.
+3. `--asset SUBSTR` keeps assets whose name contains `SUBSTR`; `--asset ^SUBSTR` excludes them. The option is repeatable and case-insensitive.
+4. Assets are matched on whole name tokens for the OS (`linux`, `windows`/`win`/`msvc`, `macos`/`darwin`/`apple`), the architecture (`x86_64`/`amd64`/`x64`, `arm64`/`aarch64`, `x86`/`i686`, `armv7`/`armhf`), and, on Linux, the libc (`gnu`, `musl`). Wheels are matched by their Python compatibility tags.
+5. Fallbacks: Linux glibc accepts musl builds; macOS arm64 accepts universal, then x86_64 (Rosetta) builds; Windows arm64 accepts x64 builds; 64-bit x86 hosts accept 32-bit x86 builds only when no 64-bit build fits. Assets that name no OS are used only when no OS-specific asset fits.
+
+The platform is detected from the machine, including Apple silicon under Rosetta and Windows ARM64 running x64 Python. Override it with `--os linux|windows|macos` and `--arch x86_64|arm64|x86|armv7` (aliases such as `darwin`, `amd64`, and `aarch64` are accepted).
+
+If several assets still fit, gtr asks you to choose on an interactive terminal and otherwise fails with the candidate list. If none fit, it lists every asset with the reason it was excluded, including formats gtr cannot install yet such as `.tar.xz`, `.tar.zst`, `.deb`, or `.dmg`. When `--ext` is an archive format and the release has no asset of that kind, gtr downloads the repository source archive instead. `--dry-run` prints the detected platform, every asset with its status, and the result without downloading; add `--yaml` for the same report as data.
+
+#### One-step install
+
+`gtr install -D URL` downloads into `APP_DIR/{owner}/{repo}/{tag}/{filename}` and then installs that trusted file, with the same behavior and options as `gtr install PATH`:
+
+```sh
+gtr install -D https://github.com/OWNER/REPO                       # latest release
+gtr install -D https://github.com/OWNER/REPO/releases/tag/v1.2.0   # specific version
+gtr install -D --asset musl https://github.com/OWNER/REPO
+gtr install -D --pipx --ext .whl https://github.com/OWNER/REPO
+gtr install -D --dry-run https://github.com/OWNER/REPO
+gtr install --update -D https://github.com/OWNER/REPO              # upgrade to latest
+```
+
+`-D` cannot be combined with `--untrusted`, `--owner`, `--repo`, `--tag`, or `--new-tag`: the version comes from the URL. Selection options and `--dry-run` require `-D`. Passing a URL without `-D` fails with a hint. Commit URLs are rejected. "Latest" means GitHub's latest published release; repositories without releases fail with a message suggesting a tag URL.
+
+An already downloaded file is reused when its size matches the release asset; a size mismatch fails and names the file. If the install fails after the download, the file is kept and the error shows the `gtr install PATH` command to retry.
+
+`--update -D` resolves the target release first and fails without downloading when that tag is already installed. It reuses the OS, architecture, libc, extension, and `--asset` filters recorded by the previous `-D` install unless you pass new selection options, which replace the recorded set. Install records created by `-D` store these selection inputs and the source URL; they appear in `gtr list --installed --yaml`.
+
+> **Breaking changes:** `gtr download --ext` is now optional and narrows platform selection, so releases with several assets of the same kind no longer fail when one fits this machine. Release asset URLs now download that exact file instead of any asset with the same extension.
 
 By default, `gtr install` only accepts paths inside that downloaded layout. Archives are extracted into the same `APP_DIR/{owner}/{repo}/{tag}` directory as the downloaded asset, and AppImage files are marked executable in place.
 
@@ -153,7 +193,8 @@ Use `gtr ensurepath` or `gtr.ensure_path()` to ensure `APP_DIR/bin` is available
 
 ### Installation safety
 
-`gtr install` accepts local paths, not URLs. Download first, then install the saved path.
+`gtr install` accepts local paths; with `-D` it downloads a GitHub URL into `APP_DIR` first.
+Check what `-D` would pick with `--dry-run`, especially on Windows, where installer-like assets execute.
 `--untrusted` permits sources outside the downloaded layout; it is not a sandbox.
 Only install assets you trust: Windows installer-like assets execute programs.
 Updates uninstall the old record before installing the replacement and have no automatic rollback.
