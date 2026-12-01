@@ -34,6 +34,7 @@ def _conf(**values: object) -> _Conf:
 @pytest.fixture(autouse=True)
 def _linux_host(monkeypatch) -> None:
     monkeypatch.setattr(platforms, "detect_platform", lambda: Platform("linux", "x86_64", "gnu"))
+    monkeypatch.setattr(remotes, "host_package_kinds", lambda: frozenset())
 
 
 def setup_function() -> None:

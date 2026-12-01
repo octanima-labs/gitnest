@@ -98,7 +98,8 @@ gtr install --pipx [--name NAME] PATH
 gtr install --update [-k|--keep-source] [--tag OLD_TAG] [--id ID] PATH
 gtr install --update --untrusted --owner OWNER --repo REPO --new-tag NEW_TAG \
   [--tag OLD_TAG] [--id ID] PATH
-gtr uninstall [-k|--keep-source] [--tag TAG] [--id ID] NAME
+gtr install --confirm [-k|--keep-source] PACKAGE.deb|PACKAGE.rpm
+gtr uninstall [-k|--keep-source] [--tag TAG] [--id ID] [--confirm] NAME
 gtr list [-i|--installed]
 
 gtr ensurepath
@@ -171,6 +172,24 @@ An already downloaded file is reused when its size matches the release asset; a 
 
 `--update -D` resolves the target release first and fails without downloading when that tag is already installed. It reuses the OS, architecture, libc, extension, and `--asset` filters recorded by the previous `-D` install unless you pass new selection options, which replace the recorded set. It also keeps the kind of the installed file (for example an AppImage stays an AppImage), even if your preferences changed since; pass `--ext` to switch kinds. If the new release no longer has that kind, the update fails before downloading. Install records created by `-D` store these selection inputs and the source URL; they appear in `gtr list --installed --yaml`.
 
+#### System packages (.deb and .rpm)
+
+gtr never installs or removes system packages and never runs `sudo`. Instead it downloads the package and prints one copy-paste command that pairs the package manager with a gtr confirmation, so gtr keeps tracking the app:
+
+```sh
+$ gtr install -D --ext .deb https://github.com/OWNER/REPO
+Downloaded app_1.2.0_amd64.deb to /home/me/Apps/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb
+gtr does not install system packages. Run:
+  sudo apt install /home/me/Apps/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb && gtr install --confirm /home/me/Apps/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb
+```
+
+- `.deb`/`.rpm` assets are chosen only when you ask for them, through `--ext` or `assets.linux.preferred_extensions`. Preferences and `install -D` use them only when this machine's distribution supports them: Debian/Ubuntu family with `apt` for `.deb`, Fedora/RHEL family with `dnf` or SUSE family with `zypper` for `.rpm` (read from `ID`/`ID_LIKE` in `/etc/os-release`, with the package tools on `PATH`). `gtr download --ext .deb` works anywhere, for example to fetch a package for another machine.
+- `install -D` exits `0` after printing the command and writes no install record. A local `gtr install ./app.deb` exits `1` with the same command.
+- `gtr install --confirm PATH` reads the package name and version from the file (`dpkg-deb` or `rpm`), checks the system package database (`dpkg-query` or `rpm`), and only then records a `system_package` install. It fails if the package is missing or installed at another version. Confirming a newer version replaces the older record of the same package, and the package file is removed unless `--keep-source` is given.
+- `gtr uninstall NAME` for a system package prints `sudo apt remove PKG && gtr uninstall --confirm NAME --id ID`, exits `0`, and keeps the record; `gtr uninstall --confirm` checks the package is gone and then removes the record.
+- `gtr install --update -D URL` keeps the package kind, downloads the new package, and prints the install-and-confirm command; the old record stays until you confirm.
+- With `--yaml`, `install -D` output has `download` and `handoff` (`package_manager`, `command`, `confirm_command`), and `gtr list --installed --yaml` shows `package_name`, `package_version`, and `package_manager`.
+
 > **Breaking changes:** `gtr download --ext` is now optional and narrows platform selection, so releases with several assets of the same kind no longer fail when one fits this machine. Release asset URLs now download that exact file instead of any asset with the same extension.
 
 By default, `gtr install` only accepts paths inside that downloaded layout. Archives are extracted into the same `APP_DIR/{owner}/{repo}/{tag}` directory as the downloaded asset, and AppImage files are marked executable in place.
@@ -199,6 +218,8 @@ Use `gtr ensurepath` or `gtr.ensure_path()` to ensure `APP_DIR/bin` is available
 Check what `-D` would pick with `--dry-run`, especially on Windows, where installer-like assets execute.
 `--untrusted` permits sources outside the downloaded layout; it is not a sandbox.
 Only install assets you trust: Windows installer-like assets execute programs.
+gtr never runs `sudo`; `.deb`/`.rpm` installs happen only when you run the printed package manager command,
+and package installation scripts then run as root.
 Updates uninstall the old record before installing the replacement and have no automatic rollback.
 Uninstall normally removes the entire recorded repo/tag directory; `--keep-source`
 preserves destination files but still removes launchers, metadata, and pipx apps.
@@ -250,7 +271,7 @@ assets:
 
 `assets.<os>` holds per-OS preferences for platform-based asset selection (`linux`, `windows`, or `macos`; the target OS chooses the list, so `--os windows` uses the Windows one):
 
-- `preferred_extensions`: asset kinds tried in order, as if each were `--ext`. The first kind that fits this machine wins; when none fits, selection works as without preferences. Kinds not installable on that OS (such as `.exe` under `linux`) are ignored and shown by `--dry-run`.
+- `preferred_extensions`: asset kinds tried in order, as if each were `--ext`. The first kind that fits this machine wins; when none fits, selection works as without preferences. Kinds not installable on that OS (such as `.exe` under `linux`) are ignored and shown by `--dry-run`. Under `linux`, `.deb` and `.rpm` entries are allowed and are skipped (with a `--dry-run` note) unless this machine's distribution supports them; see [System packages](#system-packages-deb-and-rpm).
 - `preferred_variants`: words that only break ties, matched against whole words in asset names. The default `windows.preferred_variants: [msvc]` picks the MSVC build when a release ships both `gnu` and `msvc` Windows builds.
 
 ```yaml

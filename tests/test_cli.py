@@ -19,6 +19,7 @@ from gtr.utils import AppListInfo, ListItemInfo, OwnerListInfo, RepoListInfo, Ta
 @pytest.fixture(autouse=True)
 def _linux_host(monkeypatch) -> None:
     monkeypatch.setattr(platforms, "detect_platform", lambda: Platform("linux", "x86_64", "gnu"))
+    monkeypatch.setattr("gtr.remotes.host_package_kinds", lambda: frozenset())
 
 
 def test_repository_url_reports_commit_url_guidance_without_traceback(monkeypatch, tmp_path) -> None:
@@ -1092,6 +1093,7 @@ def test_uninstall_command_prints_yaml(monkeypatch, capsys, tmp_path) -> None:
         "pipx_exit_code": 0,
         "metadata_removed": True,
         "notes": [],
+        "handoff_command": None,
     }
 
 
@@ -1184,6 +1186,9 @@ def test_list_command_prints_grouped_yaml(monkeypatch, capsys, tmp_path) -> None
                                         ),
                                         "content_counts": None,
                                         "selection": None,
+                                        "package_name": None,
+                                        "package_version": None,
+                                        "package_manager": None,
                                     }
                                 ],
                             }
@@ -1451,3 +1456,155 @@ def test_download_dry_run_names_deciding_and_ignored_preferences(monkeypatch, ca
     assert "Ignored on linux: .exe" in out
     assert "  excluded   nvim-linux64.tar.gz (not the preferred .appimage kind)" in out
     assert "Result: selected nvim.appimage" in out
+
+
+# --- system package handoff ---------------------------------------------------
+
+
+def _handoff_info(tmp_path: Path) -> DownloadInstallInfo:
+    from gtr.utils import HandoffInfo
+
+    info = _download_install_info(tmp_path)
+    path = tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.2.0" / "app_1.2.0_amd64.deb"
+    download = DownloadInfo(
+        path=path, source_url="https://example.test/app.deb", filename=path.name, tag_name="v1.2.0",
+        source="asset", size=3, release=info.download.release, asset=None,
+    )
+    handoff = HandoffInfo(
+        package_manager="apt",
+        command=f"sudo apt install {path} && gtr install --confirm {path}",
+        confirm_command=f"gtr install --confirm {path}",
+    )
+    return DownloadInstallInfo(download=download, handoff=handoff)
+
+
+def test_install_download_prints_package_handoff(monkeypatch, capsys, tmp_path) -> None:
+    info = _handoff_info(tmp_path)
+    monkeypatch.setattr(cli, "install_from_url", lambda url, **kwargs: info)
+
+    cli.main(["install", "-D", "--ext", ".deb", "https://github.com/apple/swift-protobuf"])
+
+    path = info.download.path
+    assert capsys.readouterr().out == (
+        f"Downloaded {path.name} to {path}\n"
+        "gtr does not install system packages. Run:\n"
+        f"  sudo apt install {path} && gtr install --confirm {path}\n"
+    )
+
+
+def test_install_download_handoff_yaml(monkeypatch, capsys, tmp_path) -> None:
+    info = _handoff_info(tmp_path)
+    monkeypatch.setattr(cli, "install_from_url", lambda url, **kwargs: info)
+
+    cli.main(["install", "--yaml", "-D", "https://github.com/apple/swift-protobuf"])
+
+    payload = yaml.safe_load(capsys.readouterr().out)
+    assert set(payload) == {"download", "handoff"}
+    assert payload["handoff"] == {
+        "package_manager": "apt",
+        "command": info.handoff.command,
+        "confirm_command": info.handoff.confirm_command,
+    }
+
+
+def test_local_deb_install_exits_1_with_command(monkeypatch, capsys, tmp_path) -> None:
+    from gtr import syspkg, utils
+
+    class _Conf:
+        def get(self, key):
+            return tmp_path / "apps" if key == "APP_DIR" else None
+
+    monkeypatch.setattr(utils, "CONF", _Conf())
+    monkeypatch.setattr(syspkg, "detect_linux_family", lambda: "debian")
+    path = tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.2.0" / "app_1.2.0_amd64.deb"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"deb")
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["install", str(path)])
+
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "gtr does not install system packages" in err
+    assert f"sudo apt install {path} && gtr install --confirm {path}" in err
+
+
+def test_install_confirm_prints_result(monkeypatch, capsys, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_confirm(path: str, **kwargs: object) -> InstallInfo:
+        called.update({"path": path, **kwargs})
+        return InstallInfo(
+            source_path=Path(path), destination=tmp_path / "dest", extracted_paths=(), kind="system_package",
+            source_removed=True, package_name="app", package_version="1.2.0", package_manager="apt",
+        )
+
+    monkeypatch.setattr(cli, "confirm_system_package", fake_confirm)
+
+    cli.main(["install", "--confirm", "--keep-source", "app_1.2.0_amd64.deb"])
+
+    assert called == {
+        "path": "app_1.2.0_amd64.deb", "keep_source": True, "untrusted": False, "owner": None, "repo": None, "tag": None,
+    }
+    assert capsys.readouterr().out == (
+        f"Confirmed apt package app 1.2.0 into {tmp_path / 'dest'} source_removed=True\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["--confirm", "-D", "https://github.com/o/r"], "--confirm cannot be used with -D/--download"),
+        (["--confirm", "--pipx", "app.deb"], "--confirm cannot be used with --pipx"),
+        (["--confirm", "--asset", "x", "app.deb"], "--confirm cannot be used with --asset"),
+        (["--confirm", "--owner", "o", "app.deb"], "can only be used with --untrusted"),
+    ],
+)
+def test_install_confirm_conflicts(argv, message, capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["install", *argv])
+    assert exc.value.code == 1
+    assert message in capsys.readouterr().err
+
+
+def test_uninstall_system_package_prints_handoff_and_exits_0(monkeypatch, capsys, tmp_path) -> None:
+    command = "sudo apt remove app && gtr uninstall --confirm apple/swift-protobuf --id x"
+    info = UninstallInfo(
+        name="apple/swift-protobuf", owner="apple", repo="swift-protobuf", tag="v1.2.0", install_id="x",
+        destination=tmp_path, handoff_command=command,
+    )
+    monkeypatch.setattr(cli, "uninstall", lambda name, **kwargs: info)
+
+    cli.main(["uninstall", "apple/swift-protobuf"])
+
+    assert capsys.readouterr().out == f"gtr does not remove system packages. Run:\n  {command}\n"
+
+
+def test_uninstall_confirm_passes_flag(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_uninstall(name: str, **kwargs: object) -> UninstallInfo:
+        called.update(kwargs)
+        return UninstallInfo(
+            name=name, owner="apple", repo="swift-protobuf", tag="v1.2.0", install_id="x", destination=tmp_path,
+            metadata_removed=True,
+        )
+
+    monkeypatch.setattr(cli, "uninstall", fake_uninstall)
+
+    cli.main(["uninstall", "--confirm", "--id", "x", "apple/swift-protobuf"])
+
+    assert called["confirm"] is True
+    assert called["install_id"] == "x"
+
+
+def test_help_describes_system_package_handoff(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["install", "--help"])
+    install_help = " ".join(capsys.readouterr().out.split())
+    assert "--confirm" in install_help
+    assert "gtr install -D --ext .deb https://github.com/OWNER/REPO" in install_help
+    assert "never runs sudo" in install_help
+    with pytest.raises(SystemExit):
+        cli.main(["uninstall", "--help"])
+    assert "--confirm" in capsys.readouterr().out

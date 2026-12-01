@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import platform as _platform
 import re
+import shutil
 import subprocess
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -393,7 +394,7 @@ class SelectionResult(Generic[A]):
     ``kind_matched`` is false when no asset had the requested or an installable kind.
     ``preference`` and ``variant`` name the configured entries that decided the
     selection; ``ignored_preferences`` lists extension entries not selectable on
-    the target OS.
+    the target OS; ``preference_notes`` explains skipped system package entries.
     """
 
     platform: Platform
@@ -405,6 +406,7 @@ class SelectionResult(Generic[A]):
     preference: str | None = None
     variant: str | None = None
     ignored_preferences: tuple[str, ...] = ()
+    preference_notes: tuple[str, ...] = ()
 
     @property
     def selected(self) -> A | None:
@@ -503,6 +505,83 @@ def _linux_libc() -> str:
     if any(Path("/lib").glob("ld-musl-*")):
         return LIBC_MUSL
     return LIBC_GNU
+
+
+FAMILY_DEBIAN = "debian"
+FAMILY_FEDORA = "fedora"
+FAMILY_SUSE = "suse"
+SYSTEM_PACKAGE_KINDS = (".deb", ".rpm")
+_FAMILY_IDS = {
+    "debian": FAMILY_DEBIAN,
+    "ubuntu": FAMILY_DEBIAN,
+    "fedora": FAMILY_FEDORA,
+    "rhel": FAMILY_FEDORA,
+    "centos": FAMILY_FEDORA,
+    "suse": FAMILY_SUSE,
+    "opensuse": FAMILY_SUSE,
+    "sles": FAMILY_SUSE,
+}
+_FAMILY_TOOLS = {
+    FAMILY_DEBIAN: ("dpkg-deb", "dpkg-query", "apt"),
+    FAMILY_FEDORA: ("rpm", "dnf"),
+    FAMILY_SUSE: ("rpm", "zypper"),
+}
+FAMILY_PACKAGE_KIND = {FAMILY_DEBIAN: ".deb", FAMILY_FEDORA: ".rpm", FAMILY_SUSE: ".rpm"}
+PACKAGE_KIND_REQUIREMENT = {
+    ".deb": "a Debian-family system (apt)",
+    ".rpm": "a Fedora/RHEL-family (dnf) or SUSE-family (zypper) system",
+}
+
+
+def _os_release() -> dict[str, str]:
+    for candidate in (Path("/etc/os-release"), Path("/usr/lib/os-release")):
+        try:
+            text = candidate.read_text()
+        except OSError:
+            continue
+        values: dict[str, str] = {}
+        for line in text.splitlines():
+            key, separator, value = line.partition("=")
+            if separator and key.strip() and not key.lstrip().startswith("#"):
+                values[key.strip()] = value.strip().strip("'\"")
+        return values
+    return {}
+
+
+def _which(name: str) -> str | None:
+    return shutil.which(name)
+
+
+def detect_linux_family() -> str | None:
+    """Return ``debian``, ``fedora``, or ``suse`` for this Linux machine, or ``None``.
+
+    The family comes from ``ID`` and ``ID_LIKE`` in the OS release file and
+    counts only when its package tools are on ``PATH`` (``dpkg-deb``,
+    ``dpkg-query``, and ``apt``; or ``rpm`` with ``dnf`` or ``zypper``).
+    """
+    release = _os_release()
+    tokens = [release.get("ID", ""), *release.get("ID_LIKE", "").split()]
+    for token in tokens:
+        family = _FAMILY_IDS.get(token.lower())
+        if family is None:
+            continue
+        if all(_which(tool) for tool in _FAMILY_TOOLS[family]):
+            return family
+        return None
+    return None
+
+
+def host_package_kinds() -> frozenset[str]:
+    """Return the system package kinds (``.deb``/``.rpm``) this machine can hand off."""
+    if _system().lower() != "linux":
+        return frozenset()
+    family = detect_linux_family()
+    return frozenset({FAMILY_PACKAGE_KIND[family]}) if family else frozenset()
+
+
+def package_kind_requirement(kind: str) -> str:
+    """Explain which systems support a ``.deb`` or ``.rpm`` package kind."""
+    return f"{kind} packages need {PACKAGE_KIND_REQUIREMENT[kind]}"
 
 
 def _host_os() -> str:
@@ -789,6 +868,8 @@ def select_assets(
     filters: Sequence[str] = (),
     check_interpreter: bool = False,
     preferences: AssetPreferences | None = None,
+    package_kinds: frozenset[str] | None = None,
+    check_explicit_packages: bool = False,
 ) -> SelectionResult[A]:
     """Choose the release assets that fit ``target``.
 
@@ -805,23 +886,43 @@ def select_assets(
     stages run without ``ext``. ``preferences.variants`` then narrow remaining
     ties to names containing the word as a whole token.
 
+    System package kinds (``.deb``/``.rpm``) are never chosen implicitly; only an
+    explicit ``ext`` or a preference entry selects them, on Linux targets. When
+    ``package_kinds`` is given, preference entries outside it are skipped with a
+    note, and with ``check_explicit_packages`` an explicit ``ext`` outside it
+    matches nothing.
+
     :returns: a :class:`SelectionResult`; a single candidate is the selection.
     """
     normalized_ext = normalize_ext(ext) if ext else None
     asset_filters = _validate_filters(filters)
     traits = [_asset_traits(asset.name) for asset in assets]
 
-    def run(run_ext: str | None) -> tuple[list[int], dict[int, str], bool]:
-        return _run_pipeline(assets, traits, target, run_ext, asset_filters, check_interpreter)
+    def run(run_ext: str | None, blocked: str | None = None) -> tuple[list[int], dict[int, str], bool]:
+        return _run_pipeline(assets, traits, target, run_ext, asset_filters, check_interpreter, blocked)
+
+    explicit_block: str | None = None
+    if (
+        check_explicit_packages
+        and normalized_ext in SYSTEM_PACKAGE_KINDS
+        and (package_kinds is None or normalized_ext not in package_kinds)
+    ):
+        explicit_block = package_kind_requirement(normalized_ext)
 
     preference: str | None = None
     ignored: tuple[str, ...] = ()
+    notes: list[str] = []
     outcome: tuple[list[int], dict[int, str], bool] | None = None
     if normalized_ext is None and preferences is not None and preferences.extensions:
         selectable = INSTALLABLE_KINDS.get(target.os, ())
+        if target.os == OS_LINUX:
+            selectable = (*selectable, *SYSTEM_PACKAGE_KINDS)
         ignored = tuple(entry for entry in preferences.extensions if entry not in selectable)
         for entry in preferences.extensions:
             if entry in ignored:
+                continue
+            if entry in SYSTEM_PACKAGE_KINDS and package_kinds is not None and entry not in package_kinds:
+                notes.append(f"{entry} skipped: {package_kind_requirement(entry)}")
                 continue
             pool, reasons, kind_matched = run(entry)
             if pool:
@@ -831,7 +932,7 @@ def select_assets(
                 preference = entry
                 outcome = (pool, reasons, kind_matched)
                 break
-    pool, reasons, kind_matched = outcome or run(normalized_ext)
+    pool, reasons, kind_matched = outcome or run(normalized_ext, explicit_block)
 
     variant: str | None = None
     if preferences is not None and len(pool) > 1:
@@ -861,6 +962,7 @@ def select_assets(
         preference=preference,
         variant=variant,
         ignored_preferences=ignored,
+        preference_notes=tuple(notes),
     )
 
 
@@ -871,6 +973,7 @@ def _run_pipeline(
     normalized_ext: str | None,
     asset_filters: tuple[str, ...],
     check_interpreter: bool,
+    blocked_kind_reason: str | None = None,
 ) -> tuple[list[int], dict[int, str], bool]:
     reasons: dict[int, str] = {}
     pool = list(range(len(assets)))
@@ -885,10 +988,12 @@ def _run_pipeline(
     pool = keep([i for i in pool if not is_sidecar(assets[i].name)], lambda i: "checksum or signature file")
 
     if normalized_ext is not None:
-        pool = keep(
-            [i for i in pool if _matches_ext(assets[i], normalized_ext)],
-            lambda i: f"not a {normalized_ext} asset",
-        )
+        matching = [i for i in pool if _matches_ext(assets[i], normalized_ext)]
+        if blocked_kind_reason is not None and matching:
+            blocked = set(matching)
+            keep([], lambda i: blocked_kind_reason if i in blocked else f"not a {normalized_ext} asset")
+            return [], reasons, True
+        pool = keep(matching, lambda i: f"not a {normalized_ext} asset")
     else:
         installable = INSTALLABLE_KINDS.get(target.os, ())
         pool = keep(

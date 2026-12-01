@@ -15,6 +15,7 @@ from .platforms import (
     Platform,
     SelectionInputs,
     SelectionResult,
+    host_package_kinds,
     is_host_platform,
     normalize_ext,
     pick_asset,
@@ -192,6 +193,7 @@ class AssetResolution:
             "preference": self.selection.preference if self.selection is not None else None,
             "variant": self.selection.variant if self.selection is not None else None,
             "ignored_preferences": list(self.selection.ignored_preferences) if self.selection is not None else [],
+            "preference_notes": list(self.selection.preference_notes) if self.selection is not None else [],
             "assets": assets,
         }
 
@@ -393,6 +395,7 @@ class Remote:
         source_archive: bool = False,
         release: ReleaseInfo | None = None,
         preferences: AssetPreferences | None = None,
+        install_packages: bool = False,
     ) -> AssetResolution:
         """Resolve what :meth:`download_asset` would fetch, without downloading.
 
@@ -413,6 +416,7 @@ class Remote:
         reuse: bool = False,
         release: ReleaseInfo | None = None,
         preferences: AssetPreferences | None = None,
+        install_packages: bool = False,
     ) -> DownloadInfo:
         """Download a release asset or source archive into ``APP_DIR/owner/repo/tag/filename``.
 
@@ -428,6 +432,10 @@ class Remote:
         :param preferences: asset preferences for platform selection; ``None`` loads the
             configured ``assets.<os>`` preferences for the target OS. Ignored for exact
             filenames and source archives.
+        :param install_packages: the download is for an install on this machine, so an
+            explicit ``.deb``/``.rpm`` ``ext`` must be supported by this machine's Linux
+            family. Preferred ``.deb``/``.rpm`` entries are always checked when the
+            target is this machine.
         """
         raise NotImplementedError
 
@@ -674,6 +682,7 @@ class Github(Remote):
         source_archive: bool = False,
         release: ReleaseInfo | None = None,
         preferences: AssetPreferences | None = None,
+        install_packages: bool = False,
     ) -> AssetResolution:
         owner, repo = self._repo_path()
         normalized_ext = normalize_ext(ext) if ext else None
@@ -697,13 +706,16 @@ class Github(Remote):
             )
 
         target = platform or resolve_platform()
+        is_host = is_host_platform(target)
         selection = select_assets(
             resolved_release.assets,
             target,
             ext=normalized_ext,
             filters=filters,
-            check_interpreter=is_host_platform(target),
+            check_interpreter=is_host,
             preferences=preferences if preferences is not None else load_preferences(target.os, CONF),
+            package_kinds=host_package_kinds() if is_host or install_packages else None,
+            check_explicit_packages=install_packages,
         )
         inputs = SelectionInputs(
             os=target.os,
@@ -731,6 +743,7 @@ class Github(Remote):
         reuse: bool = False,
         release: ReleaseInfo | None = None,
         preferences: AssetPreferences | None = None,
+        install_packages: bool = False,
     ) -> DownloadInfo:
         resolution = self.resolve_asset(
             tag,
@@ -741,6 +754,7 @@ class Github(Remote):
             source_archive=source_archive,
             release=release,
             preferences=preferences,
+            install_packages=install_packages,
         )
         if resolution.asset is None and resolution.source_url is not None:
             return self._download_to_app_dir(

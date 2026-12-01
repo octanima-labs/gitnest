@@ -480,3 +480,95 @@ def test_asset_preferences_normalize_values() -> None:
     prefs = AssetPreferences(extensions=("AppImage", ".TAR.GZ"), variants=(" MSVC ",))
     assert prefs.extensions == (".appimage", ".tar.gz")
     assert prefs.variants == ("msvc",)
+
+
+# --- system package kinds ---------------------------------------------------
+
+PACKAGES = ("app_1.2.0_amd64.deb", "app-1.2.0-1.x86_64.rpm", "app-1.2.0-x86_64.AppImage", "app_1.2.0_arm64.deb")
+DEB_FIRST = AssetPreferences(extensions=(".deb", ".AppImage"))
+
+
+@pytest.mark.parametrize(
+    ("release", "tools", "expected"),
+    [
+        ('ID=ubuntu\nID_LIKE=debian\n', {"dpkg-deb", "dpkg-query", "apt"}, "debian"),
+        ('ID=debian\n', {"dpkg-deb", "dpkg-query", "apt"}, "debian"),
+        ('ID="linuxmint"\nID_LIKE="ubuntu debian"\n', {"dpkg-deb", "dpkg-query", "apt"}, "debian"),
+        ('ID=fedora\n', {"rpm", "dnf"}, "fedora"),
+        ('ID="rocky"\nID_LIKE="rhel centos fedora"\n', {"rpm", "dnf"}, "fedora"),
+        ('ID="opensuse-tumbleweed"\nID_LIKE="opensuse suse"\n', {"rpm", "zypper"}, "suse"),
+        ('ID=endeavouros\nID_LIKE=arch\n', {"dpkg-deb", "dpkg-query", "apt", "rpm"}, None),
+        ('ID=ubuntu\n', {"dpkg-deb"}, None),
+    ],
+)
+def test_detect_linux_family(monkeypatch, release, tools, expected) -> None:
+    values = dict(line.split("=", 1) for line in release.strip().splitlines())
+    monkeypatch.setattr(platforms, "_os_release", lambda: {k: v.strip('"') for k, v in values.items()})
+    monkeypatch.setattr(platforms, "_which", lambda name: f"/usr/bin/{name}" if name in tools else None)
+    assert platforms.detect_linux_family() == expected
+
+
+def test_os_release_missing_means_no_family(monkeypatch) -> None:
+    monkeypatch.setattr(platforms, "_os_release", dict)
+    assert platforms.detect_linux_family() is None
+
+
+def test_host_package_kinds(monkeypatch) -> None:
+    monkeypatch.setattr(platforms, "_system", lambda: "Linux")
+    monkeypatch.setattr(platforms, "detect_linux_family", lambda: "suse")
+    assert platforms.host_package_kinds() == frozenset({".rpm"})
+    monkeypatch.setattr(platforms, "_system", lambda: "Windows")
+    assert platforms.host_package_kinds() == frozenset()
+
+
+def test_preferred_deb_selected_on_debian_family() -> None:
+    result = _pref(PACKAGES, LINUX_GNU, DEB_FIRST, package_kinds=frozenset({".deb"}))
+    assert [asset.name for asset in result.candidates] == ["app_1.2.0_amd64.deb"]
+    assert result.preference == ".deb"
+
+
+def test_preferred_deb_skipped_on_arch_with_note() -> None:
+    result = _pref(PACKAGES, LINUX_GNU, DEB_FIRST, package_kinds=frozenset())
+    assert [asset.name for asset in result.candidates] == ["app-1.2.0-x86_64.AppImage"]
+    assert result.preference == ".appimage"
+    assert result.preference_notes == (".deb skipped: .deb packages need a Debian-family system (apt)",)
+
+
+def test_packages_never_chosen_implicitly() -> None:
+    result = select_assets(_assets(*PACKAGES), LINUX_GNU, package_kinds=frozenset({".deb", ".rpm"}))
+    assert [asset.name for asset in result.candidates] == ["app-1.2.0-x86_64.AppImage"]
+    reasons = {decision.name: decision.reason for decision in result.decisions}
+    assert reasons["app_1.2.0_amd64.deb"] == "format .deb is not installable on linux"
+
+
+def test_explicit_deb_for_download_skips_host_check() -> None:
+    result = select_assets(_assets(*PACKAGES), LINUX_GNU, ext=".deb", package_kinds=frozenset())
+    assert [asset.name for asset in result.candidates] == ["app_1.2.0_amd64.deb"]
+
+
+def test_explicit_deb_for_install_on_arch_matches_nothing() -> None:
+    result = select_assets(
+        _assets(*PACKAGES), LINUX_GNU, ext=".deb", package_kinds=frozenset(), check_explicit_packages=True
+    )
+    assert result.candidates == ()
+    assert result.kind_matched
+    reasons = {decision.name: decision.reason for decision in result.decisions}
+    assert reasons["app_1.2.0_amd64.deb"] == ".deb packages need a Debian-family system (apt)"
+    with pytest.raises(AssetSelectionError, match="Debian-family"):
+        pick_asset(result)
+
+
+def test_rpm_selected_by_preference_and_noarch_is_neutral() -> None:
+    result = _pref(
+        ("app-1.2.0-1.noarch.rpm", "app-1.2.0-x86_64.AppImage"),
+        LINUX_GNU,
+        AssetPreferences(extensions=(".rpm",)),
+        package_kinds=frozenset({".rpm"}),
+    )
+    assert [asset.name for asset in result.candidates] == ["app-1.2.0-1.noarch.rpm"]
+
+
+def test_package_preferences_ignored_off_linux() -> None:
+    result = _pref(TAURI, WINDOWS, AssetPreferences(extensions=(".deb", ".msi")), package_kinds=frozenset())
+    assert result.ignored_preferences == (".deb",)
+    assert result.preference == ".msi"

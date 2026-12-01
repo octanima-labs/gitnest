@@ -27,6 +27,7 @@ from .metadata import (
 )
 from .platforms import AssetSelectionError, Platform, SelectionInputs, asset_extension, resolve_platform
 from .remotes import AssetInfo, AssetResolution, DownloadInfo, Github, Remote
+from . import syspkg
 
 INSTALL_ARCHIVE = "archive"
 INSTALL_WINDOWS_EXECUTABLE = "windows_executable"
@@ -35,6 +36,7 @@ INSTALL_APPIMAGE = "appimage"
 INSTALL_APP_BUNDLE = "app_bundle"
 INSTALL_PYTHON_WHEEL = "python_wheel"
 INSTALL_PIPX = "pipx"
+INSTALL_SYSTEM_PACKAGE = "system_package"
 INSTALLER_NAME_MARKERS = ("setup", "installer", "install")
 WINDOWS_EXECUTABLE_SUFFIXES = {".exe", ".bat", ".cmd", ".ps1"}
 PIPX_EXTENSIONS = [".tar", ".tgz", ".tar.gz", ".zip", ".whl"]
@@ -58,6 +60,9 @@ class InstallInfo:
     verified_paths: tuple[Path, ...] = ()
     installed_programs: tuple[str, ...] = ()
     pipx_name: str | None = None
+    package_name: str | None = None
+    package_version: str | None = None
+    package_manager: str | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +82,7 @@ class UninstallInfo:
     pipx_exit_code: int | None = None
     metadata_removed: bool = False
     notes: tuple[str, ...] = ()
+    handoff_command: str | None = None
 
 
 @dataclass(frozen=True)
@@ -103,15 +109,28 @@ class ListItemInfo:
     destination: Path | None = None
     content_counts: dict[str, int] | None = None
     selection: dict[str, Any] | None = None
+    package_name: str | None = None
+    package_version: str | None = None
+    package_manager: str | None = None
 
 
 @dataclass(frozen=True)
 class DownloadInstallInfo:
-    """Result of :func:`install_from_url`: the download plus the install or update."""
+    """Result of :func:`install_from_url`: the download plus the install, update, or handoff."""
 
     download: DownloadInfo
     install: InstallInfo | None = None
     update: UpdateInfo | None = None
+    handoff: HandoffInfo | None = None
+
+
+@dataclass(frozen=True)
+class HandoffInfo:
+    """A system package install left to the user: run ``command`` to install and confirm."""
+
+    package_manager: str
+    command: str
+    confirm_command: str
 
 
 @dataclass(frozen=True)
@@ -372,6 +391,9 @@ def _record_successful_install(
             verified_paths=info.verified_paths,
             installed_programs=info.installed_programs,
             selection=selection.as_record() if selection is not None else None,
+            package_name=info.package_name,
+            package_version=info.package_version,
+            package_manager=info.package_manager,
         ),
         path=metadata_file,
     )
@@ -395,6 +417,11 @@ def _record_path(record: InstallRecord, key: str) -> Path | None:
     if value is None:
         return None
     return Path(str(value)).expanduser()
+
+
+def _record_text(record: InstallRecord, key: str) -> str | None:
+    value = record.data.get(key)
+    return str(value) if value is not None else None
 
 
 def _record_source_path(record: InstallRecord) -> Path | None:
@@ -653,6 +680,9 @@ def _scan_installs(groups: dict[str, dict[str, dict[str, dict[str, Any]]]], data
                 source_path=source_path,
                 destination=record.destination,
                 selection=record.data.get("selection") if isinstance(record.data.get("selection"), dict) else None,
+                package_name=_record_text(record, "package_name"),
+                package_version=_record_text(record, "package_version"),
+                package_manager=_record_text(record, "package_manager"),
             ),
         )
 
@@ -1211,16 +1241,90 @@ def ensure_path() -> EnsurePathInfo:
     return _ensure_posix_path(target)
 
 
+def _local_package_error(
+    path: Path,
+    *,
+    untrusted: bool,
+    owner: str | None,
+    repo: str | None,
+    tag: str | None,
+) -> ValueError:
+    kind = syspkg.package_kind(path) or ""
+    try:
+        manager = syspkg.manager_for(kind)
+    except ValueError as exc:
+        return ValueError(f"gtr does not install system packages, and {exc}.")
+    context: tuple[str, str, str] | None = None
+    if untrusted:
+        context = (owner or "OWNER", repo or "REPO", tag or "TAG")
+    else:
+        try:
+            _install_context(path)
+        except ValueError:
+            context = ("OWNER", "REPO", "TAG")
+    command = syspkg.install_handoff_command(manager, path, context)
+    return ValueError(f"gtr does not install system packages. Run:\n  {command}")
+
+
+def _system_package_uninstall_check(
+    record: InstallRecord,
+    *,
+    name: str,
+    keep_source: bool,
+    confirm: bool,
+) -> UninstallInfo | None:
+    """Return the uninstall handoff, or ``None`` when a confirmed removal may proceed."""
+    manager = str(record.data.get("package_manager") or "")
+    package = str(record.data.get("package_name") or "")
+    if manager not in syspkg.MANAGER_KINDS or not package:
+        raise ValueError(f"System package record {record.id} lacks package details")
+    if not confirm:
+        command = syspkg.uninstall_handoff_command(manager, package, record.repo_key, record.id)
+        return UninstallInfo(
+            name=name,
+            owner=record.owner,
+            repo=record.repo,
+            tag=record.tag,
+            install_id=record.id,
+            destination=record.destination,
+            keep_source=keep_source,
+            metadata_removed=False,
+            notes=(f"gtr does not remove system packages. Run: {command}",),
+            handoff_command=command,
+        )
+    remaining = syspkg.installed_versions(package, syspkg.MANAGER_KINDS[manager])
+    if remaining:
+        raise ValueError(
+            f"Package {package} is still installed ({', '.join(remaining)}); "
+            f"run: {syspkg.remove_command(manager, package)}"
+        )
+    return None
+
+
 def uninstall(
     name: str,
     *,
     keep_source: bool = False,
     tag: str | None = None,
     install_id: str | None = None,
+    confirm: bool = False,
 ) -> UninstallInfo:
+    """Remove an installed record and its recorded artifacts.
+
+    For ``system_package`` records, gtr never removes the package: without
+    ``confirm`` it returns the remove-and-confirm command in ``handoff_command``
+    and keeps the record; with ``confirm`` it requires the package to be gone,
+    then removes the record and (unless ``keep_source``) its directory.
+    """
     data = load_metadata(_metadata_file())
     matches = _matching_uninstall_records(data, name, tag=tag, install_id=install_id)
     record = _select_uninstall_record(matches)
+    if record.data.get("kind") == INSTALL_SYSTEM_PACKAGE:
+        handoff = _system_package_uninstall_check(record, name=name, keep_source=keep_source, confirm=confirm)
+        if handoff is not None:
+            return handoff
+    elif confirm:
+        raise ValueError("--confirm only applies to system package records; run gtr uninstall without it")
     remove_destination = _should_remove_destination(record, keep_source=keep_source)
     if remove_destination:
         other_records = [
@@ -1333,6 +1437,11 @@ def update(
         raise ValueError(f"Target tag is already installed: {context.tag}")
 
     old_kind = str(old_record.data.get("kind"))
+    if old_kind == INSTALL_SYSTEM_PACKAGE:
+        raise ValueError(
+            "System package records update through gtr install --update -D URL, which downloads the "
+            "new package and prints the install-and-confirm command."
+        )
     old_pipx_name = old_record.data.get("pipx_name")
     update_pipx = pipx or isinstance(old_pipx_name, str) and bool(old_pipx_name)
     update_pipx_name = pipx_name or (old_pipx_name if isinstance(old_pipx_name, str) else None)
@@ -1425,6 +1534,8 @@ def install(
         )
     if new_tag is not None or install_id is not None:
         raise ValueError("new_tag and install_id can only be used with update=True")
+    if syspkg.package_kind(path) is not None:
+        raise _local_package_error(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
     context = _install_context(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
     if pipx:
         info = install_pipx(
@@ -1585,6 +1696,7 @@ def _resolve_plan(plan: _UrlPlan) -> AssetResolution:
         filters=plan.filters,
         filename=plan.filename,
         source_archive=plan.source_archive,
+        install_packages=True,
     )
 
 
@@ -1651,6 +1763,9 @@ def install_from_url(
 
     An existing downloaded file with the expected size is reused. When the install
     fails after the download, the file is kept and the exception notes name it.
+    A selected ``.deb``/``.rpm`` package is downloaded but not installed: the result
+    carries a :class:`HandoffInfo` with the install-and-confirm command and no
+    install record is written.
     """
     if update and venv is not None:
         raise ValueError("--venv is not supported for updates")
@@ -1673,6 +1788,10 @@ def install_from_url(
             for record in installed_records(data)
         ):
             raise ValueError(f"Target tag is already installed: {resolution.release.tag_name}")
+    if resolution.asset is not None:
+        exact_kind = syspkg.package_kind(resolution.asset.name)
+        if exact_kind is not None:
+            syspkg.manager_for(exact_kind)
 
     try:
         download = plan.github.download_asset(
@@ -1685,6 +1804,7 @@ def install_from_url(
             choose=choose,
             reuse=True,
             release=resolution.release,
+            install_packages=True,
         )
     except AssetSelectionError as exc:
         if plan.locked_kind is not None:
@@ -1692,6 +1812,18 @@ def install_from_url(
         raise
     inputs = replace(download.selection or SelectionInputs(), source_url=url)
     download = replace(download, selection=inputs)
+
+    package_kind = syspkg.package_kind(download.path)
+    if package_kind is not None:
+        if pipx or venv is not None:
+            raise ValueError("--pipx and --venv cannot install system packages")
+        manager = syspkg.manager_for(package_kind)
+        handoff = HandoffInfo(
+            package_manager=manager,
+            command=syspkg.install_handoff_command(manager, download.path),
+            confirm_command=syspkg.confirm_install_command(download.path),
+        )
+        return DownloadInstallInfo(download=download, handoff=handoff)
 
     try:
         result = install(
@@ -2138,3 +2270,81 @@ def install_app_bundle(
         kind=INSTALL_APP_BUNDLE,
         notes=("App bundle classified only; no copy or shortcut was created.",),
     )
+
+
+def confirm_system_package(
+    source: DownloadInfo | str | Path,
+    *,
+    keep_source: bool = False,
+    untrusted: bool = False,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+) -> InstallInfo:
+    """Record a ``.deb``/``.rpm`` package that the system package manager installed.
+
+    Reads the package name and version from ``source`` and succeeds only when the
+    system package database has exactly that version installed. The source context
+    follows the same trusted-layout and ``untrusted`` rules as :func:`install`.
+    An earlier ``system_package`` record of the same repository and package name is
+    replaced (its directory is removed unless ``keep_source`` or shared), and the
+    package file is removed unless ``keep_source``. The system package itself is
+    never touched.
+
+    :raises ValueError: when ``source`` is not a package or the version is not installed.
+    """
+    path = _install_path(source)
+    kind = syspkg.package_kind(path)
+    if kind is None:
+        raise ValueError(f"--confirm requires a .deb or .rpm package: {path.name}")
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    context = _install_context(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    manager = syspkg.manager_for(kind)
+    package = syspkg.read_package(path)
+    installed = syspkg.installed_versions(package.name, kind)
+    if package.version not in installed:
+        state = f"installed: {', '.join(installed)}" if installed else "not installed"
+        raise ValueError(
+            f"Package {package.name} {package.version} is not installed ({state}). "
+            f"Run: {syspkg.install_command(manager, path)}"
+        )
+
+    notes = [f"Confirmed {manager} package {package.name} {package.version}."]
+    data = load_metadata(_metadata_file())
+    repo_key = f"{context.owner}/{context.repo}"
+    replaced = [
+        record
+        for record in installed_records(data)
+        if record.repo_key == repo_key
+        and record.data.get("kind") == INSTALL_SYSTEM_PACKAGE
+        and record.data.get("package_name") == package.name
+    ]
+    for record in replaced:
+        delete_install_record(data, repo_key, record.id)
+        notes.append(f"Replaced install record {record.id}.")
+    if replaced:
+        save_metadata(data, _metadata_file())
+        remaining_destinations = {record.destination for record in installed_records(data)}
+        for record in replaced:
+            if (
+                not keep_source
+                and record.destination != context.destination
+                and record.destination not in remaining_destinations
+            ):
+                _remove_paths((record.destination,))
+
+    info = InstallInfo(
+        source_path=path,
+        destination=context.destination,
+        extracted_paths=(),
+        kind=INSTALL_SYSTEM_PACKAGE,
+        notes=tuple(notes),
+        keep_source=keep_source,
+        source_removed=_delete_source(path, keep_source=keep_source),
+        package_name=package.name,
+        package_version=package.version,
+        package_manager=manager,
+    )
+    _record_successful_install(context, info, SelectionInputs(ext=kind))
+    return info

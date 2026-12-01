@@ -35,6 +35,7 @@ from .utils import (
     ListItemInfo,
     UninstallInfo,
     UpdateInfo,
+    confirm_system_package,
     ensure_path,
     install,
     install_from_url,
@@ -136,6 +137,8 @@ def _print_resolution(resolution: AssetResolution, *, yaml_output: bool) -> None
         print(f"Tie broken by variant: {report['variant']}")
     if report["ignored_preferences"] and platform is not None:
         print(f"Ignored on {platform['os']}: {', '.join(report['ignored_preferences'])}")
+    for note in report["preference_notes"]:
+        print(f"Preference {note}")
     result = report["result"]
     if result == "selected":
         print(f"Result: selected {report['selected']}")
@@ -152,7 +155,9 @@ def _print_resolution(resolution: AssetResolution, *, yaml_output: bool) -> None
 def _print_download_install(info: DownloadInstallInfo, *, yaml_output: bool) -> None:
     if yaml_output:
         payload: dict[str, Any] = {"download": _download_summary(info.download)}
-        if info.update is not None:
+        if info.handoff is not None:
+            payload["handoff"] = info.handoff
+        elif info.update is not None:
             payload["update"] = info.update
         else:
             payload["install"] = info.install
@@ -164,7 +169,9 @@ def _print_download_install(info: DownloadInstallInfo, *, yaml_output: bool) -> 
         print(f"Reusing downloaded {download.filename} at {download.path}")
     else:
         print(f"Downloaded {download.filename} to {download.path}")
-    if info.update is not None:
+    if info.handoff is not None:
+        print(f"gtr does not install system packages. Run:\n  {info.handoff.command}")
+    elif info.update is not None:
         _print_update(info.update, yaml_output=False)
     elif info.install is not None:
         _print_install(info.install, yaml_output=False)
@@ -230,6 +237,9 @@ def _print_update(info: UpdateInfo, *, yaml_output: bool) -> None:
 def _print_uninstall(info: UninstallInfo, *, yaml_output: bool) -> None:
     if yaml_output:
         _print_yaml(info)
+        return
+    if info.handoff_command is not None:
+        print(f"gtr does not remove system packages. Run:\n  {info.handoff_command}")
         return
     pipx = f" pipx_exit_code={info.pipx_exit_code}" if info.pipx_exit_code is not None else ""
     print(
@@ -498,7 +508,50 @@ def _install_download(args: Namespace) -> None:
     _print_download_install(info, yaml_output=args.yaml)
 
 
+def _install_confirm(args: Namespace) -> None:
+    conflicts = [
+        name
+        for name, value in (
+            ("-D/--download", args.download),
+            ("--update", args.update),
+            ("--pipx", args.pipx),
+            ("--name", args.name),
+            ("--venv", args.venv),
+            ("--link", args.link),
+            ("--no-links", args.no_links),
+            ("--id", args.id),
+            ("--new-tag", args.new_tag),
+            *((option, True) for option in _selection_options(args, include_dry_run=True)),
+        )
+        if value
+    ]
+    if conflicts:
+        raise ValueError(f"--confirm cannot be used with {', '.join(conflicts)}")
+    if args.untrusted and (args.owner is None or args.repo is None or args.tag is None):
+        raise ValueError("--owner, --repo, and --tag must be provided with --untrusted")
+    if not args.untrusted and (args.owner is not None or args.repo is not None or args.tag is not None):
+        raise ValueError("--owner, --repo, and --tag can only be used with --untrusted")
+    info = confirm_system_package(
+        args.path,
+        keep_source=args.keep_source,
+        untrusted=args.untrusted,
+        owner=args.owner,
+        repo=args.repo,
+        tag=args.tag,
+    )
+    if args.yaml:
+        _print_yaml(info)
+        return
+    print(
+        f"Confirmed {info.package_manager} package {info.package_name} {info.package_version} "
+        f"into {info.destination} source_removed={info.source_removed}"
+    )
+
+
 def _install(args: Namespace) -> None:
+    if args.confirm:
+        _install_confirm(args)
+        return
     if args.download:
         _install_download(args)
         return
@@ -551,12 +604,15 @@ def _install(args: Namespace) -> None:
 
 
 def _uninstall(args: Namespace) -> None:
-    info = uninstall(
-        args.name,
-        keep_source=args.keep_source,
-        tag=args.tag,
-        install_id=args.id,
-    )
+    if args.confirm:
+        info = uninstall(args.name, keep_source=args.keep_source, tag=args.tag, install_id=args.id, confirm=True)
+    else:
+        info = uninstall(
+            args.name,
+            keep_source=args.keep_source,
+            tag=args.tag,
+            install_id=args.id,
+        )
     _print_uninstall(info, yaml_output=args.yaml)
 
 
@@ -729,7 +785,12 @@ def _parser() -> ArgumentParser:
             "context for other local sources. With -D, PATH is a GitHub URL: gtr downloads\n"
             "the asset for this machine into APP_DIR first, then installs it. Archives are\n"
             "extracted; installer-like Windows files execute. Successful installs normally\n"
-            "remove disposable sources unless --keep-source is set."
+            "remove disposable sources unless --keep-source is set.\n\n"
+            "System packages (.deb/.rpm) are never installed by gtr, and gtr never runs sudo.\n"
+            "-D downloads them and prints 'sudo apt install PATH && gtr install --confirm PATH'\n"
+            "(apt, dnf, or zypper; exit 0, no record). A local .deb/.rpm PATH exits 1 with\n"
+            "the same command. --confirm verifies the installed name and version, then\n"
+            "records the package; it replaces an older record of the same package."
         ),
         formatter_class=RawDescriptionHelpFormatter,
         epilog=(
@@ -741,7 +802,9 @@ def _parser() -> ArgumentParser:
             "  gtr install --no-links ~/Apps/OWNER/REPO/v1.0.0/app.zip\n"
             "  gtr install --untrusted --owner OWNER --repo REPO --tag v1.0.0 ./app.AppImage\n"
             "  gtr install --pipx ~/Apps/OWNER/REPO/v1.0.0/app.whl\n"
-            "  gtr install --update --tag v1.0.0 ~/Apps/OWNER/REPO/v2.0.0/app.zip\n\n"
+            "  gtr install --update --tag v1.0.0 ~/Apps/OWNER/REPO/v2.0.0/app.zip\n"
+            "  gtr install -D --ext .deb https://github.com/OWNER/REPO\n"
+            "  gtr install --confirm ~/Apps/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb\n\n"
             "-D accepts repository, /releases/latest, /releases/tag/TAG, /tree/TAG,\n"
             "/releases/download/TAG/FILE (exact file), and /archive/refs/tags/TAG.ext URLs.\n"
             "An already downloaded file of the expected size is reused; if the install\n"
@@ -772,6 +835,12 @@ def _parser() -> ArgumentParser:
     install_parser.add_argument("--new-tag", help="new source tag; required only with --untrusted --update")
     install_parser.add_argument("--id", help="old install record ID for --update; see gtr list --installed")
     install_parser.add_argument("--update", action="store_true", help="replace an installed record using PATH as the new source")
+    install_parser.add_argument(
+        "--confirm",
+        action="store_true",
+        help="record a .deb/.rpm PATH after the system package manager installed it; "
+        "verifies the package name and version",
+    )
     install_parser.add_argument("--venv", metavar="PATH", help="existing venv root containing pyvenv.cfg for wheels; unavailable with --update")
     install_parser.add_argument("--pipx", action="store_true", help="install a Python app asset with pipx")
     install_parser.add_argument("--name", help="pipx suffix name for --pipx installs")
@@ -788,7 +857,9 @@ def _parser() -> ArgumentParser:
     uninstall_parser = subparsers.add_parser(
         "uninstall", help="Remove an installed app and its metadata",
         description="Remove recorded launchers, metadata, and normally the whole repo/tag directory; "
-        "attempt pipx uninstall when recorded. Windows system installers require manual system uninstall.",
+        "attempt pipx uninstall when recorded. Windows system installers require manual system uninstall. "
+        "For .deb/.rpm system packages, gtr prints 'sudo apt remove PKG && gtr uninstall --confirm ...' "
+        "(exit 0) and keeps the record; --confirm checks the package is gone, then removes the record.",
         epilog="Example: gtr uninstall OWNER/REPO --tag v1.0.0. "
         "Ambiguity prompts on interactive stdin; otherwise select with --tag and/or --id.",
     )
@@ -801,6 +872,11 @@ def _parser() -> ArgumentParser:
     uninstall_parser.add_argument("-k", "--keep-source", action="store_true", help="keep destination files; still remove launchers, metadata, and pipx apps")
     uninstall_parser.add_argument("--tag", help="select an installed tag; must also match --id if supplied")
     uninstall_parser.add_argument("--id", help="select an install record ID; see gtr list --installed")
+    uninstall_parser.add_argument(
+        "--confirm",
+        action="store_true",
+        help="for system package records: verify the package was removed, then delete the record",
+    )
     uninstall_parser.add_argument("name", metavar="NAME", help="exact owner/repo or a unique repository name")
     uninstall_parser.set_defaults(func=_uninstall)
 

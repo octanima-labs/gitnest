@@ -39,6 +39,10 @@ class InstallMetadata:
     installed_programs: tuple[str, ...] = ()
     selection: dict[str, Any] | None = None
     """Asset selection inputs for installs downloaded by ``install -D``; ``None`` otherwise."""
+    package_name: str | None = None
+    package_version: str | None = None
+    package_manager: str | None = None
+    """System package fields, set only for confirmed ``system_package`` records."""
 
 
 @dataclass(frozen=True)
@@ -218,4 +222,7 @@ def _install_metadata_model(metadata: InstallMetadata) -> dict[str, Any]:
         "verified_paths": _paths(metadata.verified_paths),
         "installed_programs": list(metadata.installed_programs),
         "selection": metadata.selection,
+        "package_name": metadata.package_name,
+        "package_version": metadata.package_version,
+        "package_manager": metadata.package_manager,
     }

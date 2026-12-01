@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import os
+import shlex
 import sys
 import tarfile
 import types
@@ -14,8 +15,9 @@ import responses
 import yaml
 
 from gtr import DownloadInfo, InstallInfo, ReleaseInfo, install, install_from_url, list_apps, resolve_install_url
-from gtr import platforms, remotes, uninstall, update, utils
+from gtr import confirm_system_package, platforms, remotes, syspkg, uninstall, update, utils
 from gtr.platforms import Platform
+from gtr.syspkg import PackageInfo
 
 
 class _Conf:
@@ -1545,6 +1547,7 @@ def _url_env(monkeypatch, app_dir: Path) -> None:
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
     monkeypatch.setattr(remotes, "CONF", _Conf(app_dir))
     monkeypatch.setattr(platforms, "detect_platform", lambda: Platform("linux", "x86_64", "gnu"))
+    monkeypatch.setattr(remotes, "host_package_kinds", lambda: frozenset())
 
 
 def _download_calls() -> list[str]:
@@ -1898,3 +1901,224 @@ def test_invalid_preferences_fail_platform_selection(monkeypatch, tmp_path) -> N
 
     with pytest.raises(ValueError, match="assets.debian"):
         remotes.Github(owner="apple", repo="swift-protobuf").resolve_asset(release=release)
+
+
+# --- system package handoff ---------------------------------------------------
+
+PKG_ASSETS = {"app_1.2.0_amd64.deb": b"deb-bytes", "app-1.2.0-x86_64.AppImage": b"appimage"}
+
+
+def _debian_host(monkeypatch, installed: dict[str, tuple[str, ...]] | None = None) -> dict[str, tuple[str, ...]]:
+    state = installed if installed is not None else {}
+    monkeypatch.setattr(remotes, "host_package_kinds", lambda: frozenset({".deb"}))
+    monkeypatch.setattr(syspkg, "detect_linux_family", lambda: "debian")
+
+    def read_package(path):
+        version = Path(path).name.split("_")[1]
+        return PackageInfo(name="app", version=version, arch="amd64", kind=".deb")
+
+    monkeypatch.setattr(syspkg, "read_package", read_package)
+    monkeypatch.setattr(syspkg, "installed_versions", lambda name, kind: state.get(name, ()))
+    return state
+
+
+def _deb_prefs(app_dir: Path) -> _PrefConf:
+    return _PrefConf(app_dir, {"linux": {"preferred_extensions": [".deb", ".AppImage"]}})
+
+
+def _package_file(app_dir: Path, tag: str, version: str) -> Path:
+    path = app_dir / "apple" / "swift-protobuf" / tag / f"app_{version}_amd64.deb"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"deb")
+    return path
+
+
+@responses.activate
+def test_install_from_url_hands_off_preferred_deb(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _debian_host(monkeypatch)
+    monkeypatch.setattr(remotes, "CONF", _deb_prefs(app_dir))
+    _serve_release("releases/latest", "v1.2.0", PKG_ASSETS)
+
+    result = install_from_url("https://github.com/apple/swift-protobuf")
+
+    path = app_dir / "apple" / "swift-protobuf" / "v1.2.0" / "app_1.2.0_amd64.deb"
+    assert result.install is None and result.update is None
+    assert result.handoff is not None
+    assert result.handoff.package_manager == "apt"
+    assert result.handoff.command == f"sudo apt install {path} && gtr install --confirm {path}"
+    assert path.read_bytes() == b"deb-bytes"
+    assert not (app_dir / ".gtr").exists()
+
+
+@responses.activate
+def test_preferred_deb_on_arch_installs_appimage(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    monkeypatch.setattr(remotes, "CONF", _deb_prefs(app_dir))
+    _serve_release("releases/latest", "v1.2.0", PKG_ASSETS)
+
+    report = resolve_install_url("https://github.com/apple/swift-protobuf").report()
+
+    assert report["selected"] == "app-1.2.0-x86_64.AppImage"
+    assert report["preference_notes"] == [".deb skipped: .deb packages need a Debian-family system (apt)"]
+
+
+@responses.activate
+def test_explicit_deb_install_on_arch_fails_before_download(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _serve_release("releases/latest", "v1.2.0", PKG_ASSETS)
+
+    with pytest.raises(platforms.AssetSelectionError, match="Debian-family"):
+        install_from_url("https://github.com/apple/swift-protobuf", ext=".deb")
+    assert _download_calls() == []
+
+
+@responses.activate
+def test_exact_deb_url_on_arch_fails_before_download(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    monkeypatch.setattr(syspkg, "detect_linux_family", lambda: None)
+    _serve_release("releases/tags/v1.2.0", "v1.2.0", PKG_ASSETS)
+
+    with pytest.raises(ValueError, match="Debian-family"):
+        install_from_url("https://github.com/apple/swift-protobuf/releases/download/v1.2.0/app_1.2.0_amd64.deb")
+    assert _download_calls() == []
+
+
+def test_local_package_install_prints_handoff(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    _debian_host(monkeypatch)
+    path = _package_file(app_dir, "v1.2.0", "1.2.0")
+
+    with pytest.raises(ValueError) as exc:
+        install(path)
+
+    assert str(exc.value) == (
+        f"gtr does not install system packages. Run:\n  sudo apt install {path} && gtr install --confirm {path}"
+    )
+
+
+def test_local_package_outside_layout_uses_placeholders(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(utils, "CONF", _Conf(tmp_path / "apps"))
+    _debian_host(monkeypatch)
+    path = tmp_path / "app_1.2.0_amd64.deb"
+    path.write_bytes(b"deb")
+
+    with pytest.raises(ValueError, match="--untrusted --owner OWNER --repo REPO --tag TAG"):
+        install(path)
+
+
+def test_confirm_records_system_package(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    _debian_host(monkeypatch, {"app": ("1.2.0",)})
+    path = _package_file(app_dir, "v1.2.0", "1.2.0")
+
+    info = confirm_system_package(path)
+
+    assert info.kind == "system_package"
+    assert info.source_removed and not path.exists()
+    [record] = _records(app_dir)
+    assert record["tag"] == "v1.2.0"
+    assert (record["package_name"], record["package_version"], record["package_manager"]) == ("app", "1.2.0", "apt")
+    assert record["selection"]["ext"] == ".deb"
+    [item] = list_apps(installed=True).owners[0].repos[0].tags[0].items
+    assert (item.kind, item.package_name, item.package_version, item.package_manager) == (
+        "system_package", "app", "1.2.0", "apt",
+    )
+
+
+@pytest.mark.parametrize(
+    ("installed", "message"),
+    [((("1.0.0",)), r"app 1\.2\.0 is not installed \(installed: 1\.0\.0\)"), ((), "not installed")],
+)
+def test_confirm_rejects_missing_or_other_version(monkeypatch, tmp_path, installed, message) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    _debian_host(monkeypatch, {"app": installed})
+    path = _package_file(app_dir, "v1.2.0", "1.2.0")
+
+    with pytest.raises(ValueError, match=message):
+        confirm_system_package(path)
+    assert path.exists()
+    assert not (app_dir / ".gtr").exists()
+
+
+def test_confirm_replaces_previous_version_record(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    state = _debian_host(monkeypatch, {"app": ("1.1.0",)})
+    confirm_system_package(_package_file(app_dir, "v1.1.0", "1.1.0"))
+    state["app"] = ("1.2.0",)
+
+    confirm_system_package(_package_file(app_dir, "v1.2.0", "1.2.0"))
+
+    assert [record["tag"] for record in _records(app_dir)] == ["v1.2.0"]
+    assert not (app_dir / "apple" / "swift-protobuf" / "v1.1.0").exists()
+
+
+def test_uninstall_system_package_hands_off_then_confirms(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    state = _debian_host(monkeypatch, {"app": ("1.2.0",)})
+    confirm_system_package(_package_file(app_dir, "v1.2.0", "1.2.0"))
+    record_id = _records(app_dir)[0]["id"]
+
+    handoff = uninstall("apple/swift-protobuf")
+
+    assert handoff.metadata_removed is False
+    assert handoff.handoff_command == (
+        f"sudo apt remove app && gtr uninstall --confirm apple/swift-protobuf --id {shlex.quote(record_id)}"
+    )
+    assert len(_records(app_dir)) == 1
+
+    with pytest.raises(ValueError, match="still installed"):
+        uninstall("apple/swift-protobuf", confirm=True)
+    assert len(_records(app_dir)) == 1
+
+    state["app"] = ()
+    removed = uninstall("apple/swift-protobuf", install_id=record_id, confirm=True)
+
+    assert removed.metadata_removed is True
+    assert "apple/swift-protobuf" not in yaml.safe_load((app_dir / ".gtr").read_text())["repos"]
+    assert not (app_dir / "apple" / "swift-protobuf" / "v1.2.0").exists()
+
+
+def test_uninstall_confirm_rejects_non_package_records(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    _write_install_record(app_dir)
+
+    with pytest.raises(ValueError, match="only applies to system package records"):
+        uninstall("apple/swift-protobuf", confirm=True)
+
+
+@responses.activate
+def test_update_system_package_hands_off_and_keeps_old_record(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _debian_host(monkeypatch, {"app": ("1.1.0",)})
+    confirm_system_package(_package_file(app_dir, "v1.1.0", "1.1.0"))
+    _serve_release("releases/latest", "v1.2.0", PKG_ASSETS)
+
+    result = install_from_url("https://github.com/apple/swift-protobuf", update=True)
+
+    assert result.handoff is not None
+    assert result.download.filename == "app_1.2.0_amd64.deb"
+    assert [record["tag"] for record in _records(app_dir)] == ["v1.1.0"]
+
+
+def test_local_update_rejects_system_package_records(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    _debian_host(monkeypatch, {"app": ("1.1.0",)})
+    confirm_system_package(_package_file(app_dir, "v1.1.0", "1.1.0"))
+    new_source = _downloaded_tag_path(app_dir, "v1.2.0", "tool.zip")
+    _zip_archive(new_source, {"tool/bin/run": b"run"})
+
+    with pytest.raises(ValueError, match="install --update -D"):
+        update(new_source)
