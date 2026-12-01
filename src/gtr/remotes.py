@@ -11,6 +11,7 @@ import requests
 from .config import CONF
 from .platforms import (
     COMPOUND_ASSET_EXTENSIONS,
+    AssetPreferences,
     Platform,
     SelectionInputs,
     SelectionResult,
@@ -20,6 +21,7 @@ from .platforms import (
     resolve_platform,
     select_assets,
 )
+from .preferences import load_preferences
 from .sessions import get_provider_session
 
 GITHUB = "github"
@@ -34,7 +36,7 @@ DOWNLOAD_SOURCE_ASSET = "asset"
 DOWNLOAD_SOURCE_ARCHIVE = "archive"
 ARCHIVE_EXTENSIONS = {".zip", ".tar.gz", ".tgz"}
 COMPOUND_EXTENSIONS = COMPOUND_ASSET_EXTENSIONS
-RESERVED_CONFIG_KEYS = {"APP_DIR", GITHUB, GITLAB, GITEA}
+RESERVED_CONFIG_KEYS = {"APP_DIR", "assets", GITHUB, GITLAB, GITEA}
 
 
 @dataclass(frozen=True)
@@ -187,6 +189,9 @@ class AssetResolution:
             "selected": selected,
             "candidates": candidates,
             "source_url": self.source_url,
+            "preference": self.selection.preference if self.selection is not None else None,
+            "variant": self.selection.variant if self.selection is not None else None,
+            "ignored_preferences": list(self.selection.ignored_preferences) if self.selection is not None else [],
             "assets": assets,
         }
 
@@ -387,6 +392,7 @@ class Remote:
         filename: str | None = None,
         source_archive: bool = False,
         release: ReleaseInfo | None = None,
+        preferences: AssetPreferences | None = None,
     ) -> AssetResolution:
         """Resolve what :meth:`download_asset` would fetch, without downloading.
 
@@ -406,6 +412,7 @@ class Remote:
         choose: Callable[[Sequence[AssetInfo]], AssetInfo] | None = None,
         reuse: bool = False,
         release: ReleaseInfo | None = None,
+        preferences: AssetPreferences | None = None,
     ) -> DownloadInfo:
         """Download a release asset or source archive into ``APP_DIR/owner/repo/tag/filename``.
 
@@ -418,6 +425,9 @@ class Remote:
         :param choose: callback that picks one asset when several fit; ties raise without it.
         :param reuse: keep an existing destination file whose size matches the asset.
         :param release: already fetched release to use instead of looking it up.
+        :param preferences: asset preferences for platform selection; ``None`` loads the
+            configured ``assets.<os>`` preferences for the target OS. Ignored for exact
+            filenames and source archives.
         """
         raise NotImplementedError
 
@@ -663,6 +673,7 @@ class Github(Remote):
         filename: str | None = None,
         source_archive: bool = False,
         release: ReleaseInfo | None = None,
+        preferences: AssetPreferences | None = None,
     ) -> AssetResolution:
         owner, repo = self._repo_path()
         normalized_ext = normalize_ext(ext) if ext else None
@@ -692,6 +703,7 @@ class Github(Remote):
             ext=normalized_ext,
             filters=filters,
             check_interpreter=is_host_platform(target),
+            preferences=preferences if preferences is not None else load_preferences(target.os, CONF),
         )
         inputs = SelectionInputs(
             os=target.os,
@@ -718,6 +730,7 @@ class Github(Remote):
         choose: Callable[[Sequence[AssetInfo]], AssetInfo] | None = None,
         reuse: bool = False,
         release: ReleaseInfo | None = None,
+        preferences: AssetPreferences | None = None,
     ) -> DownloadInfo:
         resolution = self.resolve_asset(
             tag,
@@ -727,6 +740,7 @@ class Github(Remote):
             filename=filename,
             source_archive=source_archive,
             release=release,
+            preferences=preferences,
         )
         if resolution.asset is None and resolution.source_url is not None:
             return self._download_to_app_dir(

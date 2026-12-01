@@ -14,5 +14,11 @@ CONF = Confease.for_app(
         "github": {"token": None},
         "gitlab": {"token": None},
         "gitea": {"token": None},
+        # Per-OS asset preferences: extensions are tried in order like --ext; variants only break ties.
+        "assets": {
+            "linux": {"preferred_extensions": [], "preferred_variants": []},
+            "windows": {"preferred_extensions": [], "preferred_variants": ["msvc"]},
+            "macos": {"preferred_extensions": [], "preferred_variants": []},
+        },
     },
 )

@@ -358,6 +358,25 @@ class SelectionInputs:
 
 
 @dataclass(frozen=True)
+class AssetPreferences:
+    """Configured asset preferences for one target OS.
+
+    ``extensions`` are asset kinds tried in order as if each were ``--ext``;
+    ``variants`` are name words that only break ties. Values are normalized:
+    extensions to lowercase dot-prefixed form, variants to lowercase.
+    """
+
+    extensions: tuple[str, ...] = ()
+    variants: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "extensions", tuple(normalize_ext(item) for item in self.extensions))
+        object.__setattr__(self, "variants", tuple(item.strip().lower() for item in self.variants))
+        if any(not item for item in self.variants):
+            raise ValueError("Preferred variants cannot be empty")
+
+
+@dataclass(frozen=True)
 class AssetDecision:
     """Whether one release asset survived selection, and why not if excluded."""
 
@@ -372,6 +391,9 @@ class SelectionResult(Generic[A]):
 
     ``candidates`` keeps release order. ``decisions`` covers every input asset.
     ``kind_matched`` is false when no asset had the requested or an installable kind.
+    ``preference`` and ``variant`` name the configured entries that decided the
+    selection; ``ignored_preferences`` lists extension entries not selectable on
+    the target OS.
     """
 
     platform: Platform
@@ -380,6 +402,9 @@ class SelectionResult(Generic[A]):
     candidates: tuple[A, ...]
     decisions: tuple[AssetDecision, ...]
     kind_matched: bool
+    preference: str | None = None
+    variant: str | None = None
+    ignored_preferences: tuple[str, ...] = ()
 
     @property
     def selected(self) -> A | None:
@@ -763,6 +788,7 @@ def select_assets(
     ext: str | None = None,
     filters: Sequence[str] = (),
     check_interpreter: bool = False,
+    preferences: AssetPreferences | None = None,
 ) -> SelectionResult[A]:
     """Choose the release assets that fit ``target``.
 
@@ -773,12 +799,80 @@ def select_assets(
     Wheels are judged by their compatibility tags, and by the running
     interpreter's tags when ``check_interpreter`` is true.
 
+    Without ``ext``, ``preferences.extensions`` are tried in order as if each were
+    ``ext``; the first entry leaving a candidate decides the kind, entries not
+    selectable on the target OS are reported as ignored, and when none fits the
+    stages run without ``ext``. ``preferences.variants`` then narrow remaining
+    ties to names containing the word as a whole token.
+
     :returns: a :class:`SelectionResult`; a single candidate is the selection.
     """
     normalized_ext = normalize_ext(ext) if ext else None
     asset_filters = _validate_filters(filters)
-    reasons: dict[int, str] = {}
     traits = [_asset_traits(asset.name) for asset in assets]
+
+    def run(run_ext: str | None) -> tuple[list[int], dict[int, str], bool]:
+        return _run_pipeline(assets, traits, target, run_ext, asset_filters, check_interpreter)
+
+    preference: str | None = None
+    ignored: tuple[str, ...] = ()
+    outcome: tuple[list[int], dict[int, str], bool] | None = None
+    if normalized_ext is None and preferences is not None and preferences.extensions:
+        selectable = INSTALLABLE_KINDS.get(target.os, ())
+        ignored = tuple(entry for entry in preferences.extensions if entry not in selectable)
+        for entry in preferences.extensions:
+            if entry in ignored:
+                continue
+            pool, reasons, kind_matched = run(entry)
+            if pool:
+                for index, reason in reasons.items():
+                    if reason == f"not a {entry} asset":
+                        reasons[index] = f"not the preferred {entry} kind"
+                preference = entry
+                outcome = (pool, reasons, kind_matched)
+                break
+    pool, reasons, kind_matched = outcome or run(normalized_ext)
+
+    variant: str | None = None
+    if preferences is not None and len(pool) > 1:
+        for word in preferences.variants:
+            narrowed = [i for i in pool if word in tokenize(assets[i].name)]
+            if narrowed and len(narrowed) < len(pool):
+                for index in pool:
+                    if index not in narrowed:
+                        reasons[index] = f"not the preferred {word} variant"
+                pool = narrowed
+                variant = word
+            if len(pool) == 1:
+                break
+
+    candidates = tuple(assets[i] for i in pool)
+    decisions = tuple(
+        AssetDecision(name=asset.name, kept=index in pool, reason=reasons.get(index))
+        for index, asset in enumerate(assets)
+    )
+    return SelectionResult(
+        platform=target,
+        ext=normalized_ext,
+        filters=asset_filters,
+        candidates=candidates,
+        decisions=decisions,
+        kind_matched=kind_matched,
+        preference=preference,
+        variant=variant,
+        ignored_preferences=ignored,
+    )
+
+
+def _run_pipeline(
+    assets: Sequence[_AssetLike],
+    traits: Sequence[_Traits],
+    target: Platform,
+    normalized_ext: str | None,
+    asset_filters: tuple[str, ...],
+    check_interpreter: bool,
+) -> tuple[list[int], dict[int, str], bool]:
+    reasons: dict[int, str] = {}
     pool = list(range(len(assets)))
 
     def keep(indices: list[int], reason: Callable[[int], str]) -> list[int]:
@@ -868,19 +962,7 @@ def select_assets(
         else:
             pool = keep([], lambda i: f"built for {', '.join(sorted(traits[i].libcs))} libc")
 
-    candidates = tuple(assets[i] for i in pool)
-    decisions = tuple(
-        AssetDecision(name=asset.name, kept=index in pool, reason=reasons.get(index))
-        for index, asset in enumerate(assets)
-    )
-    return SelectionResult(
-        platform=target,
-        ext=normalized_ext,
-        filters=asset_filters,
-        candidates=candidates,
-        decisions=decisions,
-        kind_matched=kind_matched,
-    )
+    return pool, reasons, kind_matched
 
 
 def _decision_lines(result: SelectionResult[Any]) -> str:

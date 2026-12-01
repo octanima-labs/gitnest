@@ -25,7 +25,7 @@ from .metadata import (
     resolve_repo_key,
     save_metadata,
 )
-from .platforms import Platform, SelectionInputs, resolve_platform
+from .platforms import AssetSelectionError, Platform, SelectionInputs, asset_extension, resolve_platform
 from .remotes import AssetInfo, AssetResolution, DownloadInfo, Github, Remote
 
 INSTALL_ARCHIVE = "archive"
@@ -124,6 +124,7 @@ class _UrlPlan:
     ext: str | None
     filters: tuple[str, ...]
     old_record: InstallRecord | None
+    locked_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1548,6 +1549,8 @@ def _plan_url_install(
 
     old_record: InstallRecord | None = None
     libc: str | None = None
+    locked_kind: str | None = None
+    user_ext = ext
     if update:
         owner, repo = target.remote._repo_path()
         data = load_metadata(_metadata_file())
@@ -1555,6 +1558,11 @@ def _plan_url_install(
         recorded = SelectionInputs.from_record(old_record.data.get("selection"))
         if not _selection_requested(target_os, arch, ext, filters) and recorded is not None and recorded.os:
             target_os, arch, libc, ext, filters = recorded.os, recorded.arch, recorded.libc, recorded.ext, recorded.filters
+        if user_ext is None and not names_file:
+            source_path = old_record.data.get("source_path")
+            locked_kind = asset_extension(Path(str(source_path)).name) if source_path else None
+            if locked_kind is not None:
+                ext = locked_kind
 
     return _UrlPlan(
         github=target.remote,
@@ -1565,6 +1573,7 @@ def _plan_url_install(
         ext=target.ext if target.kind == "archive" else ext,
         filters=tuple(filters),
         old_record=old_record,
+        locked_kind=locked_kind,
     )
 
 
@@ -1634,8 +1643,9 @@ def install_from_url(
     :param ext: asset kind that narrows selection.
     :param filters: ``--asset`` substrings; a ``^`` prefix excludes.
     :param update: replace an installed record of the repository; the target tag is
-        checked before downloading, and the old record's selection inputs are reused
-        when no selection option is given.
+        checked before downloading, the old record's selection inputs are reused
+        when no selection option is given, and the installed asset kind (from the
+        record's source file) is kept unless ``ext`` is given.
     :param install_id: old install record ID for updates.
     :param choose: callback that picks one asset when several fit; ties raise without it.
 
@@ -1664,17 +1674,22 @@ def install_from_url(
         ):
             raise ValueError(f"Target tag is already installed: {resolution.release.tag_name}")
 
-    download = plan.github.download_asset(
-        plan.tag,
-        plan.ext,
-        platform=plan.platform,
-        filters=plan.filters,
-        filename=plan.filename,
-        source_archive=plan.source_archive,
-        choose=choose,
-        reuse=True,
-        release=resolution.release,
-    )
+    try:
+        download = plan.github.download_asset(
+            plan.tag,
+            plan.ext,
+            platform=plan.platform,
+            filters=plan.filters,
+            filename=plan.filename,
+            source_archive=plan.source_archive,
+            choose=choose,
+            reuse=True,
+            release=resolution.release,
+        )
+    except AssetSelectionError as exc:
+        if plan.locked_kind is not None:
+            exc.add_note(f"Kept installed kind {plan.locked_kind}; pass --ext to choose another kind.")
+        raise
     inputs = replace(download.selection or SelectionInputs(), source_url=url)
     download = replace(download, selection=inputs)
 

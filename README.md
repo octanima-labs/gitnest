@@ -148,6 +148,8 @@ For repository, release, and tag targets, `gtr download` and `gtr install -D` pi
 
 The platform is detected from the machine, including Apple silicon under Rosetta and Windows ARM64 running x64 Python. Override it with `--os linux|windows|macos` and `--arch x86_64|arm64|x86|armv7` (aliases such as `darwin`, `amd64`, and `aarch64` are accepted).
 
+Configured preferences (see [Asset preferences](#asset-preferences)) then decide among valid choices: `preferred_extensions` for the target OS are tried in order as if each were `--ext`, so the architecture and libc ranking happens within the preferred kind, and `preferred_variants` break any remaining tie. `--ext` replaces the extension preferences; `--asset` filters still apply first.
+
 If several assets still fit, gtr asks you to choose on an interactive terminal and otherwise fails with the candidate list. If none fit, it lists every asset with the reason it was excluded, including formats gtr cannot install yet such as `.tar.xz`, `.tar.zst`, `.deb`, or `.dmg`. When `--ext` is an archive format and the release has no asset of that kind, gtr downloads the repository source archive instead. `--dry-run` prints the detected platform, every asset with its status, and the result without downloading; add `--yaml` for the same report as data.
 
 #### One-step install
@@ -167,7 +169,7 @@ gtr install --update -D https://github.com/OWNER/REPO              # upgrade to 
 
 An already downloaded file is reused when its size matches the release asset; a size mismatch fails and names the file. If the install fails after the download, the file is kept and the error shows the `gtr install PATH` command to retry.
 
-`--update -D` resolves the target release first and fails without downloading when that tag is already installed. It reuses the OS, architecture, libc, extension, and `--asset` filters recorded by the previous `-D` install unless you pass new selection options, which replace the recorded set. Install records created by `-D` store these selection inputs and the source URL; they appear in `gtr list --installed --yaml`.
+`--update -D` resolves the target release first and fails without downloading when that tag is already installed. It reuses the OS, architecture, libc, extension, and `--asset` filters recorded by the previous `-D` install unless you pass new selection options, which replace the recorded set. It also keeps the kind of the installed file (for example an AppImage stays an AppImage), even if your preferences changed since; pass `--ext` to switch kinds. If the new release no longer has that kind, the update fails before downloading. Install records created by `-D` store these selection inputs and the source URL; they appear in `gtr list --installed --yaml`.
 
 > **Breaking changes:** `gtr download --ext` is now optional and narrows platform selection, so releases with several assets of the same kind no longer fail when one fits this machine. Release asset URLs now download that exact file instead of any asset with the same extension.
 
@@ -232,7 +234,35 @@ gitlab:
   token: null
 gitea:
   token: null
+assets:
+  linux:
+    preferred_extensions: []
+    preferred_variants: []
+  windows:
+    preferred_extensions: []
+    preferred_variants: [msvc]
+  macos:
+    preferred_extensions: []
+    preferred_variants: []
 ```
+
+### Asset preferences
+
+`assets.<os>` holds per-OS preferences for platform-based asset selection (`linux`, `windows`, or `macos`; the target OS chooses the list, so `--os windows` uses the Windows one):
+
+- `preferred_extensions`: asset kinds tried in order, as if each were `--ext`. The first kind that fits this machine wins; when none fits, selection works as without preferences. Kinds not installable on that OS (such as `.exe` under `linux`) are ignored and shown by `--dry-run`.
+- `preferred_variants`: words that only break ties, matched against whole words in asset names. The default `windows.preferred_variants: [msvc]` picks the MSVC build when a release ships both `gnu` and `msvc` Windows builds.
+
+```yaml
+assets:
+  linux:
+    preferred_extensions: [.AppImage, .tar.gz]   # case-insensitive
+  windows:
+    preferred_extensions: [.msi, .zip]
+    preferred_variants: [msvc]
+```
+
+Values are case-insensitive. Unknown OS sections or keys (for example a misspelled `prefered_extensions`) are rejected with an error naming the key. `--dry-run` reports which preference decided the selection.
 
 Custom providers are arbitrary top-level entries with `url` and `provider` keys.
 None is defined by default; add one to recognize URLs from a self-hosted instance:

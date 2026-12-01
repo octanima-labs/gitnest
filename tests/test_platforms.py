@@ -7,6 +7,7 @@ from packaging.tags import cpython_tags
 
 from gtr import platforms
 from gtr.platforms import (
+    AssetPreferences,
     AssetSelectionError,
     Platform,
     SelectionInputs,
@@ -397,3 +398,85 @@ def test_selection_inputs_round_trip() -> None:
     inputs = SelectionInputs(os="linux", arch="x86_64", libc="musl", ext=".tar.gz", filters=("musl",), source_url="u")
     assert SelectionInputs.from_record(inputs.as_record()) == inputs
     assert SelectionInputs.from_record(None) is None
+
+
+# --- configured preferences -------------------------------------------------
+
+
+def _pref(names: tuple[str, ...], target: Platform, prefs: AssetPreferences, **kwargs: object):
+    return select_assets(_assets(*names), target, preferences=prefs, **kwargs)  # type: ignore[arg-type]
+
+
+def test_preferred_appimage_beats_native_tarball() -> None:
+    result = _pref(NEOVIM, LINUX_GNU, AssetPreferences(extensions=(".AppImage", ".tar.gz")))
+    assert [asset.name for asset in result.candidates] == ["nvim.appimage"]
+    assert result.preference == ".appimage"
+    reasons = {decision.name: decision.reason for decision in result.decisions}
+    assert reasons["nvim-linux64.tar.gz"] == "not the preferred .appimage kind"
+
+
+def test_preferred_kind_missing_falls_through_to_next_entry() -> None:
+    names = ("tool-windows-x64.zip", "tool-linux-x64.tar.gz")
+    result = _pref(names, WINDOWS, AssetPreferences(extensions=(".msi", ".zip")))
+    assert [asset.name for asset in result.candidates] == ["tool-windows-x64.zip"]
+    assert result.preference == ".zip"
+
+
+def test_no_preference_fits_uses_default_selection() -> None:
+    result = _pref(NEOVIM, MACOS_ARM64, AssetPreferences(extensions=(".zip",)))
+    assert [asset.name for asset in result.candidates] == ["nvim-macos-arm64.tar.gz"]
+    assert result.preference is None
+
+
+def test_explicit_ext_replaces_extension_preferences() -> None:
+    result = _pref(NEOVIM, LINUX_GNU, AssetPreferences(extensions=(".AppImage",)), ext=".tar.gz")
+    assert [asset.name for asset in result.candidates] == ["nvim-linux64.tar.gz"]
+    assert result.preference is None
+
+
+def test_empty_preferences_match_default_selection() -> None:
+    for names, target in ((UV, LINUX_GNU), (NEOVIM, WINDOWS), (TAURI, MACOS_ARM64)):
+        assert _pref(names, target, AssetPreferences()).candidates == select_assets(_assets(*names), target).candidates
+
+
+def test_kinds_not_selectable_on_os_are_ignored() -> None:
+    result = _pref(NEOVIM, LINUX_GNU, AssetPreferences(extensions=(".exe", ".AppImage")))
+    assert result.ignored_preferences == (".exe",)
+    assert result.preference == ".appimage"
+
+
+def test_preferences_never_select_unsupported_or_wrong_platform_assets() -> None:
+    names = ("tool-linux-arm64.AppImage", "tool-linux-amd64.tar.gz")
+    result = _pref(names, LINUX_GNU, AssetPreferences(extensions=(".AppImage",)))
+    assert [asset.name for asset in result.candidates] == ["tool-linux-amd64.tar.gz"]
+    assert result.preference is None
+
+
+def test_msvc_variant_breaks_ripgrep_tie() -> None:
+    result = _pref(RIPGREP, WINDOWS, AssetPreferences(variants=("msvc",)))
+    assert [asset.name for asset in result.candidates] == ["ripgrep-14.1.1-x86_64-pc-windows-msvc.zip"]
+    assert result.variant == "msvc"
+
+
+def test_absent_variant_keeps_tie() -> None:
+    result = _pref(("tool-a.tar.gz", "tool-b.tar.gz"), LINUX_GNU, AssetPreferences(variants=("msvc",)))
+    assert len(result.candidates) == 2
+    assert result.variant is None
+
+
+def test_variant_matches_whole_tokens_only() -> None:
+    names = ("tool-windows-x64-gnueabihf.zip", "tool-windows-x64-static.zip")
+    result = _pref(names, WINDOWS, AssetPreferences(variants=("gnu",)))
+    assert len(result.candidates) == 2
+    assert result.variant is None
+
+
+def test_variant_never_removes_a_sole_candidate() -> None:
+    result = _pref(("tool-windows-gnu.zip",), WINDOWS, AssetPreferences(variants=("msvc",)))
+    assert [asset.name for asset in result.candidates] == ["tool-windows-gnu.zip"]
+
+
+def test_asset_preferences_normalize_values() -> None:
+    prefs = AssetPreferences(extensions=("AppImage", ".TAR.GZ"), variants=(" MSVC ",))
+    assert prefs.extensions == (".appimage", ".tar.gz")
+    assert prefs.variants == ("msvc",)

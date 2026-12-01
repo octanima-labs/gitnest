@@ -14,6 +14,11 @@ DEFAULTS = {
     "github": {"token": None},
     "gitlab": {"token": None},
     "gitea": {"token": None},
+    "assets": {
+        "linux": {"preferred_extensions": [], "preferred_variants": []},
+        "windows": {"preferred_extensions": [], "preferred_variants": ["msvc"]},
+        "macos": {"preferred_extensions": [], "preferred_variants": []},
+    },
 }
 
 
@@ -133,3 +138,53 @@ def test_config_editor_can_create_repair_or_cancel(
         assert user_config.read_text() == invalid
     else:
         assert not user_config.parent.exists()
+
+
+def test_asset_preference_defaults(user_config) -> None:
+    from gtr.platforms import AssetPreferences
+    from gtr.preferences import load_preferences
+
+    conf = _fresh_conf()
+
+    assert load_preferences("linux", conf) == AssetPreferences()
+    assert load_preferences("windows", conf) == AssetPreferences(variants=("msvc",))
+
+
+def test_asset_preferences_from_user_file_replace_default_lists(user_config) -> None:
+    from gtr.platforms import AssetPreferences
+    from gtr.preferences import load_preferences
+
+    user_config.parent.mkdir(parents=True)
+    user_config.write_text(
+        "assets:\n"
+        "  linux:\n"
+        "    preferred_extensions: [.AppImage, TAR.GZ]\n"
+        "  windows:\n"
+        "    preferred_variants: []\n"
+    )
+    conf = _fresh_conf()
+
+    assert load_preferences("linux", conf) == AssetPreferences(extensions=(".appimage", ".tar.gz"))
+    assert load_preferences("windows", conf) == AssetPreferences()
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ("assets:\n  debian:\n    preferred_extensions: [.deb]\n", "assets.debian"),
+        ("assets:\n  linux:\n    prefered_extensions: [.deb]\n", "assets.linux.prefered_extensions"),
+        ("assets:\n  linux:\n    preferred_extensions: .deb\n", "assets.linux.preferred_extensions must be a list"),
+        ("assets:\n  linux:\n    preferred_variants: ['']\n", "non-empty strings"),
+    ],
+)
+def test_invalid_asset_preferences_name_the_key(user_config, content, message) -> None:
+    from gtr.preferences import load_preferences
+
+    user_config.parent.mkdir(parents=True)
+    user_config.write_text(content)
+    conf = _fresh_conf()
+
+    with pytest.raises(ValueError, match=message) as exc:
+        load_preferences("linux", conf)
+    if "debian" in content:
+        assert "linux, windows, macos" in str(exc.value)

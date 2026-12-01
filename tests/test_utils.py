@@ -94,10 +94,11 @@ def _write_install_record(
     link_paths: tuple[Path, ...] = (),
     shortcut_paths: tuple[Path, ...] = (),
     pipx_name: str | None = None,
+    source_name: str = "tool.zip",
 ) -> Path:
     destination = app_dir / owner / repo / tag
     destination.mkdir(parents=True, exist_ok=True)
-    source_path = destination / "tool.zip"
+    source_path = destination / source_name
     source_path.write_bytes(b"source")
     (destination / "bin").mkdir(exist_ok=True)
     executable = destination / "bin" / "tool"
@@ -1497,6 +1498,7 @@ def test_install_rejects_unsupported_files(monkeypatch, tmp_path) -> None:
 # --- install_from_url -------------------------------------------------------
 
 GITHUB_API = "https://api.github.com/repos/apple/swift-protobuf"
+TARBALL = "tool-x86_64-unknown-linux-gnu.tar.gz"
 
 
 def _tar_bytes(tmp_path: Path, files: dict[str, bytes]) -> bytes:
@@ -1653,7 +1655,7 @@ def _set_record_selection(app_dir: Path, selection: dict | None) -> None:
 def test_install_from_url_update_reuses_recorded_selection(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     _url_env(monkeypatch, app_dir)
-    _write_install_record(app_dir, tag="v1.0.0")
+    _write_install_record(app_dir, tag="v1.0.0", source_name=TARBALL)
     _set_record_selection(
         app_dir,
         {"os": "linux", "arch": "x86_64", "libc": "gnu", "ext": None, "filters": ["musl"], "source_url": "u"},
@@ -1676,7 +1678,7 @@ def test_install_from_url_update_reuses_recorded_selection(monkeypatch, tmp_path
 def test_install_from_url_update_options_replace_recorded_selection(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     _url_env(monkeypatch, app_dir)
-    _write_install_record(app_dir, tag="v1.0.0")
+    _write_install_record(app_dir, tag="v1.0.0", source_name=TARBALL)
     _set_record_selection(
         app_dir,
         {"os": "linux", "arch": "x86_64", "libc": "gnu", "ext": None, "filters": ["musl"], "source_url": "u"},
@@ -1694,7 +1696,7 @@ def test_install_from_url_update_options_replace_recorded_selection(monkeypatch,
 def test_install_from_url_update_without_recorded_selection_detects_platform(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     _url_env(monkeypatch, app_dir)
-    _write_install_record(app_dir, tag="v1.0.0")
+    _write_install_record(app_dir, tag="v1.0.0", source_name=TARBALL)
     _serve_release("releases/latest", "v1.1.0", _platform_assets(tmp_path))
 
     result = install_from_url("https://github.com/apple/swift-protobuf", update=True, no_links=True)
@@ -1769,3 +1771,130 @@ def test_resolve_install_url_reports_without_side_effects(monkeypatch, tmp_path)
     assert resolution.report()["selected"] == "tool-x86_64-unknown-linux-gnu.tar.gz"
     assert _download_calls() == []
     assert not app_dir.exists()
+
+
+def _appimage_assets(tmp_path: Path) -> dict[str, bytes]:
+    return {
+        "tool-x86_64.AppImage": b"appimage",
+        "tool-x86_64-unknown-linux-gnu.tar.gz": _tar_bytes(tmp_path, {"tool/bin/gnu": b"gnu"}),
+    }
+
+
+class _PrefConf(_Conf):
+    def __init__(self, app_dir: Path, assets: dict) -> None:
+        super().__init__(app_dir)
+        self.assets = assets
+
+    def get(self, key: str) -> object:
+        if key == "assets":
+            return self.assets
+        return super().get(key)
+
+
+@responses.activate
+def test_install_from_url_applies_configured_preferences(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    monkeypatch.setattr(remotes, "CONF", _PrefConf(app_dir, {"linux": {"preferred_extensions": [".AppImage"]}}))
+    _serve_release("releases/latest", "v1.0.0", _appimage_assets(tmp_path))
+
+    result = install_from_url("https://github.com/apple/swift-protobuf", no_links=True)
+
+    assert result.download.filename == "tool-x86_64.AppImage"
+
+
+@responses.activate
+def test_update_keeps_installed_kind_despite_preferences(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    monkeypatch.setattr(remotes, "CONF", _PrefConf(app_dir, {"linux": {"preferred_extensions": [".tar.gz"]}}))
+    _write_install_record(app_dir, tag="v1.0.0", kind="appimage", source_name="tool-x86_64.AppImage")
+    _serve_release("releases/latest", "v1.1.0", _appimage_assets(tmp_path))
+
+    resolution = resolve_install_url("https://github.com/apple/swift-protobuf", update=True)
+
+    assert resolution.report()["selected"] == "tool-x86_64.AppImage"
+    assert resolution.inputs.ext == ".appimage"
+
+
+@responses.activate
+def test_update_kind_lock_applies_to_records_without_selection(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _write_install_record(app_dir, tag="v1.0.0", kind="appimage", source_name="tool-x86_64.AppImage")
+    _serve_release("releases/latest", "v1.1.0", _appimage_assets(tmp_path))
+
+    resolution = resolve_install_url("https://github.com/apple/swift-protobuf", update=True)
+
+    assert resolution.report()["selected"] == "tool-x86_64.AppImage"
+
+
+@responses.activate
+def test_update_fails_before_download_when_installed_kind_is_gone(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _write_install_record(app_dir, tag="v1.0.0", kind="appimage", source_name="tool-x86_64.AppImage")
+    _serve_release("releases/latest", "v1.1.0", _platform_assets(tmp_path))
+
+    with pytest.raises(platforms.AssetSelectionError) as exc:
+        install_from_url("https://github.com/apple/swift-protobuf", update=True, no_links=True)
+
+    assert "No release asset matches extension: .appimage" in str(exc.value)
+    assert "pass --ext to choose another kind" in "\n".join(exc.value.__notes__)
+    assert _download_calls() == []
+
+
+@responses.activate
+def test_update_explicit_ext_changes_kind(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _write_install_record(app_dir, tag="v1.0.0", kind="appimage", source_name="tool-x86_64.AppImage")
+    _serve_release("releases/latest", "v1.1.0", _appimage_assets(tmp_path))
+
+    resolution = resolve_install_url("https://github.com/apple/swift-protobuf", update=True, ext=".tar.gz")
+
+    assert resolution.report()["selected"] == "tool-x86_64-unknown-linux-gnu.tar.gz"
+
+
+@responses.activate
+def test_download_for_windows_uses_windows_preferences(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    monkeypatch.setattr(remotes, "CONF", _PrefConf(app_dir, {"windows": {"preferred_extensions": [".msi"]}}))
+    _serve_release("releases/latest", "v1.0.0", {"tool-x64.msi": b"msi", "tool-windows-x64.zip": b"zip"})
+
+    resolution = remotes.Github(owner="apple", repo="swift-protobuf").resolve_asset(
+        platform=Platform("windows", "x86_64")
+    )
+    report = resolution.report()
+
+    assert report["selected"] == "tool-x64.msi"
+    assert report["preference"] == ".msi"
+
+
+@responses.activate
+def test_dry_run_report_lists_ignored_preferences(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    monkeypatch.setattr(
+        remotes, "CONF", _PrefConf(app_dir, {"linux": {"preferred_extensions": [".exe", ".AppImage"]}})
+    )
+    _serve_release("releases/latest", "v1.0.0", _appimage_assets(tmp_path))
+
+    report = resolve_install_url("https://github.com/apple/swift-protobuf").report()
+
+    assert report["preference"] == ".appimage"
+    assert report["ignored_preferences"] == [".exe"]
+
+
+def test_invalid_preferences_fail_platform_selection(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    monkeypatch.setattr(remotes, "CONF", _PrefConf(app_dir, {"debian": {"preferred_extensions": [".deb"]}}))
+    release = ReleaseInfo(
+        id=1, tag_name="v1.0.0", name=None, url="u", created_at=None, published_at=None,
+        classification="stable", assets=(), raw={},
+    )
+
+    with pytest.raises(ValueError, match="assets.debian"):
+        remotes.Github(owner="apple", repo="swift-protobuf").resolve_asset(release=release)

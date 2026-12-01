@@ -1424,3 +1424,30 @@ def test_install_help_shows_one_step_install(capsys) -> None:
     assert "-D, --download" in out
     assert "gtr install -D https://github.com/OWNER/REPO" in out
     assert "--dry-run" in out
+
+
+def test_download_dry_run_names_deciding_and_ignored_preferences(monkeypatch, capsys) -> None:
+    from gtr.platforms import AssetPreferences
+
+    def asset(asset_id: int, name: str) -> AssetInfo:
+        return AssetInfo(
+            id=asset_id, name=name, size=1, download_url=f"https://example.test/{name}",
+            content_type=None, created_at=None, updated_at=None, raw={},
+        )
+
+    assets = (asset(1, "nvim-linux64.tar.gz"), asset(2, "nvim.appimage"))
+    selection = select_assets(
+        assets, Platform("linux", "x86_64", "gnu"), preferences=AssetPreferences(extensions=(".exe", ".AppImage"))
+    )
+    resolution = AssetResolution(
+        release=_release(), inputs=SelectionInputs(os="linux", arch="x86_64", libc="gnu"), selection=selection
+    )
+    monkeypatch.setattr(Github, "resolve_asset", lambda self, *args, **kwargs: resolution)
+
+    cli.main(["download", "--dry-run", "--url", "https://github.com/apple/swift-protobuf"])
+
+    out = capsys.readouterr().out
+    assert "Decided by preference: .appimage" in out
+    assert "Ignored on linux: .exe" in out
+    assert "  excluded   nvim-linux64.tar.gz (not the preferred .appimage kind)" in out
+    assert "Result: selected nvim.appimage" in out

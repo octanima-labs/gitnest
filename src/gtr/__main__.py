@@ -130,6 +130,12 @@ def _print_resolution(resolution: AssetResolution, *, yaml_output: bool) -> None
     for item in report["assets"]:
         reason = f" ({item['reason']})" if item["reason"] else ""
         print(f"  {item['status']:<9}  {item['name']}{reason}")
+    if report["preference"]:
+        print(f"Decided by preference: {report['preference']}")
+    if report["variant"]:
+        print(f"Tie broken by variant: {report['variant']}")
+    if report["ignored_preferences"] and platform is not None:
+        print(f"Ignored on {platform['os']}: {', '.join(report['ignored_preferences'])}")
     result = report["result"]
     if result == "selected":
         print(f"Result: selected {report['selected']}")
@@ -581,7 +587,7 @@ def _add_repo_args(parser: ArgumentParser) -> None:
 def _add_selection_args(parser: ArgumentParser, *, scope: str) -> None:
     parser.add_argument(
         "--ext",
-        help=f"asset kind, e.g. .tar.gz, .zip, .AppImage, or .whl; narrows platform selection{scope}",
+        help=f"asset kind, e.g. .tar.gz, .zip, .AppImage, or .whl; replaces configured preferred_extensions{scope}",
     )
     parser.add_argument("--os", help=f"target OS instead of this machine: linux, windows, or macos{scope}")
     parser.add_argument(
@@ -694,9 +700,11 @@ def _parser() -> ArgumentParser:
         description=(
             "Download into APP_DIR/owner/repo/tag/filename. gtr picks the release asset\n"
             "for this machine (OS, architecture, Linux libc); --ext, --os, --arch, and\n"
-            "--asset narrow or override that choice. Ties prompt on an interactive\n"
-            "terminal and fail otherwise. Release asset URLs download that exact file;\n"
-            "archive URLs download the source archive. Existing destinations cause an error."
+            "--asset narrow or override that choice. Configured assets.<os> preferences\n"
+            "(gtr config) choose the kind and break ties; --ext replaces the kind list.\n"
+            "Remaining ties prompt on an interactive terminal and fail otherwise. Release\n"
+            "asset URLs download that exact file; archive URLs download the source archive.\n"
+            "Existing destinations cause an error."
         ),
         formatter_class=RawDescriptionHelpFormatter,
         epilog=(
@@ -738,8 +746,9 @@ def _parser() -> ArgumentParser:
             "/releases/download/TAG/FILE (exact file), and /archive/refs/tags/TAG.ext URLs.\n"
             "An already downloaded file of the expected size is reused; if the install\n"
             "fails, the downloaded file is kept and the error shows how to retry.\n"
-            "--update -D checks the target tag before downloading and reuses the previous\n"
-            "install's selection options unless new ones are given.\n\n"
+            "--update -D checks the target tag before downloading, reuses the previous\n"
+            "install's selection options unless new ones are given, and keeps the installed\n"
+            "asset kind (e.g. AppImage) over configured preferences unless --ext is given.\n\n"
             "Without link flags, new installs prompt for executables only on interactive stdin;\n"
             "non-interactive installs skip links. Explicit links also create user-menu shortcuts.\n"
             "Updates reuse old links where possible and uninstall the old record first;\n"
@@ -818,7 +827,8 @@ def _parser() -> ArgumentParser:
         "config", help="Edit the user configuration",
         description="Open the user configuration file (on Linux, ~/.config/gtr/conf.yaml) in Confease's "
         "embedded terminal editor. A missing file opens with the built-in defaults as comments. "
-        "Configure APP_DIR and github.token here; malformed files can be repaired.",
+        "Configure APP_DIR, github.token, and per-OS assets.<os>.preferred_extensions/"
+        "preferred_variants here; malformed files can be repaired.",
         epilog="F2/F3 validates and saves; Ctrl-Q cancels without changes. An interactive terminal is required. "
         "Example: gtr config. --yaml reports the config path, not configuration values.",
     )
