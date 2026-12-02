@@ -36,6 +36,9 @@ class _Conf:
 def _isolated_providers(monkeypatch, tmp_path) -> None:
     # Provider names come from remotes.CONF; keep the real user configuration out of tests.
     monkeypatch.setattr(remotes, "CONF", _Conf(tmp_path / "apps"))
+    # Launchers and shortcuts go under tmp_path, never the real ~/.local.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_BIN_HOME", str(tmp_path / "bin"))
 
 
 def _tar_archive(path: Path, files: dict[str, bytes]) -> None:
@@ -114,7 +117,16 @@ def _write_install_record(
     (destination / "bin").mkdir(exist_ok=True)
     executable = destination / "bin" / "tool"
     executable.write_bytes(b"run")
-    metadata_path = app_dir / ".gtr"
+    # Launchers that do not exist yet are created as gtr would, pointing to the executable.
+    for link in link_paths:
+        if not (link.exists() or link.is_symlink()):
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(executable)
+    for shortcut in shortcut_paths:
+        if not shortcut.exists():
+            shortcut.parent.mkdir(parents=True, exist_ok=True)
+            shortcut.write_text(f'[Desktop Entry]\nExec="{executable}"\n')
+    metadata_path = app_dir / "installs.yaml"
     repo_key = f"{provider}/{owner}/{repo}"
     metadata = yaml.safe_load(metadata_path.read_text()) if metadata_path.exists() else None
     if metadata is None:
@@ -204,7 +216,7 @@ def test_install_records_metadata_for_successful_installs(monkeypatch, tmp_path)
 
     result = install(archive_path, links=(("Toolbox", "bin/run"),))
 
-    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
+    metadata = yaml.safe_load((app_dir / "installs.yaml").read_text())
     install_record = metadata["repos"]["github/apple/swift-protobuf"]["installs"][0]
     assert metadata["version"] == 2
     assert install_record["status"] == "installed"
@@ -234,7 +246,7 @@ def test_install_metadata_keeps_multiple_records_per_repo(monkeypatch, tmp_path)
     install(first)
     install(second)
 
-    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
+    metadata = yaml.safe_load((app_dir / "installs.yaml").read_text())
     installs = metadata["repos"]["github/apple/swift-protobuf"]["installs"]
     assert [record["tag"] for record in installs] == ["v1.0.0", "v2.0.0"]
     assert installs[0]["id"] != installs[1]["id"]
@@ -350,7 +362,7 @@ def test_same_repository_on_two_providers_is_kept_apart(monkeypatch, tmp_path) -
     for path in sources:
         install(path, no_links=True)
 
-    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
+    metadata = yaml.safe_load((app_dir / "installs.yaml").read_text())
     assert sorted(metadata["repos"]) == ["corp/apple/swift-protobuf", "github/apple/swift-protobuf"]
     assert (app_dir / "corp" / "apple" / "swift-protobuf" / "v1.0.0" / "bin" / "run").read_bytes() == b"corp"
     assert [provider.name for provider in list_apps().providers] == ["corp", "github"]
@@ -392,7 +404,7 @@ def test_relative_source_is_recorded_absolute_and_uninstalls_from_elsewhere(monk
 
     install(Path("apps/github/apple/swift-protobuf/v1.0.0/Tool.AppImage"), no_links=True)
 
-    [record] = yaml.safe_load((app_dir / ".gtr").read_text())["repos"]["github/apple/swift-protobuf"]["installs"]
+    [record] = yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"]["github/apple/swift-protobuf"]["installs"]
     destination = app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0"
     assert record["source_path"] == str(path)
     assert record["destination"] == str(destination)
@@ -404,28 +416,21 @@ def test_relative_source_is_recorded_absolute_and_uninstalls_from_elsewhere(monk
     assert not destination.exists()
 
 
-def _write_v1_metadata(app_dir: Path, repos: dict) -> None:
-    app_dir.mkdir(parents=True, exist_ok=True)
-    (app_dir / ".gtr").write_text(yaml.safe_dump({"version": 1, "repos": repos}))
-
-
-def test_previous_metadata_format_with_records_fails(monkeypatch, tmp_path) -> None:
+def test_unknown_metadata_version_fails_naming_file(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
-    _write_v1_metadata(
-        app_dir,
-        {"laurent22/joplin": {"owner": "laurent22", "repo": "joplin", "installs": [{"id": "x", "status": "installed"}]}},
-    )
+    app_dir.mkdir()
+    (app_dir / "installs.yaml").write_text(yaml.safe_dump({"version": 99, "repos": {}}))
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    with pytest.raises(ValueError, match=r"\.gtr uses format version 1") as excinfo:
+    with pytest.raises(ValueError, match=r"installs\.yaml uses format version 99"):
         list_apps(installed=True)
 
-    assert "previous gtr version" in str(excinfo.value)
 
-
-def test_previous_metadata_format_without_records_is_upgraded(monkeypatch, tmp_path) -> None:
+def test_earlier_metadata_file_is_left_untouched(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
-    _write_v1_metadata(app_dir, {})
+    app_dir.mkdir()
+    earlier = yaml.safe_dump({"version": 1, "repos": {"laurent22/joplin": {"installs": [{"id": "x"}]}}})
+    (app_dir / ".gtr").write_text(earlier)
     archive_path = _downloaded_path(app_dir, "tool.zip")
     _zip_archive(archive_path, {"tool/bin/run": b"run"})
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
@@ -433,8 +438,8 @@ def test_previous_metadata_format_without_records_is_upgraded(monkeypatch, tmp_p
     assert list_apps(installed=True).providers == ()
     install(archive_path, no_links=True)
 
-    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
-    assert metadata["version"] == 2
+    assert (app_dir / ".gtr").read_text() == earlier
+    metadata = yaml.safe_load((app_dir / "installs.yaml").read_text())
     assert list(metadata["repos"]) == ["github/apple/swift-protobuf"]
 
 
@@ -453,7 +458,7 @@ def test_install_zip_creates_explicit_shortcut_and_bin_link(monkeypatch, tmp_pat
     )
 
     executable = app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "bin" / "run"
-    link = app_dir / "bin" / "Toolbox"
+    link = tmp_path / "bin" / "Toolbox"
     shortcut = home / ".local" / "share" / "applications" / "gtr-Toolbox.desktop"
     assert result.executable_paths == (executable,)
     assert result.link_paths == (link,)
@@ -472,12 +477,8 @@ class _TTY(io.StringIO):
 
 def test_uninstall_removes_launchers_destination_and_metadata(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
-    link = app_dir / "bin" / "Toolbox"
+    link = tmp_path / "bin" / "Toolbox"
     shortcut = tmp_path / "home" / ".local" / "share" / "applications" / "gtr-Toolbox.desktop"
-    link.parent.mkdir(parents=True)
-    shortcut.parent.mkdir(parents=True)
-    link.write_bytes(b"link")
-    shortcut.write_bytes(b"shortcut")
     destination = _write_install_record(
         app_dir,
         link_paths=(link,),
@@ -495,14 +496,12 @@ def test_uninstall_removes_launchers_destination_and_metadata(monkeypatch, tmp_p
     assert not link.exists()
     assert not shortcut.exists()
     assert not destination.exists()
-    assert yaml.safe_load((app_dir / ".gtr").read_text()) == {"version": 2, "repos": {}}
+    assert yaml.safe_load((app_dir / "installs.yaml").read_text()) == {"version": 2, "repos": {}}
 
 
 def test_uninstall_keep_source_keeps_destination_files(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
-    link = app_dir / "bin" / "Toolbox"
-    link.parent.mkdir(parents=True)
-    link.write_bytes(b"link")
+    link = tmp_path / "bin" / "Toolbox"
     destination = _write_install_record(app_dir, link_paths=(link,))
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
@@ -512,7 +511,7 @@ def test_uninstall_keep_source_keeps_destination_files(monkeypatch, tmp_path) ->
     assert result.kept_paths == (destination,)
     assert destination.exists()
     assert not link.exists()
-    assert yaml.safe_load((app_dir / ".gtr").read_text()) == {"version": 2, "repos": {}}
+    assert yaml.safe_load((app_dir / "installs.yaml").read_text()) == {"version": 2, "repos": {}}
 
 
 def test_uninstall_fails_with_choices_when_multiple_records_are_noninteractive(
@@ -545,7 +544,7 @@ def test_uninstall_prompts_when_multiple_records_match(monkeypatch, tmp_path) ->
     assert result.install_id == "second"
     assert first.exists()
     assert not second.exists()
-    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
+    metadata = yaml.safe_load((app_dir / "installs.yaml").read_text())
     installs = metadata["repos"]["github/apple/swift-protobuf"]["installs"]
     assert [record["id"] for record in installs] == ["first"]
 
@@ -582,7 +581,7 @@ def test_uninstall_blocks_shared_tag_directory(monkeypatch, tmp_path) -> None:
         uninstall("swift-protobuf", install_id="first")
 
     assert destination.exists()
-    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
+    metadata = yaml.safe_load((app_dir / "installs.yaml").read_text())
     assert len(metadata["repos"]["github/apple/swift-protobuf"]["installs"]) == 2
 
 
@@ -615,7 +614,7 @@ def test_uninstall_runs_pipx_best_effort_and_deletes_metadata(monkeypatch, tmp_p
     assert result.pipx_exit_code == 1
     assert result.notes == ("pipx uninstall for tool exited with code 1.",)
     assert not destination.exists()
-    assert yaml.safe_load((app_dir / ".gtr").read_text()) == {"version": 2, "repos": {}}
+    assert yaml.safe_load((app_dir / "installs.yaml").read_text()) == {"version": 2, "repos": {}}
 
 
 def test_uninstall_windows_installer_removes_source_only_and_notes_manual_uninstall(
@@ -638,9 +637,7 @@ def test_uninstall_windows_installer_removes_source_only_and_notes_manual_uninst
 def test_update_trusted_archive_replaces_old_record_and_infers_links(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     home = tmp_path / "home"
-    old_link = app_dir / "bin" / "Toolbox"
-    old_link.parent.mkdir(parents=True)
-    old_link.write_bytes(b"old link")
+    old_link = tmp_path / "bin" / "Toolbox"
     old_destination = _write_install_record(app_dir, link_paths=(old_link,))
     new_archive = _downloaded_tag_path(app_dir, "v2.0.0", "tool.zip")
     _zip_archive(new_archive, {"tool/bin/tool": b"#!/bin/sh\nexit 0\n"})
@@ -659,7 +656,7 @@ def test_update_trusted_archive_replaces_old_record_and_infers_links(monkeypatch
     assert (new_destination / "bin" / "tool").exists()
     assert old_link.is_symlink()
     assert old_link.resolve() == new_destination / "bin" / "tool"
-    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
+    metadata = yaml.safe_load((app_dir / "installs.yaml").read_text())
     installs = metadata["repos"]["github/apple/swift-protobuf"]["installs"]
     assert [record["tag"] for record in installs] == ["v2.0.0"]
 
@@ -762,9 +759,7 @@ def test_update_fails_on_ambiguous_old_record_without_tty(monkeypatch, tmp_path)
 def test_update_explicit_links_replace_inferred_links(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     home = tmp_path / "home"
-    old_link = app_dir / "bin" / "Toolbox"
-    old_link.parent.mkdir(parents=True)
-    old_link.write_bytes(b"old link")
+    old_link = tmp_path / "bin" / "Toolbox"
     _write_install_record(app_dir, link_paths=(old_link,))
     new_archive = _downloaded_tag_path(app_dir, "v2.0.0", "tool.zip")
     _zip_archive(new_archive, {"tool/bin/tool": b"#!/bin/sh\nexit 0\n"})
@@ -774,7 +769,7 @@ def test_update_explicit_links_replace_inferred_links(monkeypatch, tmp_path) -> 
 
     result = update(new_archive, links=(("Other", "bin/tool"),))
 
-    new_link = app_dir / "bin" / "Other"
+    new_link = tmp_path / "bin" / "Other"
     assert result.install.link_paths == (new_link,)
     assert not old_link.exists()
     assert new_link.is_symlink()
@@ -837,7 +832,7 @@ def test_install_zip_prompts_for_detected_executables(monkeypatch, tmp_path) -> 
 
     executable = app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "myapp"
     assert result.executable_paths == (executable,)
-    assert result.link_paths == (app_dir / "bin" / "swift-protobuf",)
+    assert result.link_paths == (tmp_path / "bin" / "swift-protobuf",)
 
 
 def test_install_zip_skips_shortcut_when_noninteractive(monkeypatch, tmp_path) -> None:
@@ -966,7 +961,7 @@ def test_ensure_path_appends_to_detected_bashrc(monkeypatch, tmp_path) -> None:
 
     result = utils.ensure_path()
 
-    target = app_dir / "bin"
+    target = tmp_path / "bin"
     bashrc = home / ".bashrc"
     assert result.target_path == target
     assert result.changed is True
@@ -980,7 +975,7 @@ def test_ensure_path_appends_to_detected_bashrc(monkeypatch, tmp_path) -> None:
 def test_ensure_path_skips_when_already_in_runtime_path(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     home = tmp_path / "home"
-    target = app_dir / "bin"
+    target = tmp_path / "bin"
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
     monkeypatch.setattr(utils.sys, "platform", "linux")
     monkeypatch.setenv("HOME", str(home))
@@ -1001,7 +996,7 @@ def test_ensure_path_skips_when_detected_shell_file_already_contains_path(
 ) -> None:
     app_dir = tmp_path / "apps"
     home = tmp_path / "home"
-    target = app_dir / "bin"
+    target = tmp_path / "bin"
     zshrc = home / ".zshrc"
     zshrc.parent.mkdir(parents=True)
     zshrc.write_text(f"export PATH=\"$PATH\":{target}\n")
@@ -1059,7 +1054,7 @@ def test_ensure_path_updates_windows_user_path_registry(monkeypatch, tmp_path) -
     assert result.changed is True
     assert result.method == "windows_registry"
     assert result.registry_key == r"HKEY_CURRENT_USER\Environment\Path"
-    assert registry_data["Path"] == f"C:\\Windows;{app_dir / 'bin'}"
+    assert registry_data["Path"] == f"C:\\Windows;{tmp_path / 'bin'}"
     assert registry_data["value_type"] == "1"
 
 
@@ -1081,7 +1076,7 @@ def test_ensure_path_uses_powershell_profile_when_windows_registry_fails(
     assert result.changed is True
     assert result.method == "powershell_profile"
     assert result.modified_path == profile
-    assert str(app_dir / "bin") in profile.read_text()
+    assert str(tmp_path / "bin") in profile.read_text()
 
 
 class _Process:
@@ -1280,7 +1275,7 @@ def test_install_untrusted_standalone_exe_creates_windows_wrappers(monkeypatch, 
     )
 
     installed_path = app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "tool.exe"
-    link = app_dir / "bin" / "Toolbox.cmd"
+    link = tmp_path / "bin" / "Toolbox.cmd"
     shortcut = appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "GTR" / "Toolbox.cmd"
     assert result.executable_paths == (installed_path,)
     assert result.link_paths == (link,)
@@ -1319,7 +1314,7 @@ def test_install_appimage_bin_link_uses_absolute_target(monkeypatch, tmp_path) -
 
     result = install(path, links=(("Toolbox", "Tool.AppImage"),))
 
-    link = app_dir / "bin" / "Toolbox"
+    link = tmp_path / "bin" / "Toolbox"
     assert result.executable_paths == (path,)
     assert result.link_paths == (link,)
     assert link.is_symlink()
@@ -1337,7 +1332,7 @@ def test_install_appimage_bin_link_resolves_relative_app_dir(monkeypatch, tmp_pa
 
     result = install(path, links=(("Toolbox", "Tool.AppImage"),))
 
-    link = app_dir / "bin" / "Toolbox"
+    link = tmp_path / "bin" / "Toolbox"
     expected = (tmp_path / path).resolve(strict=False)
     assert result.executable_paths == (expected,)
     assert link.is_symlink()
@@ -1474,7 +1469,7 @@ def test_install_pipx_archive_deletes_source_on_success(monkeypatch, tmp_path) -
     assert result.pipx_name == "tool"
     assert result.source_removed is True
     assert not path.exists()
-    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
+    metadata = yaml.safe_load((app_dir / "installs.yaml").read_text())
     assert metadata["repos"]["github/apple/swift-protobuf"]["installs"][0]["pipx_name"] == "tool"
 
 
@@ -1553,7 +1548,7 @@ def test_install_pipx_keeps_source_on_nonzero_exit(monkeypatch, tmp_path) -> Non
     assert result.exit_code == 1
     assert result.source_removed is False
     assert path.exists()
-    assert not (app_dir / ".gtr").exists()
+    assert not (app_dir / "installs.yaml").exists()
 
 
 def test_install_pipx_requires_parseable_name_when_suffix_is_omitted(monkeypatch, tmp_path) -> None:
@@ -1571,7 +1566,7 @@ def test_install_pipx_requires_parseable_name_when_suffix_is_omitted(monkeypatch
         install(path, pipx=True)
 
     assert path.exists()
-    assert not (app_dir / ".gtr").exists()
+    assert not (app_dir / "installs.yaml").exists()
 
 
 def test_install_pipx_rejects_unsupported_extension(monkeypatch, tmp_path) -> None:
@@ -1688,7 +1683,7 @@ def _download_calls() -> list[str]:
 
 
 def _records(app_dir: Path) -> list[dict]:
-    metadata = yaml.safe_load((app_dir / ".gtr").read_text())
+    metadata = yaml.safe_load((app_dir / "installs.yaml").read_text())
     return metadata["repos"]["github/apple/swift-protobuf"]["installs"]
 
 
@@ -1782,7 +1777,7 @@ def test_install_from_url_update_rejects_installed_tag_without_download(monkeypa
 
 
 def _set_record_selection(app_dir: Path, selection: dict | None) -> None:
-    metadata_path = app_dir / ".gtr"
+    metadata_path = app_dir / "installs.yaml"
     metadata = yaml.safe_load(metadata_path.read_text())
     metadata["repos"]["github/apple/swift-protobuf"]["installs"][0]["selection"] = selection
     metadata_path.write_text(yaml.safe_dump(metadata, sort_keys=False))
@@ -1923,7 +1918,7 @@ def test_install_from_url_failure_keeps_download_and_retry_reuses_it(monkeypatch
     assert f"Downloaded file kept at {downloaded}" in notes
     assert "Retry with: gtr install" in notes
     assert downloaded.exists()
-    assert not (app_dir / ".gtr").exists()
+    assert not (app_dir / "installs.yaml").exists()
 
     rmtree(conflict.parent)
     result = install_from_url("https://github.com/apple/swift-protobuf", no_links=True)
@@ -2167,7 +2162,7 @@ def test_install_from_url_hands_off_preferred_deb(monkeypatch, tmp_path) -> None
     assert result.handoff.package_manager == "apt"
     assert result.handoff.command == f"sudo apt install {path} && gtr install --confirm {path}"
     assert path.read_bytes() == b"deb-bytes"
-    assert not (app_dir / ".gtr").exists()
+    assert not (app_dir / "installs.yaml").exists()
 
 
 @responses.activate
@@ -2263,7 +2258,7 @@ def test_confirm_rejects_missing_or_other_version(monkeypatch, tmp_path, install
     with pytest.raises(ValueError, match=message):
         confirm_system_package(path)
     assert path.exists()
-    assert not (app_dir / ".gtr").exists()
+    assert not (app_dir / "installs.yaml").exists()
 
 
 def test_confirm_replaces_previous_version_record(monkeypatch, tmp_path) -> None:
@@ -2302,7 +2297,7 @@ def test_uninstall_system_package_hands_off_then_confirms(monkeypatch, tmp_path)
     removed = uninstall("apple/swift-protobuf", install_id=record_id, confirm=True)
 
     assert removed.metadata_removed is True
-    assert "github/apple/swift-protobuf" not in yaml.safe_load((app_dir / ".gtr").read_text())["repos"]
+    assert "github/apple/swift-protobuf" not in yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"]
     assert not (app_dir / "github" / "apple" / "swift-protobuf" / "v1.2.0").exists()
 
 
@@ -2340,3 +2335,197 @@ def test_local_update_rejects_system_package_records(monkeypatch, tmp_path) -> N
 
     with pytest.raises(ValueError, match="install --update -D"):
         update(new_source)
+
+
+def _linux_launcher_env(monkeypatch, app_dir: Path) -> None:
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+
+
+def _desktop_path(tmp_path: Path, name: str) -> Path:
+    return tmp_path / "home" / ".local" / "share" / "applications" / f"gtr-{name}.desktop"
+
+
+def test_launcher_directory_follows_configured_bin_dir(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(archive_path, {"tool/bin/run": b"#!/bin/sh\nexit 0\n"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir, BIN_DIR=tmp_path / "custom-bin"))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+
+    result = install(archive_path, links=(("tool", "bin/run"),))
+
+    assert result.link_paths == (tmp_path / "custom-bin" / "tool",)
+    assert not (tmp_path / "bin").exists()
+
+
+def test_launcher_conflict_fails_before_creating_anything(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(archive_path, {"tool/bin/a": b"#!/bin/sh\n", "tool/bin/b": b"#!/bin/sh\n"})
+    _linux_launcher_env(monkeypatch, app_dir)
+    taken = tmp_path / "bin" / "b"
+    taken.parent.mkdir(parents=True)
+    taken.write_text("other tool")
+
+    with pytest.raises(FileExistsError, match=r"--link NAME:PATH") as excinfo:
+        install(archive_path, links=(("a", "bin/a"), ("b", "bin/b")))
+
+    assert str(taken) in str(excinfo.value)
+    assert taken.read_text() == "other tool"
+    assert not (tmp_path / "bin" / "a").exists()
+    assert not _desktop_path(tmp_path, "a").exists()
+    assert archive_path.exists()
+    assert sorted(path.name for path in archive_path.parent.iterdir()) == ["tool.zip"]
+    assert not (app_dir / "installs.yaml").exists()
+
+
+def test_launcher_conflict_with_broken_symlink(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool.tar.gz")
+    _tar_archive(archive_path, {"tool/bin/run": b"#!/bin/sh\n"})
+    _linux_launcher_env(monkeypatch, app_dir)
+    broken = tmp_path / "bin" / "tool"
+    broken.parent.mkdir(parents=True)
+    broken.symlink_to(tmp_path / "gone")
+
+    with pytest.raises(FileExistsError, match="Launcher path already exists"):
+        install(archive_path, links=(("tool", "bin/run"),))
+
+    assert broken.is_symlink()
+    assert archive_path.exists()
+    assert not (archive_path.parent / "bin").exists()
+
+
+def test_untrusted_archive_conflict_removes_new_destination_and_retry_succeeds(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = tmp_path / "tool.zip"
+    _zip_archive(archive_path, {"tool/bin/run": b"#!/bin/sh\n"})
+    _linux_launcher_env(monkeypatch, app_dir)
+    taken = tmp_path / "bin" / "tool"
+    taken.parent.mkdir(parents=True)
+    taken.write_text("other tool")
+    context = {"untrusted": True, "provider": "github", "owner": "apple", "repo": "swift-protobuf", "tag": "v1.0.0"}
+
+    with pytest.raises(FileExistsError):
+        install(archive_path, links=(("tool", "bin/run"),), **context)
+
+    destination = app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0"
+    assert not destination.exists()
+    assert archive_path.exists()
+
+    result = install(archive_path, links=(("other", "bin/run"),), **context)
+
+    assert result.link_paths == (tmp_path / "bin" / "other",)
+    assert not archive_path.exists()
+
+
+def test_repeated_launcher_name_is_a_conflict(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(archive_path, {"tool/bin/run": b"#!/bin/sh\n"})
+    _linux_launcher_env(monkeypatch, app_dir)
+
+    with pytest.raises(FileExistsError):
+        install(archive_path, links=(("tool", "bin/run"), ("tool", "bin/run")))
+
+    assert not (tmp_path / "bin" / "tool").exists()
+
+
+def test_desktop_shortcut_quotes_paths_with_spaces(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "My Apps"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(archive_path, {"tool/bin/run": b"#!/bin/sh\n"})
+    _linux_launcher_env(monkeypatch, app_dir)
+
+    install(archive_path, links=(("tool", "bin/run"),))
+
+    executable = archive_path.parent / "bin" / "run"
+    assert f'Exec="{executable}"\n' in _desktop_path(tmp_path, "tool").read_text()
+
+
+def test_desktop_exec_value_escapes_special_characters() -> None:
+    assert utils._desktop_exec_value('/a b/"q"/$x/`c`/100%/back\\slash') == (
+        '"/a b/\\\\"q\\\\"/\\\\$x/\\\\`c\\\\`/100%%/back\\\\\\\\slash"'
+    )
+
+
+def test_uninstall_keeps_launchers_replaced_by_another_tool(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    link = tmp_path / "bin" / "tool"
+    shortcut = _desktop_path(tmp_path, "tool")
+    destination = _write_install_record(app_dir, link_paths=(link,), shortcut_paths=(shortcut,))
+    link.unlink()
+    link.write_text("#!/bin/sh\nexec /opt/other/tool\n")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = uninstall("swift-protobuf")
+
+    assert link.read_text() == "#!/bin/sh\nexec /opt/other/tool\n"
+    assert not shortcut.exists()
+    assert result.kept_paths == (link,)
+    assert result.removed_paths == (shortcut, destination)
+    assert any(str(link) in note and "no longer points" in note for note in result.notes)
+
+
+def test_uninstall_keeps_symlink_retargeted_elsewhere(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    link = tmp_path / "bin" / "tool"
+    _write_install_record(app_dir, link_paths=(link,))
+    other = tmp_path / "other-tool"
+    other.write_text("other")
+    link.unlink()
+    link.symlink_to(other)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = uninstall("swift-protobuf")
+
+    assert link.is_symlink()
+    assert result.kept_paths == (link,)
+
+
+def test_uninstall_reports_missing_launchers(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    link = tmp_path / "bin" / "tool"
+    _write_install_record(app_dir, link_paths=(link,))
+    link.unlink()
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = uninstall("swift-protobuf")
+
+    assert result.missing_paths == (link,)
+    assert result.kept_paths == ()
+
+
+def test_update_fails_before_uninstall_when_launcher_was_replaced(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    link = tmp_path / "bin" / "Toolbox"
+    old_destination = _write_install_record(app_dir, link_paths=(link,))
+    link.unlink()
+    link.write_text("other tool")
+    new_archive = _downloaded_tag_path(app_dir, "v2.0.0", "tool.zip")
+    _zip_archive(new_archive, {"tool/bin/tool": b"#!/bin/sh\n"})
+    _linux_launcher_env(monkeypatch, app_dir)
+
+    with pytest.raises(FileExistsError, match="Toolbox"):
+        update(new_archive)
+
+    assert old_destination.exists()
+    assert new_archive.exists()
+    assert link.read_text() == "other tool"
+    metadata = yaml.safe_load((app_dir / "installs.yaml").read_text())
+    assert [item["tag"] for item in metadata["repos"]["github/apple/swift-protobuf"]["installs"]] == ["v1.0.0"]
+
+
+def test_ensure_path_uses_configured_bin_dir(monkeypatch, tmp_path) -> None:
+    target = tmp_path / "custom-bin"
+    monkeypatch.setattr(utils, "CONF", _Conf(tmp_path / "apps", BIN_DIR=target))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    monkeypatch.setenv("PATH", f"/usr/bin:{target}")
+
+    result = utils.ensure_path()
+
+    assert result.target_path == target
+    assert result.already_configured is True
+    assert target.is_dir()
+    assert result.notes == (f"Launcher directory {target} is already on PATH.",)

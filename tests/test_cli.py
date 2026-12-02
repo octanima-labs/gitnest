@@ -24,8 +24,11 @@ class _Conf:
 
 
 @pytest.fixture(autouse=True)
-def _linux_host(monkeypatch) -> None:
+def _linux_host(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(platforms, "detect_platform", lambda: Platform("linux", "x86_64", "gnu"))
+    # Launchers and shortcuts go under tmp_path, never the real ~/.local.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_BIN_HOME", str(tmp_path / "bin"))
     monkeypatch.setattr("gtr.remotes.host_package_kinds", lambda: frozenset())
     # Provider names come from the configuration; keep the real user configuration out of tests.
     monkeypatch.setattr("gtr.remotes.CONF", _Conf())
@@ -1258,7 +1261,7 @@ def test_list_command_prints_grouped_yaml(monkeypatch, capsys, tmp_path) -> None
 
 def test_ensurepath_command_prints_human_output(monkeypatch, capsys, tmp_path) -> None:
     info = EnsurePathInfo(
-        target_path=tmp_path / "apps" / "bin",
+        target_path=tmp_path / "bin",
         changed=True,
         already_configured=False,
         method="shell_file",
@@ -1273,7 +1276,7 @@ def test_ensurepath_command_prints_human_output(monkeypatch, capsys, tmp_path) -
 
 def test_ensurepath_command_prints_yaml_output(monkeypatch, capsys, tmp_path) -> None:
     info = EnsurePathInfo(
-        target_path=tmp_path / "apps" / "bin",
+        target_path=tmp_path / "bin",
         changed=False,
         already_configured=True,
         method="environment",

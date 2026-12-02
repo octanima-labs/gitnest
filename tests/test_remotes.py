@@ -16,7 +16,7 @@ class _ConfEntry:
 class _Conf:
     def __init__(self, **values: object) -> None:
         self._values = {
-            "APP_DIR": "~/Apps",
+            "APP_DIR": "~/.gtr",
             "github.token": None,
             "gitlab.token": None,
             "gitea.token": None,
@@ -107,7 +107,13 @@ def test_providers_include_builtins_and_custom_entries(monkeypatch) -> None:
     assert (corp.name, corp.provider) == ("corp", "gitea")
 
 
-@pytest.mark.parametrize("name", ["bin", "corp\\x"])
+def test_bin_is_a_valid_custom_provider_name(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(**{"bin.url": "https://x.test", "bin.provider": "gitea"}))
+
+    assert remotes.providers()["bin"] == remotes.ProviderInfo(name="bin", type="gitea", base_url="https://x.test")
+
+
+@pytest.mark.parametrize("name", ["corp\\x"])
 def test_invalid_custom_provider_names_are_rejected(monkeypatch, name: str) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf(**{f"{name}.url": "https://x.test", f"{name}.provider": "gitea"}))
 

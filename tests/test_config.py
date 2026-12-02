@@ -10,7 +10,8 @@ from gtr import __main__ as cli
 from gtr import config
 
 DEFAULTS = {
-    "APP_DIR": "~/Apps",
+    "APP_DIR": "~/.gtr",
+    "BIN_DIR": None,
     "github": {"token": None},
     "gitlab": {"token": None},
     "gitea": {"token": None},
@@ -42,7 +43,7 @@ def _fresh_conf():
 def test_defaults_load_without_creating_user_file(user_config) -> None:
     conf = _fresh_conf()
 
-    assert conf.get("APP_DIR") == "~/Apps"
+    assert conf.get("APP_DIR") == "~/.gtr"
     assert conf.get("github.token") is None
     assert conf.get("gitlab.token") is None
     assert conf.get("gitea.token") is None
@@ -98,7 +99,7 @@ def test_accepting_unchanged_defaults_buffer_keeps_runtime_defaults(user_config)
 
     assert user_config.read_text().startswith("# Built-in defaults.")
     assert yaml.safe_load(user_config.read_text()) is None
-    assert conf.get("APP_DIR") == "~/Apps"
+    assert conf.get("APP_DIR") == "~/.gtr"
     assert conf.get("github.token") is None
 
 
@@ -188,3 +189,29 @@ def test_invalid_asset_preferences_name_the_key(user_config, content, message) -
         load_preferences("linux", conf)
     if "debian" in content:
         assert "linux, windows, macos" in str(exc.value)
+
+
+def test_app_dir_defaults_to_home_gtr(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    assert config.app_dir(SimpleNamespace(get=lambda key: None)) == tmp_path.joinpath(".gtr")
+    assert config.app_dir(SimpleNamespace(get=lambda key: "~/Apps")) == tmp_path.joinpath("Apps")
+
+
+@pytest.mark.parametrize(
+    ("bin_dir", "xdg_bin_home", "expected"),
+    [
+        (None, None, ("home", ".local", "bin")),
+        (None, "xdg-bin", ("xdg-bin",)),
+        ("~/tools/bin", "xdg-bin", ("home", "tools", "bin")),
+    ],
+)
+def test_bin_dir_resolution_order(monkeypatch, tmp_path, bin_dir, xdg_bin_home, expected) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    if xdg_bin_home is None:
+        monkeypatch.delenv("XDG_BIN_HOME", raising=False)
+    else:
+        monkeypatch.setenv("XDG_BIN_HOME", str(tmp_path / xdg_bin_home))
+    conf = SimpleNamespace(get=lambda key: bin_dir if key == "BIN_DIR" else None)
+
+    assert config.bin_dir(conf) == tmp_path.joinpath(*expected)

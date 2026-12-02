@@ -135,9 +135,9 @@ Library calls still raise their original exceptions.
 
 ### Downloads and installation
 
-Downloads are saved under `APP_DIR/{provider}/{owner}/{repo}/{tag}/{filename}`, for example `~/Apps/github/astral-sh/uv/0.5.0/uv-x86_64-unknown-linux-gnu.tar.gz`. `{provider}` is `github` or the name of a configured custom provider, so the same `owner/repo` on two providers never shares a directory. If a tag contains `/`, only the directory name replaces `/` with `-`; API lookups still use the exact tag.
+Downloads are saved under `APP_DIR/{provider}/{owner}/{repo}/{tag}/{filename}`, for example `~/.gtr/github/astral-sh/uv/0.5.0/uv-x86_64-unknown-linux-gnu.tar.gz`. `APP_DIR` defaults to `~/.gtr` on every OS and is managed by gtr; set `APP_DIR` in the configuration to move it. `{provider}` is `github` or the name of a configured custom provider, so the same `owner/repo` on two providers never shares a directory. If a tag contains `/`, only the directory name replaces `/` with `-`; API lookups still use the exact tag.
 
-> **Upgrading from the `APP_DIR/{owner}/{repo}/{tag}` layout:** gtr no longer reads that layout or its install records and does not migrate them. Before upgrading, uninstall your apps with the previous gtr version (`gtr list --installed` shows them), then reinstall them, for example with `gtr install -D github/OWNER/REPO`. While old records remain in `APP_DIR/.gtr`, commands that read it fail and say so.
+> **Upgrading from earlier versions:** gtr no longer reads the `APP_DIR/{owner}/{repo}/{tag}` layout, the `~/Apps` default, install records in `APP_DIR/.gtr`, or launchers in `APP_DIR/bin`, and does not migrate them. Before upgrading, uninstall your apps with the previous gtr version (`gtr list --installed` shows them), then upgrade, run `gtr ensurepath`, and reinstall them, for example with `gtr install -D github/OWNER/REPO`. Leftover `APP_DIR/.gtr` files and `APP_DIR/bin` directories are left untouched and can be deleted by hand.
 
 #### Release targets
 
@@ -208,9 +208,9 @@ gtr never installs or removes system packages and never runs `sudo`. Instead it 
 
 ```sh
 $ gtr install -D github/OWNER/REPO/.deb
-Downloaded app_1.2.0_amd64.deb to /home/me/Apps/github/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb
+Downloaded app_1.2.0_amd64.deb to /home/me/.gtr/github/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb
 gtr does not install system packages. Run:
-  sudo apt install /home/me/Apps/github/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb && gtr install --confirm /home/me/Apps/github/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb
+  sudo apt install /home/me/.gtr/github/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb && gtr install --confirm /home/me/.gtr/github/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb
 ```
 
 - `.deb`/`.rpm` assets are chosen only when you ask for them, through `--ext`, a selector such as `github/OWNER/REPO/.deb` or `'github/OWNER/REPO/*.deb'`, or `assets.linux.preferred_extensions`. Preferences and `install -D` use them only when this machine's distribution supports them: Debian/Ubuntu family with `apt` for `.deb`, Fedora/RHEL family with `dnf` or SUSE family with `zypper` for `.rpm` (read from `ID`/`ID_LIKE` in `/etc/os-release`, with the package tools on `PATH`). `gtr download github/OWNER/REPO/.deb` works anywhere, for example to fetch a package for another machine.
@@ -228,19 +228,21 @@ Python wheel assets (`.whl`) can be downloaded like other release assets and ins
 
 Use `gtr install --pipx PATH` for Python application archives or wheels that expose command-line entry points. GTR invokes `pipx` through the current Python environment, deletes the source after a successful install unless `--keep-source` is used, and passes `--name NAME` to pipx as a suffix when provided. With `--keep-source`, archive sources are also extracted into the repo/tag directory and pipx installs from that extracted directory.
 
-Successful installs are recorded as YAML metadata in `APP_DIR/.gtr`, grouped by `provider/owner/repo` with multiple install records per repo. Records include the provider, the installed tag, absolute source and destination paths (relative `PATH` arguments are resolved, so uninstall works from any directory), extracted executables, created links and shortcuts, process details, notes, and the pipx package name when applicable. Failed process installs are not recorded. For pipx installs, GTR stores `--name` when provided; otherwise it parses pipx output and raises if the installed package name cannot be determined.
+Successful installs are recorded as YAML metadata in `APP_DIR/installs.yaml`, grouped by `provider/owner/repo` with multiple install records per repo. Records include the provider, the installed tag, absolute source and destination paths (relative `PATH` arguments are resolved, so uninstall works from any directory), extracted executables, created links and shortcuts, process details, notes, and the pipx package name when applicable. Failed process installs are not recorded. For pipx installs, GTR stores `--name` when provided; otherwise it parses pipx output and raises if the installed package name cannot be determined.
 
-Use `gtr uninstall NAME` to remove an installed record from metadata and clean up recorded artifacts. `NAME` can be `provider/owner/repo`, or `owner/repo` or a repo name when it identifies a single installed repository; otherwise gtr lists the matching `provider/owner/repo` names. If multiple records match, use `--tag TAG` or `--id ID`; when stdin is interactive, GTR prompts for a record, otherwise it fails with choices. By default uninstall removes recorded links and shortcuts, runs best-effort `pipx uninstall` when a pipx package name is known, and removes the whole `APP_DIR/{provider}/{owner}/{repo}/{tag}` directory. Use `--keep-source` to keep destination files while still removing links/shortcuts and pipx installs. Windows installer-like records do not attempt system uninstall yet and report a manual uninstall note.
+Use `gtr uninstall NAME` to remove an installed record from metadata and clean up recorded artifacts. `NAME` can be `provider/owner/repo`, or `owner/repo` or a repo name when it identifies a single installed repository; otherwise gtr lists the matching `provider/owner/repo` names. If multiple records match, use `--tag TAG` or `--id ID`; when stdin is interactive, GTR prompts for a record, otherwise it fails with choices. By default uninstall removes recorded links and shortcuts that still point into the app's directory (a launcher replaced by another tool is kept and reported in a note), runs best-effort `pipx uninstall` when a pipx package name is known, and removes the whole `APP_DIR/{provider}/{owner}/{repo}/{tag}` directory. Use `--keep-source` to keep destination files while still removing links/shortcuts and pipx installs. Windows installer-like records do not attempt system uninstall yet and report a manual uninstall note.
 
-Use `gtr install --update PATH` or `gtr.update(PATH)` to update from an explicit new source. Trusted update sources must follow `APP_DIR/{provider}/{owner}/{repo}/{new-tag}/{filename}`; for local files outside `APP_DIR`, use `--untrusted --from PROVIDER/OWNER/REPO/NEW_TAG`. In update mode, `--tag` selects the old installed record, `--id` disambiguates records, and GTR prompts on interactive ambiguity. Updates fail if the target tag is already installed, uninstall the old record before installing the new source, infer old links best-effort unless new `--link` flags are provided, and reuse old pipx names. `--keep-source` keeps both old destination files and the new source. This milestone supports archives, AppImage, standalone `.exe`, and pipx updates; wheels without pipx, app bundles, and installer-like Windows records are deferred.
+Use `gtr install --update PATH` or `gtr.update(PATH)` to update from an explicit new source. Trusted update sources must follow `APP_DIR/{provider}/{owner}/{repo}/{new-tag}/{filename}`; for local files outside `APP_DIR`, use `--untrusted --from PROVIDER/OWNER/REPO/NEW_TAG`. In update mode, `--tag` selects the old installed record, `--id` disambiguates records, and GTR prompts on interactive ambiguity. Updates fail if the target tag is already installed, or if a reused launcher name is now taken by a file gtr does not own (checked before anything is removed), uninstall the old record before installing the new source, infer old links best-effort unless new `--link` flags are provided, and reuse old pipx names. `--keep-source` keeps both old destination files and the new source. This milestone supports archives, AppImage, standalone `.exe`, and pipx updates; wheels without pipx, app bundles, and installer-like Windows records are deferred.
 
-Use `gtr list` or `gtr.list_apps()` to inspect downloaded and installed apps under `APP_DIR`. The default view scans `APP_DIR/{provider}/{owner}/{repo}/{tag}` for known providers (other directories in `APP_DIR`, such as `bin` or software gtr did not download, are ignored) and overlays install metadata; each tag directory is one downloaded item with top-level content counts, and each installed metadata record is shown as a separate starred row. Use `gtr list --installed` to show metadata-installed records only, including records whose destination is missing. Human output uses Rich panels grouped by provider, owner, and repo; add `--yaml` for the same grouped structure as data (a `providers` list, each with `name` and `owners`).
+Use `gtr list` or `gtr.list_apps()` to inspect downloaded and installed apps under `APP_DIR`. The default view scans `APP_DIR/{provider}/{owner}/{repo}/{tag}` for known providers (other directories in `APP_DIR`, such as software gtr did not download, are ignored) and overlays install metadata; each tag directory is one downloaded item with top-level content counts, and each installed metadata record is shown as a separate starred row. Use `gtr list --installed` to show metadata-installed records only, including records whose destination is missing. Human output uses Rich panels grouped by provider, owner, and repo; add `--yaml` for the same grouped structure as data (a `providers` list, each with `name` and `owners`).
 
 Use `gtr install --untrusted --from PROVIDER/OWNER/REPO/TAG PATH` to install a local file outside the downloaded layout. `--from` is a release target with a tag and no selector; it determines the destination `APP_DIR/{provider}/{owner}/{repo}/{tag}`, and slash-containing tags replace `/` with `-` only for the directory name.
 
-Link creation creates command links/wrappers in `APP_DIR/bin` and user-menu shortcuts for the current platform. Use repeatable `--link NAME:PATH` to create exact links and skip auto-detection. If no link option is provided, executable candidates are auto-detected and selected interactively when stdin is a TTY; use `--no-links` to skip link creation entirely.
+Link creation creates command launchers (symlinks, or `NAME.cmd` wrappers on Windows) in the launcher directory and user-menu shortcuts for the current platform. The launcher directory is `BIN_DIR` from the configuration when set, else `$XDG_BIN_HOME`, else `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), the same directory pipx and uv use. Use repeatable `--link NAME:PATH` to create exact links and skip auto-detection. If no link option is provided, executable candidates are auto-detected and selected interactively when stdin is a TTY; use `--no-links` to skip link creation entirely.
 
-Use `gtr ensurepath` or `gtr.ensure_path()` to ensure `APP_DIR/bin` is available on `PATH`. On Linux and macOS, GTR detects the current shell and appends to the matching user shell file. On Windows, GTR updates the current user's PATH registry entry and falls back to the PowerShell profile if registry updates are unavailable.
+Because the launcher directory is shared, gtr never overwrites a file there. All launcher and shortcut names are checked before any is created; if one is taken (including by a broken link), the install fails naming the file, creates no launchers, keeps the source, and removes the files it extracted, so you can retry with another `--link NAME:PATH` or `--no-links`.
+
+Use `gtr ensurepath` or `gtr.ensure_path()` to ensure the launcher directory is available on `PATH` (many Linux distributions already include `~/.local/bin`; macOS and Windows do not). On Linux and macOS, GTR detects the current shell and appends to the matching user shell file. On Windows, GTR updates the current user's PATH registry entry and falls back to the PowerShell profile if registry updates are unavailable.
 
 ### Installation safety
 
@@ -278,7 +280,8 @@ The command reports the configuration path on return; `--yaml` returns only
 `path`, not configuration values or an assertion that changes were saved.
 
 ```yaml
-APP_DIR: ~/Apps
+APP_DIR: ~/.gtr
+BIN_DIR: null      # launcher directory; null means $XDG_BIN_HOME, else ~/.local/bin
 github:
   token: null
 gitlab:
@@ -326,7 +329,7 @@ my-forge:
 
 The entry name (`my-forge`) is the provider name: it starts release targets
 (`my-forge/OWNER/REPO/TAG`) and names the `APP_DIR/my-forge/...` directory and install
-records, so it must be a valid directory name and cannot be `bin`. `--untrusted --from` accepts
+records, so it must be a valid directory name. `--untrusted --from` accepts
 custom providers; downloads from them (including GitHub Enterprise with `provider: github`)
 are not implemented yet.
 

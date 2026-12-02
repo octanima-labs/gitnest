@@ -13,8 +13,9 @@ import subprocess
 import sys
 from typing import Any
 
-from .config import CONF
+from .config import CONF, app_dir as config_app_dir, bin_dir as config_bin_dir
 from .metadata import (
+    METADATA_FILENAME,
     InstallMetadata,
     InstallRecord,
     delete_install_record,
@@ -250,7 +251,11 @@ def _install_path(source: DownloadInfo | str | Path) -> Path:
 
 
 def _app_dir() -> Path:
-    return Path(str(CONF.get("APP_DIR") or "~/Apps")).expanduser()
+    return config_app_dir(CONF)
+
+
+def _bin_dir() -> Path:
+    return config_bin_dir(CONF)
 
 
 _path_segment = path_segment
@@ -396,7 +401,7 @@ def _record_successful_install(
     if not _install_succeeded(info):
         return
     install_id, installed_at = new_install_id(context.tag, info.source_path.name)
-    metadata_file = context.destination.parents[3] / ".gtr"
+    metadata_file = context.destination.parents[3] / METADATA_FILENAME
     record_install(
         InstallMetadata(
             id=install_id,
@@ -432,7 +437,7 @@ def _record_successful_install(
 
 
 def _metadata_file() -> Path:
-    return _app_dir() / ".gtr"
+    return _app_dir() / METADATA_FILENAME
 
 
 def _record_paths(record: InstallRecord, key: str) -> tuple[Path, ...]:
@@ -1002,7 +1007,7 @@ def _select_links(
     if no_links or not candidates or not sys.stdin.isatty():
         return ()
 
-    print("Select executables for APP_DIR/bin links and user-menu shortcuts:")
+    print(f"Select executables for launchers in {_bin_dir()} and user-menu shortcuts:")
     for index, candidate in enumerate(candidates, start=1):
         print(f"{index}. {candidate.relative_to(destination)}")
     selection = input("Selection: ").strip()
@@ -1046,15 +1051,18 @@ def _write_command(path: Path, target: Path, *, windows: bool) -> None:
     path.chmod(path.stat().st_mode | 0o111)
 
 
+def _launcher_path(name: str) -> Path:
+    bin_dir = _bin_dir()
+    return bin_dir / f"{name}.cmd" if sys.platform == "win32" else bin_dir / name
+
+
 def _create_bin_link(name: str, target: Path) -> Path:
-    bin_dir = _app_dir() / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
+    link = _launcher_path(name)
+    link.parent.mkdir(parents=True, exist_ok=True)
     if sys.platform == "win32":
-        link = bin_dir / f"{name}.cmd"
         _write_command(link, target, windows=True)
         return link
 
-    link = bin_dir / name
     if link.exists() or link.is_symlink():
         raise FileExistsError(link)
     link.symlink_to(target)
@@ -1070,9 +1078,22 @@ def _shortcut_path(name: str) -> Path:
     return Path.home() / ".local" / "share" / "applications" / f"gtr-{name}.desktop"
 
 
+def _desktop_exec_value(path: Path | str) -> str:
+    """Return ``path`` as a quoted Desktop Entry ``Exec`` argument.
+
+    Quoting escapes ``"``, `` ` ``, ``$``, and ``\\``; the string-value rule then doubles every
+    backslash, and ``%`` becomes ``%%`` so it is not read as a field code.
+    """
+    text = str(path)
+    for char in ("\\", '"', "`", "$"):
+        text = text.replace(char, f"\\{char}")
+    text = text.replace("\\", "\\\\").replace("%", "%%")
+    return f'"{text}"'
+
+
 def _create_shortcut(name: str, target: Path) -> Path:
     shortcut = _shortcut_path(name)
-    if shortcut.exists():
+    if shortcut.exists() or shortcut.is_symlink():
         raise FileExistsError(shortcut)
     shortcut.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1085,11 +1106,63 @@ def _create_shortcut(name: str, target: Path) -> Path:
             "[Desktop Entry]\n"
             "Type=Application\n"
             f"Name={name}\n"
-            f"Exec={target}\n"
+            f"Exec={_desktop_exec_value(target)}\n"
             "Terminal=false\n"
             "Categories=Utility;\n"
         )
     return shortcut
+
+
+def _path_taken(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _launcher_conflict(path: Path) -> FileExistsError:
+    return FileExistsError(
+        f"Launcher path already exists: {path}. Use --link NAME:PATH to choose another name, "
+        "or --no-links to skip launchers."
+    )
+
+
+def _launcher_targets(names: Iterable[str]) -> tuple[Path, ...]:
+    """Return every launcher and shortcut path that the given launcher names would create."""
+    return tuple(path for name in names for path in (_launcher_path(name), _shortcut_path(name)))
+
+
+def _check_launcher_paths(paths: Sequence[Path], *, owned: Callable[[Path], bool] | None = None) -> None:
+    """Raise before creating anything when a launcher or shortcut path is taken or repeated.
+
+    ``owned`` marks existing paths that may be replaced, such as launchers of the install being updated.
+    """
+    seen: set[Path] = set()
+    for path in paths:
+        if path in seen or (_path_taken(path) and not (owned is not None and owned(path))):
+            raise _launcher_conflict(path)
+        seen.add(path)
+
+
+def _launcher_owned(path: Path, destination: Path) -> bool:
+    """Return whether ``path`` is a gtr launcher or shortcut for files in ``destination``.
+
+    Symlinks must point inside ``destination``; regular files (wrappers and shortcuts) must name a
+    file inside it.
+    """
+    roots = {destination, destination.resolve(strict=False)}
+    if path.is_symlink():
+        target = Path(os.path.abspath(path.parent / os.readlink(path)))
+        candidates = {target, target.resolve(strict=False)}
+        return any(candidate.is_relative_to(root) for candidate in candidates for root in roots)
+    if not path.is_file():
+        return False
+    try:
+        text = path.read_text()
+    except (OSError, UnicodeDecodeError):
+        return False
+    for root in roots:
+        prefix = f"{root}{os.sep}"
+        if prefix in text or _desktop_exec_value(prefix)[1:-1] in text:
+            return True
+    return False
 
 
 def _create_launchers(
@@ -1099,6 +1172,11 @@ def _create_launchers(
     links: Sequence[tuple[str, str]] | None,
     no_links: bool,
 ) -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]]:
+    """Create launchers and shortcuts for the selected executables, or none at all.
+
+    Every path is checked first, so a taken name fails without creating anything; a later
+    failure removes the launchers created so far.
+    """
     selected = _select_links(
         context.destination,
         candidates,
@@ -1108,16 +1186,21 @@ def _create_launchers(
     )
     if not selected:
         return (), (), ()
+    _check_launcher_paths(_launcher_targets(name for name, _target in selected))
 
     executable_paths: list[Path] = []
     link_paths: list[Path] = []
     shortcut_paths: list[Path] = []
-    for launcher_name, target in selected:
-        target = target.resolve(strict=False)
-        _make_executable(target)
-        executable_paths.append(target)
-        link_paths.append(_create_bin_link(launcher_name, target))
-        shortcut_paths.append(_create_shortcut(launcher_name, target))
+    try:
+        for launcher_name, target in selected:
+            target = target.resolve(strict=False)
+            _make_executable(target)
+            executable_paths.append(target)
+            link_paths.append(_create_bin_link(launcher_name, target))
+            shortcut_paths.append(_create_shortcut(launcher_name, target))
+    except BaseException:
+        _remove_paths((*link_paths, *shortcut_paths))
+        raise
     return tuple(executable_paths), tuple(link_paths), tuple(shortcut_paths)
 
 
@@ -1166,7 +1249,7 @@ def _ensure_posix_path(target: Path) -> EnsurePathInfo:
             changed=False,
             already_configured=True,
             method="environment",
-            notes=("APP_DIR/bin is already present in PATH.",),
+            notes=(f"Launcher directory {target} is already on PATH.",),
         )
 
     shell_path = _posix_shell_path()
@@ -1179,10 +1262,10 @@ def _ensure_posix_path(target: Path) -> EnsurePathInfo:
         method="shell_file",
         modified_path=shell_path,
         notes=(
-            "APP_DIR/bin was added to the detected shell startup file. Restart the shell or source the file.",
+            f"Launcher directory {target} was added to {shell_path}. Restart the shell or source the file.",
         )
         if changed
-        else ("APP_DIR/bin is already present in the detected shell startup file.",),
+        else (f"Launcher directory {target} is already in {shell_path}.",),
     )
 
 
@@ -1206,14 +1289,14 @@ def _ensure_powershell_path(target: Path, registry_error: OSError | ImportError 
     notes: tuple[str, ...]
     if changed:
         if registry_error is None:
-            notes = ("APP_DIR/bin was added to the PowerShell profile.",)
+            notes = (f"Launcher directory {target} was added to the PowerShell profile.",)
         else:
             notes = (
                 f"Windows user PATH registry update failed: {registry_error}",
-                "APP_DIR/bin was added to the PowerShell profile instead.",
+                f"Launcher directory {target} was added to the PowerShell profile instead.",
             )
     else:
-        notes = ("APP_DIR/bin is already present in the PowerShell profile.",)
+        notes = (f"Launcher directory {target} is already in the PowerShell profile.",)
     return EnsurePathInfo(
         target_path=target,
         changed=changed,
@@ -1248,7 +1331,7 @@ def _ensure_windows_registry_path(target: Path) -> EnsurePathInfo:
                     already_configured=True,
                     method="windows_registry",
                     registry_key=registry_key,
-                    notes=("APP_DIR/bin is already present in the Windows user PATH.",),
+                    notes=(f"Launcher directory {target} is already in the Windows user PATH.",),
                 )
             separator = _path_separator() if current_path else ""
             new_path = f"{current_path}{separator}{target}"
@@ -1263,13 +1346,17 @@ def _ensure_windows_registry_path(target: Path) -> EnsurePathInfo:
         already_configured=False,
         method="windows_registry",
         registry_key=registry_key,
-        notes=("APP_DIR/bin was added to the Windows user PATH. Restart shells to use it.",),
+        notes=(f"Launcher directory {target} was added to the Windows user PATH. Restart shells to use it.",),
     )
 
 
 def ensure_path() -> EnsurePathInfo:
-    """Ensure the configured ``APP_DIR/bin`` launcher directory is on the user PATH."""
-    target = _app_dir() / "bin"
+    """Ensure the launcher directory is on the user PATH, creating it when missing.
+
+    The launcher directory is ``BIN_DIR`` when configured, else ``$XDG_BIN_HOME``,
+    else ``~/.local/bin`` (see :func:`gtr.config.bin_dir`).
+    """
+    target = _bin_dir()
     target.mkdir(parents=True, exist_ok=True)
     if _path_contains(os.environ.get("PATH", ""), target):
         return EnsurePathInfo(
@@ -1277,7 +1364,7 @@ def ensure_path() -> EnsurePathInfo:
             changed=False,
             already_configured=True,
             method="environment",
-            notes=("APP_DIR/bin is already present in PATH.",),
+            notes=(f"Launcher directory {target} is already on PATH.",),
         )
     if sys.platform == "win32":
         return _ensure_windows_registry_path(target)
@@ -1360,6 +1447,10 @@ def uninstall(
     name that identifies a single installed repository; ambiguous names raise with
     the matching keys. ``tag`` and ``install_id`` select the record within it.
 
+    Recorded launchers and shortcuts are removed only while they still point into
+    the install's directory; others (for example replaced by another tool in the
+    shared launcher directory) go to ``kept_paths`` with a note.
+
     For ``system_package`` records, gtr never removes the package: without
     ``confirm`` it returns the remove-and-confirm command in ``handoff_command``
     and keeps the record; with ``confirm`` it requires the package to be gone,
@@ -1395,7 +1486,14 @@ def uninstall(
     kept_paths: list[Path] = []
 
     launcher_paths = (*_record_paths(record, "link_paths"), *_record_paths(record, "shortcut_paths"))
-    removed, missing = _remove_paths(launcher_paths)
+    owned_launchers: list[Path] = []
+    for launcher in launcher_paths:
+        if _path_taken(launcher) and not _launcher_owned(launcher, record.destination):
+            kept_paths.append(launcher)
+            notes.append(f"Kept {launcher}: it no longer points to this app, so another tool may own it.")
+        else:
+            owned_launchers.append(launcher)
+    removed, missing = _remove_paths(owned_launchers)
     removed_paths.extend(removed)
     missing_paths.extend(missing)
 
@@ -1474,6 +1572,10 @@ def update(
     untrusted sources need ``provider``, ``owner``, ``repo``, and ``new_tag``. ``tag``
     and ``install_id`` select the old record. ``selection`` is stored on the new
     install record (see :func:`install_from_url`).
+
+    Launcher names reused from the old record (or given in ``links``) are checked
+    before the old install is removed: a name now held by a file gtr does not own
+    raises ``FileExistsError`` and leaves the old install in place.
     """
     path = _install_path(source)
     if untrusted:
@@ -1509,6 +1611,12 @@ def update(
         install_links = _infer_link_specs(old_record)
         if not install_links and _record_paths(old_record, "link_paths"):
             notes.append("Could not infer old link specs; new install will not create links.")
+    if install_links and not no_links and not update_pipx:
+        # Fail before the old install is removed when another tool now owns a launcher name.
+        _check_launcher_paths(
+            _launcher_targets(_link_spec(link).name for link in install_links),
+            owned=lambda launcher: _launcher_owned(launcher, old_record.destination),
+        )
 
     removed = uninstall(
         repo_key,
@@ -1565,13 +1673,18 @@ def install(
     install_id: str | None = None,
     selection: SelectionInputs | None = None,
 ) -> InstallInfo | UpdateInfo:
-    """Install a local release file and record it in ``APP_DIR/.gtr``.
+    """Install a local release file and record it in ``APP_DIR/installs.yaml``.
 
     Trusted sources must be at ``APP_DIR/PROVIDER/OWNER/REPO/TAG/FILENAME`` for a
     known provider, which supplies the install context. With ``untrusted=True`` any
     path is accepted and ``provider``, ``owner``, ``repo``, and ``tag`` are required;
     the install goes to ``APP_DIR/PROVIDER/OWNER/REPO/TAG``. Record paths are always
     absolute, even for relative sources.
+
+    Launchers go to the launcher directory (``BIN_DIR``, else ``$XDG_BIN_HOME``,
+    else ``~/.local/bin``). Every launcher and shortcut name is checked first: a
+    taken name raises ``FileExistsError`` before any launcher is created, and
+    archive installs then remove their extracted files and keep the source.
 
     ``selection`` stores the asset selection inputs on the install record; it is
     set by :func:`install_from_url` and left empty for local-path installs.
@@ -1943,6 +2056,40 @@ def install_from_url(
     return DownloadInstallInfo(download=download, install=result)
 
 
+def _rollback_extracted(destination: Path, extracted: Sequence[Path], *, destination_existed: bool) -> None:
+    """Remove files and directories an archive install created, so the install can be retried."""
+    directories: set[Path] = set()
+    for path in reversed(extracted):
+        parent = path.parent
+        while parent != destination and parent.is_relative_to(destination):
+            directories.add(parent)
+            parent = parent.parent
+        if path.is_dir() and not path.is_symlink():
+            directories.add(path)
+        else:
+            path.unlink(missing_ok=True)
+    for directory in sorted(directories, key=lambda item: len(item.parts), reverse=True):
+        if directory.is_dir() and not any(directory.iterdir()):
+            directory.rmdir()
+    if not destination_existed and destination.is_dir() and not any(destination.iterdir()):
+        destination.rmdir()
+
+
+def _create_archive_launchers(
+    context: _InstallContext,
+    extracted: Sequence[Path],
+    *,
+    destination_existed: bool,
+    links: Sequence[tuple[str, str]] | None,
+    no_links: bool,
+) -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]]:
+    try:
+        return _create_launchers(context, _detect_executables(extracted), links=links, no_links=no_links)
+    except BaseException:
+        _rollback_extracted(context.destination, extracted, destination_existed=destination_existed)
+        raise
+
+
 def install_tar(
     source: DownloadInfo | str | Path,
     *,
@@ -1975,6 +2122,7 @@ def install_tar(
             )
 
         targets = _preflight_targets(destination, members)
+        destination_existed = destination.exists()
         destination.mkdir(parents=True, exist_ok=True)
         extracted: list[Path] = []
         for member in tar_members:
@@ -1991,13 +2139,10 @@ def install_tar(
                 target.write_bytes(file_obj.read())
             extracted.append(target)
 
-    source_removed = _delete_source(path, keep_source=keep_source)
-    executable_paths, link_paths, shortcut_paths = _create_launchers(
-        context,
-        _detect_executables(extracted),
-        links=links,
-        no_links=no_links,
+    executable_paths, link_paths, shortcut_paths = _create_archive_launchers(
+        context, extracted, destination_existed=destination_existed, links=links, no_links=no_links
     )
+    source_removed = _delete_source(path, keep_source=keep_source)
     return InstallInfo(
         source_path=path,
         destination=destination,
@@ -2037,6 +2182,7 @@ def install_zip(
             for member in zip_members
         ]
         targets = _preflight_targets(destination, members)
+        destination_existed = destination.exists()
         destination.mkdir(parents=True, exist_ok=True)
         extracted: list[Path] = []
         for member in zip_members:
@@ -2050,13 +2196,10 @@ def install_zip(
                 target.write_bytes(archive.read(member))
             extracted.append(target)
 
-    source_removed = _delete_source(path, keep_source=keep_source)
-    executable_paths, link_paths, shortcut_paths = _create_launchers(
-        context,
-        _detect_executables(extracted),
-        links=links,
-        no_links=no_links,
+    executable_paths, link_paths, shortcut_paths = _create_archive_launchers(
+        context, extracted, destination_existed=destination_existed, links=links, no_links=no_links
     )
+    source_removed = _delete_source(path, keep_source=keep_source)
     return InstallInfo(
         source_path=path,
         destination=destination,

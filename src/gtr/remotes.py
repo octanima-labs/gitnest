@@ -9,6 +9,7 @@ from urllib.parse import quote, unquote, urlsplit
 import requests
 
 from .config import CONF
+from .config import app_dir as config_app_dir
 from .platforms import (
     COMPOUND_ASSET_EXTENSIONS,
     AssetPreferences,
@@ -36,7 +37,6 @@ BUILTIN_PROVIDER_URLS = {
     GITLAB: "https://gitlab.com",
     GITEA: "https://gitea.com",
 }
-RESERVED_PROVIDER_NAMES = {"bin"}
 TARGET_FORM = "PROVIDER/OWNER/REPO[/TAG][/SELECTOR]"
 PATTERN_CHARS = frozenset("*?[")
 RELEASE_DRAFT = "draft"
@@ -46,7 +46,7 @@ DOWNLOAD_SOURCE_ASSET = "asset"
 DOWNLOAD_SOURCE_ARCHIVE = "archive"
 ARCHIVE_EXTENSIONS = {".zip", ".tar.gz", ".tgz"}
 COMPOUND_EXTENSIONS = COMPOUND_ASSET_EXTENSIONS
-RESERVED_CONFIG_KEYS = {"APP_DIR", "assets", GITHUB, GITLAB, GITEA}
+RESERVED_CONFIG_KEYS = {"APP_DIR", "BIN_DIR", "assets", GITHUB, GITLAB, GITEA}
 
 
 @dataclass(frozen=True)
@@ -232,10 +232,10 @@ def _conf_roots() -> set[str]:
 
 
 def _validate_provider_name(name: str) -> str:
-    if not name or name.startswith(".") or "/" in name or "\\" in name or name in RESERVED_PROVIDER_NAMES:
+    if not name or name.startswith(".") or "/" in name or "\\" in name:
         raise ValueError(
             f"Invalid custom provider name in configuration: {name!r}. Provider names become directory "
-            "names under APP_DIR, so they cannot be empty, start with '.', contain a path separator, or be 'bin'."
+            "names under APP_DIR, so they cannot be empty, start with '.', or contain a path separator."
         )
     return name
 
@@ -723,8 +723,7 @@ class Github(Remote):
         selection: SelectionInputs | None = None,
     ) -> DownloadInfo:
         owner, repo = self._repo_path()
-        app_dir = Path(str(CONF.get("APP_DIR") or "~/Apps")).expanduser()
-        destination = release_dir(app_dir, self.name or GITHUB, owner, repo, release.tag_name)
+        destination = release_dir(config_app_dir(CONF), self.name or GITHUB, owner, repo, release.tag_name)
         path = destination / path_segment(filename, "filename")
         reused = False
         if path.exists():

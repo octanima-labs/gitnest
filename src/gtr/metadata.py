@@ -7,11 +7,13 @@ from typing import Any
 
 import yaml
 
-from .config import CONF
+from .config import CONF, app_dir
 
 
 METADATA_VERSION = 2
-"""Version 2 keys repositories by ``provider/owner/repo``; version 1 used ``owner/repo``."""
+"""Version 2 keys repositories by ``provider/owner/repo``."""
+METADATA_FILENAME = "installs.yaml"
+"""Install records live at ``APP_DIR/installs.yaml``."""
 
 
 def make_repo_key(provider: str, owner: str, repo: str) -> str:
@@ -74,18 +76,14 @@ class InstallRecord:
 
 
 def metadata_path() -> Path:
-    app_dir = Path(str(CONF.get("APP_DIR") or "~/Apps")).expanduser()
-    return app_dir / ".gtr"
+    """Return ``APP_DIR/installs.yaml``, where install records are kept."""
+    return app_dir(CONF) / METADATA_FILENAME
 
 
 def load_metadata(path: Path | None = None) -> dict[str, Any]:
     """Load the install metadata file, or an empty registry when it is missing.
 
-    A file in the previous format (version 1, without providers) is accepted only
-    when it holds no install records; it is written in the current format on the
-    next save.
-
-    :raises ValueError: for malformed files and previous-format files with records.
+    :raises ValueError: for malformed files and files with a format version this gtr does not read.
     """
     registry_path = path or metadata_path()
     if not registry_path.exists():
@@ -102,14 +100,10 @@ def load_metadata(path: Path | None = None) -> dict[str, Any]:
         raise ValueError(f"Invalid gtr metadata repos: {registry_path}")
     version = data.get("version", METADATA_VERSION)
     if version != METADATA_VERSION:
-        if version == 1 and not any(
-            isinstance(repo_data, dict) and repo_data.get("installs") for repo_data in data["repos"].values()
-        ):
-            return {"version": METADATA_VERSION, "repos": {}}
         raise ValueError(
             f"gtr metadata file {registry_path} uses format version {version}, which this gtr version does not "
-            "read. Uninstall those apps with the previous gtr version (or remove the file and the app directories "
-            "it lists), then reinstall them."
+            "read. Uninstall those apps with the gtr version that wrote it (or remove the file and the app "
+            "directories it lists), then reinstall them."
         )
     data["version"] = version
     return data

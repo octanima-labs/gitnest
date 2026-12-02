@@ -849,12 +849,12 @@ def _parser() -> ArgumentParser:
             "  gtr install -D https://github.com/OWNER/REPO\n"
             "  gtr install -D --dry-run github/OWNER/REPO\n"
             "  gtr install --update -D github/OWNER/REPO\n"
-            "  gtr install --no-links ~/Apps/github/OWNER/REPO/v1.0.0/app.zip\n"
+            "  gtr install --no-links ~/.gtr/github/OWNER/REPO/v1.0.0/app.zip\n"
             "  gtr install --untrusted --from github/OWNER/REPO/v1.0.0 ./app.AppImage\n"
-            "  gtr install --pipx ~/Apps/github/OWNER/REPO/v1.0.0/app.whl\n"
-            "  gtr install --update --tag v1.0.0 ~/Apps/github/OWNER/REPO/v2.0.0/app.zip\n"
+            "  gtr install --pipx ~/.gtr/github/OWNER/REPO/v1.0.0/app.whl\n"
+            "  gtr install --update --tag v1.0.0 ~/.gtr/github/OWNER/REPO/v2.0.0/app.zip\n"
             "  gtr install -D github/OWNER/REPO/.deb\n"
-            "  gtr install --confirm ~/Apps/github/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb\n\n"
+            "  gtr install --confirm ~/.gtr/github/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb\n\n"
             "-D also accepts repository, /releases/latest, /releases/tag/TAG, /tree/TAG,\n"
             "/releases/download/TAG/FILE (exact file), and /archive/refs/tags/TAG.ext URLs.\n"
             "An already downloaded file of the expected size is reused; if the install\n"
@@ -865,11 +865,16 @@ def _parser() -> ArgumentParser:
             "a selector sets the kind. Quote patterns so the shell passes them unchanged.\n\n"
             "Without link flags, new installs prompt for executables only on interactive stdin;\n"
             "non-interactive installs skip links. Explicit links also create user-menu shortcuts.\n"
-            "Updates reuse old links where possible and uninstall the old record first;\n"
-            "a failed replacement has no automatic rollback. Updates support archives,\n"
-            "AppImage, standalone .exe, and pipx, not --venv wheels or system installers.\n"
-            "Apps installed with the previous APP_DIR/OWNER/REPO/TAG layout must be uninstalled\n"
-            "with the previous gtr version and reinstalled."
+            "Launchers go to the launcher directory (see gtr ensurepath --help). If a launcher\n"
+            "name is taken, the install fails before creating any launcher: pick another\n"
+            "name with --link NAME:PATH or use --no-links.\n"
+            "Updates reuse old links where possible, check their names, then uninstall the old\n"
+            "record before installing; a failed replacement has no automatic rollback. Updates\n"
+            "support archives, AppImage, standalone .exe, and pipx, not --venv wheels or system\n"
+            "installers.\n"
+            "APP_DIR defaults to ~/.gtr and install records live in APP_DIR/installs.yaml.\n"
+            "Apps installed by earlier gtr versions (~/Apps, APP_DIR/.gtr, APP_DIR/bin) must be\n"
+            "uninstalled with that version and reinstalled."
         ),
     )
     install_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
@@ -913,6 +918,7 @@ def _parser() -> ArgumentParser:
     uninstall_parser = subparsers.add_parser(
         "uninstall", help="Remove an installed app and its metadata",
         description="Remove recorded launchers, metadata, and normally the whole repo/tag directory; "
+        "launchers that no longer point to the app (e.g. replaced by another tool) are kept with a note; "
         "attempt pipx uninstall when recorded. Windows system installers require manual system uninstall. "
         "For .deb/.rpm system packages, gtr prints 'sudo apt remove PKG && gtr uninstall --confirm "
         "PROVIDER/OWNER/REPO --id ID' "
@@ -953,8 +959,10 @@ def _parser() -> ArgumentParser:
     list_parser.set_defaults(func=_list_apps)
 
     ensurepath = subparsers.add_parser(
-        "ensurepath", help="Add APP_DIR/bin to your user PATH",
-        description="Create APP_DIR/bin and add it to the user PATH if missing. "
+        "ensurepath", help="Add the launcher directory to your user PATH",
+        description="Create the launcher directory and add it to the user PATH if missing. "
+        "The launcher directory is BIN_DIR from the configuration, else $XDG_BIN_HOME, else ~/.local/bin "
+        "(%USERPROFILE%\\.local\\bin on Windows); it is shared with tools such as pipx and uv. "
         "Updates shell startup files on POSIX or the user registry/PowerShell profile on Windows.",
         epilog="Open a new shell after changes. Example: gtr ensurepath",
     )
@@ -965,7 +973,7 @@ def _parser() -> ArgumentParser:
         "config", help="Edit the user configuration",
         description="Open the user configuration file (on Linux, ~/.config/gtr/conf.yaml) in Confease's "
         "embedded terminal editor. A missing file opens with the built-in defaults as comments. "
-        "Configure APP_DIR, github.token, and per-OS assets.<os>.preferred_extensions/"
+        "Configure APP_DIR (default ~/.gtr), BIN_DIR (launcher directory), github.token, and per-OS assets.<os>.preferred_extensions/"
         "preferred_variants here; malformed files can be repaired.",
         epilog="F2/F3 validates and saves; Ctrl-Q cancels without changes. An interactive terminal is required. "
         "Example: gtr config. --yaml reports the config path, not configuration values.",
