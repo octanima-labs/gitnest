@@ -1358,6 +1358,127 @@ def test_install_untrusted_appimage_moves_to_repo_tag_directory(monkeypatch, tmp
     assert installed_path.stat().st_mode & 0o111
 
 
+def test_direct_provider_install_update_list_and_uninstall(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    first = tmp_path / "tool-1.2.AppImage"
+    first.write_bytes(b"appimage")
+
+    installed = install(first, untrusted=True, provider="direct", owner="acme", repo="tool", tag="1.2", no_links=True)
+
+    old_destination = app_dir.joinpath("direct", "acme", "tool", "1.2")
+    assert installed.destination == old_destination
+    metadata = yaml.safe_load((app_dir / "installs.yaml").read_text())
+    assert list(metadata["repos"]) == ["direct/acme/tool"]
+    assert metadata["repos"]["direct/acme/tool"]["installs"][0]["provider"] == "direct"
+
+    listing = list_apps()
+    assert [provider.name for provider in listing.providers] == ["direct"]
+    repo = listing.providers[0].owners[0].repos[0]
+    assert (listing.providers[0].owners[0].name, repo.name, repo.tags[0].name) == ("acme", "tool", "1.2")
+
+    second = tmp_path / "tool-1.3.AppImage"
+    second.write_bytes(b"appimage-2")
+    updated = update(second, untrusted=True, provider="direct", owner="acme", repo="tool", new_tag="1.3", no_links=True)
+
+    new_destination = app_dir.joinpath("direct", "acme", "tool", "1.3")
+    assert (updated.old_tag, updated.new_tag) == ("1.2", "1.3")
+    assert not old_destination.exists()
+    assert new_destination.joinpath("tool-1.3.AppImage").exists()
+
+    removed = uninstall("tool")
+
+    assert removed.metadata_removed is True
+    assert not new_destination.exists()
+    assert yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"] == {}
+
+
+def _direct_records(app_dir: Path) -> list[dict]:
+    return yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"]["direct/acme/tool"]["installs"]
+
+
+def test_install_records_origin_and_update_never_inherits_it(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    origin = "https://sourceforge.net/projects/tool/files/tool-1.2.AppImage"
+    first = tmp_path / "tool-1.2.AppImage"
+    first.write_bytes(b"appimage")
+
+    install(first, untrusted=True, provider="direct", owner="acme", repo="tool", tag="1.2", no_links=True, origin=origin)
+
+    assert _direct_records(app_dir)[0]["origin"] == origin
+    [item] = list_apps(installed=True).providers[0].owners[0].repos[0].tags[0].items
+    assert item.origin == origin
+
+    second = tmp_path / "tool-1.3.AppImage"
+    second.write_bytes(b"appimage-2")
+    update(second, untrusted=True, provider="direct", owner="acme", repo="tool", new_tag="1.3", no_links=True)
+
+    [record] = _direct_records(app_dir)
+    assert (record["tag"], record["origin"]) == ("1.3", None)
+
+    third = tmp_path / "tool-1.4.AppImage"
+    third.write_bytes(b"appimage-3")
+    install(
+        third, untrusted=True, provider="direct", owner="acme", repo="tool", no_links=True,
+        update=True, new_tag="1.4", origin="USB stick",
+    )
+
+    [record] = _direct_records(app_dir)
+    assert (record["tag"], record["origin"]) == ("1.4", "USB stick")
+
+
+def test_trusted_install_records_origin(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(archive, {"tool/bin/tool": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    install(archive, no_links=True, origin="sourceforge")
+
+    assert _records(app_dir)[0]["origin"] == "sourceforge"
+
+
+@pytest.mark.parametrize("origin", ["", "   "])
+def test_empty_origin_is_rejected_before_installing(monkeypatch, tmp_path, origin: str) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    path = tmp_path / "tool.AppImage"
+    path.write_bytes(b"appimage")
+
+    with pytest.raises(ValueError, match="origin cannot be empty"):
+        install(path, untrusted=True, provider="direct", owner="acme", repo="tool", tag="1.2", origin=origin)
+
+    assert path.exists()
+    assert not app_dir.exists()
+
+
+def test_records_without_origin_list_as_none(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _write_install_record(app_dir)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    [item] = list_apps(installed=True).providers[0].owners[0].repos[0].tags[0].items
+
+    assert "origin" not in _records(app_dir)[0]
+    assert item.origin is None
+
+
+def test_trusted_install_from_direct_directory(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive = app_dir.joinpath("direct", "acme", "tool", "1.4", "tool.zip")
+    archive.parent.mkdir(parents=True)
+    _zip_archive(archive, {"tool/bin/tool": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(archive, no_links=True)
+
+    assert result.destination == archive.parent
+    metadata = yaml.safe_load((app_dir / "installs.yaml").read_text())
+    record = metadata["repos"]["direct/acme/tool"]["installs"][0]
+    assert (record["provider"], record["owner"], record["repo"], record["tag"]) == ("direct", "acme", "tool", "1.4")
+
+
 def _venv_root(path: Path) -> Path:
     path.mkdir(parents=True)
     (path / "pyvenv.cfg").write_text("home = /usr/bin\n")
@@ -1719,8 +1840,10 @@ def test_install_from_url_installs_latest_platform_asset(monkeypatch, tmp_path) 
         "pattern": None,
         "source_url": "https://github.com/apple/swift-protobuf",
     }
+    assert record["origin"] == "https://example.test/v1.0.0/tool-x86_64-unknown-linux-gnu.tar.gz"
     [item] = list_apps(installed=True).providers[0].owners[0].repos[0].tags[0].items
     assert item.selection == record["selection"]
+    assert item.origin == record["origin"]
 
 
 @responses.activate
@@ -1803,6 +1926,7 @@ def test_install_from_url_update_reuses_recorded_selection(monkeypatch, tmp_path
     [record] = _records(app_dir)
     assert record["tag"] == "v1.1.0"
     assert record["selection"]["filters"] == ["musl"]
+    assert record["origin"] == "https://example.test/v1.1.0/tool-x86_64-unknown-linux-musl.tar.gz"
     assert not (app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0").exists()
 
 
@@ -1925,7 +2049,8 @@ def test_install_from_url_failure_keeps_download_and_retry_reuses_it(monkeypatch
 
     assert result.download.reused is True
     assert len(_download_calls()) == 1
-    assert len(_records(app_dir)) == 1
+    [record] = _records(app_dir)
+    assert record["origin"] == "https://example.test/v1.0.0/tool-x86_64-unknown-linux-gnu.tar.gz"
 
 
 def test_install_from_url_rejects_commit_urls() -> None:
@@ -2160,7 +2285,9 @@ def test_install_from_url_hands_off_preferred_deb(monkeypatch, tmp_path) -> None
     assert result.install is None and result.update is None
     assert result.handoff is not None
     assert result.handoff.package_manager == "apt"
-    assert result.handoff.command == f"sudo apt install {path} && gtr install --confirm {path}"
+    origin = "https://example.test/v1.2.0/app_1.2.0_amd64.deb"
+    assert result.handoff.command == f"sudo apt install {path} && gtr install --confirm --origin {origin} {path}"
+    assert result.handoff.confirm_command == f"gtr install --confirm --origin {origin} {path}"
     assert path.read_bytes() == b"deb-bytes"
     assert not (app_dir / "installs.yaml").exists()
 
@@ -2239,10 +2366,22 @@ def test_confirm_records_system_package(monkeypatch, tmp_path) -> None:
     assert record["tag"] == "v1.2.0"
     assert (record["package_name"], record["package_version"], record["package_manager"]) == ("app", "1.2.0", "apt")
     assert record["selection"]["ext"] == ".deb"
+    assert record["origin"] is None
     [item] = list_apps(installed=True).providers[0].owners[0].repos[0].tags[0].items
     assert (item.kind, item.package_name, item.package_version, item.package_manager) == (
         "system_package", "app", "1.2.0", "apt",
     )
+
+
+def test_confirm_records_origin(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    _debian_host(monkeypatch, {"app": ("1.2.0",)})
+    path = _package_file(app_dir, "v1.2.0", "1.2.0")
+
+    confirm_system_package(path, origin="vendor portal")
+
+    assert _records(app_dir)[0]["origin"] == "vendor portal"
 
 
 @pytest.mark.parametrize(

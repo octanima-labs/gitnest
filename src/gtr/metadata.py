@@ -52,6 +52,12 @@ class InstallMetadata:
     package_version: str | None = None
     package_manager: str | None = None
     """System package fields, set only for confirmed ``system_package`` records."""
+    origin: str | None = None
+    """Where the installed file came from: a URL or free text, for display only.
+
+    Set from ``--origin`` for local-path installs and to the downloaded file URL by
+    ``install -D``. Records without the key load with ``None``.
+    """
 
 
 @dataclass(frozen=True)
@@ -256,4 +262,5 @@ def _install_metadata_model(metadata: InstallMetadata) -> dict[str, Any]:
         "package_name": metadata.package_name,
         "package_version": metadata.package_version,
         "package_manager": metadata.package_manager,
+        "origin": metadata.origin,
     }

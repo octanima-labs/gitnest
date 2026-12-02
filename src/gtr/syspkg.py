@@ -119,21 +119,26 @@ def remove_command(manager: str, name: str) -> str:
     return f"sudo {manager} remove {shlex.quote(name)}"
 
 
-def confirm_install_command(path: str | Path, context: str | None = None) -> str:
+def confirm_install_command(path: str | Path, context: str | None = None, *, origin: str | None = None) -> str:
     """Return the ``gtr install --confirm`` command for ``path``.
 
     ``context`` is the ``PROVIDER/OWNER/REPO/TAG`` release target for sources outside
-    the downloaded layout; it is passed with ``--untrusted --from``.
+    the downloaded layout; it is passed with ``--untrusted --from``. ``origin`` (the
+    download URL) is passed with ``--origin`` so the confirmed record keeps it.
     """
-    absolute = shlex.quote(str(Path(path).absolute()))
-    if context is None:
-        return f"gtr install --confirm {absolute}"
-    return f"gtr install --confirm --untrusted --from {shlex.quote(context)} {absolute}"
+    options = ["--confirm"]
+    if context is not None:
+        options += ["--untrusted", "--from", shlex.quote(context)]
+    if origin is not None:
+        options += ["--origin", shlex.quote(origin)]
+    return f"gtr install {' '.join(options)} {shlex.quote(str(Path(path).absolute()))}"
 
 
-def install_handoff_command(manager: str, path: str | Path, context: str | None = None) -> str:
+def install_handoff_command(
+    manager: str, path: str | Path, context: str | None = None, *, origin: str | None = None
+) -> str:
     """Return ``<install> && <confirm>`` so the confirmation runs only if the install succeeds."""
-    return f"{install_command(manager, path)} && {confirm_install_command(path, context)}"
+    return f"{install_command(manager, path)} && {confirm_install_command(path, context, origin=origin)}"
 
 
 def uninstall_handoff_command(manager: str, name: str, repo_key: str, install_id: str) -> str:

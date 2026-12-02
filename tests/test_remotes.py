@@ -99,12 +99,64 @@ def test_providers_include_builtins_and_custom_entries(monkeypatch) -> None:
 
     registry = remotes.providers()
 
-    assert sorted(registry) == ["corp", "gitea", "github", "gitlab"]
+    assert sorted(registry) == ["corp", "direct", "gitea", "github", "gitlab"]
+    assert registry["direct"] == remotes.ProviderInfo(name="direct", type="direct", base_url=None)
     assert registry["corp"] == remotes.ProviderInfo(name="corp", type="gitea", base_url="https://git.corp.test")
     assert isinstance(remotes.remote_for("github", "o", "r"), Github)
     corp = remotes.remote_for("corp", "o", "r")
     assert not isinstance(corp, Github)
     assert (corp.name, corp.provider) == ("corp", "gitea")
+
+
+def test_config_entry_named_direct_stays_builtin(monkeypatch) -> None:
+    monkeypatch.setattr(
+        remotes,
+        "CONF",
+        _conf(**{"direct.url": "https://downloads.example.test", "direct.provider": "gitea"}),
+    )
+
+    registry = remotes.providers()
+
+    assert registry["direct"] == remotes.ProviderInfo(name="direct", type="direct", base_url=None)
+    assert Remote.parse_url("https://downloads.example.test/acme/tool") is None
+
+
+def test_urls_never_resolve_to_direct(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(**{"corp.url": "https://git.corp.test", "corp.provider": "gitea"}))
+
+    assert Remote.parse_url("https://sourceforge.net/projects/tool") is None
+    remote = Remote.parse_url("https://git.corp.test/o/r")
+    assert remote is not None
+    assert remote.name == "corp"
+
+
+def test_parse_target_direct_provider(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+
+    target = Remote.parse_target("direct/acme/tool/1.2")
+
+    assert not isinstance(target.remote, Github)
+    assert (target.remote.name, target.remote.provider, target.tag) == ("direct", "direct", "1.2")
+    assert target.remote._repo_path() == ("acme", "tool")
+
+
+def test_require_release_support_explains_manual_install_for_direct(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    direct = remotes.remote_for("direct", "acme", "tool")
+
+    with pytest.raises(ValueError, match="direct apps are downloaded manually") as excinfo:
+        remotes.require_release_support(direct, "Download")
+
+    assert "gtr install --untrusted --from direct/acme/tool/TAG PATH" in str(excinfo.value)
+
+
+def test_require_release_support_names_unsupported_provider(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    github = remotes.remote_for("github", "o", "r")
+
+    assert remotes.require_release_support(github, "Download") is github
+    with pytest.raises(ValueError, match="Download is not implemented for provider: gitlab"):
+        remotes.require_release_support(remotes.remote_for("gitlab", "o", "r"), "Download")
 
 
 def test_bin_is_a_valid_custom_provider_name(monkeypatch) -> None:
@@ -124,7 +176,7 @@ def test_invalid_custom_provider_names_are_rejected(monkeypatch, name: str) -> N
 def test_remote_for_unknown_provider_lists_known_names(monkeypatch) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf())
 
-    with pytest.raises(ValueError, match="Known providers: gitea, github, gitlab"):
+    with pytest.raises(ValueError, match="Known providers: direct, gitea, github, gitlab"):
         remotes.remote_for("bitbucket", "o", "r")
 
 
@@ -257,7 +309,7 @@ def test_parse_target_custom_provider(monkeypatch) -> None:
 def test_parse_target_missing_provider_suggests_github(monkeypatch) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf())
 
-    with pytest.raises(ValueError, match="Known providers: gitea, github, gitlab") as excinfo:
+    with pytest.raises(ValueError, match="Known providers: direct, gitea, github, gitlab") as excinfo:
         Remote.parse_target("OWNER/REPO")
 
     assert "github/OWNER/REPO" in str(excinfo.value)

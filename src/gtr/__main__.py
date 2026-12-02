@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 from rich.console import Console, Group
@@ -16,6 +17,7 @@ from rich.panel import Panel
 from .config import CONF
 from .platforms import SELECTION_HINT, Platform, resolve_platform
 from .remotes import (
+    DIRECT,
     AssetInfo,
     AssetResolution,
     CommitInfo,
@@ -25,6 +27,7 @@ from .remotes import (
     Remote,
     RemoteURLTarget,
     TagInfo,
+    require_release_support,
 )
 from .utils import (
     AppListInfo,
@@ -271,6 +274,11 @@ def _print_uninstall(info: UninstallInfo, *, yaml_output: bool) -> None:
     )
 
 
+def _origin_label(origin: str) -> str:
+    """Return the host of a URL origin, or the origin text itself."""
+    return urlsplit(origin).netloc if Remote.is_url(origin) else origin
+
+
 def _list_item_line(item: ListItemInfo) -> str:
     marker = "*" if item.installed else " "
     parts = [f"{marker} {escape(item.name)}", escape(item.kind)]
@@ -278,6 +286,8 @@ def _list_item_line(item: ListItemInfo) -> str:
         parts.append(f"id={escape(item.install_id)}")
     if item.missing:
         parts.append("missing")
+    if item.origin is not None:
+        parts.append(f"from={escape(_origin_label(item.origin))}")
     if item.content_counts:
         counts = " ".join(f"{escape(kind)}={count}" for kind, count in sorted(item.content_counts.items()))
         parts.append(counts)
@@ -347,17 +357,14 @@ def _url_target(args: Namespace, command: str) -> RemoteURLTarget | None:
     if getattr(args, "owner", None) is not None or getattr(args, "repo", None) is not None:
         raise ValueError("--url cannot be used with --owner or --repo")
     target = Remote.parse_url_target(url)
-    if not isinstance(target.remote, Github):
-        raise ValueError(f"{command} is not implemented for provider: {target.remote.provider}")
+    require_release_support(target.remote, command)
     return target
 
 
 def _github(args: Namespace, command: str) -> tuple[Github, RemoteURLTarget | None]:
     target = _url_target(args, command)
     if target is not None:
-        if not isinstance(target.remote, Github):
-            raise ValueError(f"{command} is not implemented for provider: {target.remote.provider}")
-        return target.remote, target
+        return require_release_support(target.remote, command), target
     if args.owner is None or args.repo is None:
         raise ValueError("--owner and --repo are required unless --url is provided")
     return Github(owner=args.owner, repo=args.repo), None
@@ -420,8 +427,7 @@ def _release(args: Namespace) -> None:
 
 def _download(args: Namespace) -> None:
     target = Remote.parse_target(args.target)
-    if not isinstance(target.remote, Github):
-        raise NotImplementedError(f"Download is not implemented for provider: {target.remote.name}")
+    remote = require_release_support(target.remote, "Download")
     if target.kind == "commit":
         raise ValueError("Commit URLs cannot be downloaded. Use a repository, release, tag, or release asset URL.")
     tag = target.tag
@@ -447,7 +453,7 @@ def _download(args: Namespace) -> None:
     platform = None if names_file else resolve_platform(args.os, args.arch)
     filters = tuple(args.asset_name or ())
     if args.dry_run:
-        resolution = target.remote.resolve_asset(
+        resolution = remote.resolve_asset(
             tag,
             ext,
             platform=platform,
@@ -458,7 +464,7 @@ def _download(args: Namespace) -> None:
         )
         _print_resolution(resolution, yaml_output=args.yaml)
         return
-    download = target.remote.download_asset(
+    download = remote.download_asset(
         tag,
         ext,
         platform=platform,
@@ -483,6 +489,10 @@ def _links(args: Namespace) -> tuple[tuple[str, str], ...] | None:
 
 
 def _install_download(args: Namespace) -> None:
+    if args.origin is not None:
+        raise ValueError(
+            "-D/--download cannot be used with --origin: -D records the downloaded file URL as the origin itself"
+        )
     conflicts = [
         name
         for name, value in (
@@ -564,6 +574,7 @@ def _install_confirm(args: Namespace) -> None:
         owner=owner,
         repo=repo,
         tag=tag,
+        origin=args.origin,
     )
     if args.yaml:
         _print_yaml(info)
@@ -587,6 +598,14 @@ def _install(args: Namespace) -> None:
             f"(gtr install -D {args.path}), or run gtr download first."
         )
     if _looks_like_target(args.path):
+        target = Remote.parse_release_target(args.path)
+        if target.remote.name == DIRECT:
+            direct_owner, direct_repo = target.remote._repo_path()
+            context = f"direct/{direct_owner}/{direct_repo}/{target.tag or 'TAG'}"
+            raise ValueError(
+                f"PATH is a release target: {args.path}. Direct apps are downloaded manually; install the "
+                f"downloaded file with: gtr install --untrusted --from {context} PATH"
+            )
         raise ValueError(
             f"PATH is a release target: {args.path}. Add -D/--download to fetch and install it "
             f"(gtr install -D {args.path}), or run gtr download first."
@@ -619,6 +638,7 @@ def _install(args: Namespace) -> None:
         update=args.update,
         new_tag=from_tag if args.update else None,
         install_id=args.id,
+        origin=args.origin,
     )
     if isinstance(info, UpdateInfo):
         _print_update(info, yaml_output=args.yaml)
@@ -813,7 +833,9 @@ def _parser() -> ArgumentParser:
             "  gtr download --dry-run https://github.com/OWNER/REPO/releases/tag/v1.0.0\n\n"
             "Tags may contain '/': github/OWNER/REPO/cli/v1.2.0/.zip uses tag cli/v1.2.0.\n"
             "Without a matching release asset, .zip/.tar.gz extensions (not patterns) fall\n"
-            "back to the source archive. PROVIDER is github or a configured custom provider."
+            "back to the source archive. PROVIDER is github or a configured custom provider.\n"
+            "direct (apps without a supported forge) has no downloads: download the file\n"
+            "manually and use gtr install --untrusted --from direct/PUBLISHER/APP/VERSION PATH."
         ),
     )
     download.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
@@ -829,15 +851,20 @@ def _parser() -> ArgumentParser:
         "install", help="Install a local asset, or update an existing app",
         description=(
             "Install from APP_DIR/PROVIDER/OWNER/REPO/TAG/FILENAME, or use --untrusted --from\n"
-            "PROVIDER/OWNER/REPO/TAG for other local files. With -D, PATH is a release target\n"
-            "PROVIDER/OWNER/REPO[/TAG][/SELECTOR] or a URL: gtr downloads the asset for this\n"
-            "machine into APP_DIR first, then installs it (see gtr download --help for targets).\n"
+            "PROVIDER/OWNER/REPO/TAG for other local files. For apps without a supported forge\n"
+            "(SourceForge, vendor sites, file-sharing links) use the direct provider:\n"
+            "--from direct/PUBLISHER/APP/VERSION. --origin records where the file came from;\n"
+            "-D records the download URL itself, and updates never keep the old origin.\n"
+            "With -D, PATH is a release target PROVIDER/OWNER/REPO[/TAG][/SELECTOR] or a URL:\n"
+            "gtr downloads the asset for this machine into APP_DIR first, then installs it\n"
+            "(see gtr download --help for targets).\n"
             "Archives are extracted; installer-like Windows files execute. Successful installs\n"
             "normally remove disposable sources unless --keep-source is set.\n\n"
             "System packages (.deb/.rpm) are never installed by gtr, and gtr never runs sudo.\n"
             "-D downloads them and prints 'sudo apt install PATH && gtr install --confirm PATH'\n"
-            "(apt, dnf, or zypper; exit 0, no record). A local .deb/.rpm PATH exits 1 with\n"
-            "the same command. --confirm verifies the installed name and version, then\n"
+            "(apt, dnf, or zypper; exit 0, no record); the confirm part adds --origin with\n"
+            "the download URL. A local .deb/.rpm PATH exits 1 with the same command (without\n"
+            "--origin). --confirm verifies the installed name and version, then\n"
             "records the package; it replaces an older record of the same package."
         ),
         formatter_class=RawDescriptionHelpFormatter,
@@ -851,6 +878,7 @@ def _parser() -> ArgumentParser:
             "  gtr install --update -D github/OWNER/REPO\n"
             "  gtr install --no-links ~/.gtr/github/OWNER/REPO/v1.0.0/app.zip\n"
             "  gtr install --untrusted --from github/OWNER/REPO/v1.0.0 ./app.AppImage\n"
+            "  gtr install --untrusted --from direct/PUBLISHER/APP/VERSION --origin URL ./app.AppImage\n"
             "  gtr install --pipx ~/.gtr/github/OWNER/REPO/v1.0.0/app.whl\n"
             "  gtr install --update --tag v1.0.0 ~/.gtr/github/OWNER/REPO/v2.0.0/app.zip\n"
             "  gtr install -D github/OWNER/REPO/.deb\n"
@@ -892,6 +920,12 @@ def _parser() -> ArgumentParser:
         dest="from_target",
         metavar="PROVIDER/OWNER/REPO/TAG",
         help="release that an --untrusted source belongs to; with --update, TAG is the new tag",
+    )
+    install_parser.add_argument(
+        "--origin",
+        metavar="TEXT",
+        help="where PATH came from (a URL or text such as sourceforge), recorded for display only; "
+        "not with -D, which records the download URL",
     )
     install_parser.add_argument("-t", "--tag", help="with --update: tag of the installed record to replace")
     install_parser.add_argument("--id", help="with --update: install record ID to replace; see gtr list --installed")

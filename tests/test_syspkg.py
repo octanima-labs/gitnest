@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 
 import pytest
@@ -93,6 +94,16 @@ def test_install_command_uses_absolute_path(tmp_path, monkeypatch) -> None:
 def test_untrusted_confirm_command_includes_context() -> None:
     command = syspkg.confirm_install_command("/tmp/app.deb", "PROVIDER/OWNER/REPO/TAG")
     assert command == "gtr install --confirm --untrusted --from PROVIDER/OWNER/REPO/TAG /tmp/app.deb"
+
+
+def test_confirm_command_quotes_origin() -> None:
+    origin = "https://example.test/app 1.2.deb?a=1&b=2"
+    command = syspkg.install_handoff_command("apt", "/tmp/app.deb", "direct/o/r/1", origin=origin)
+    assert command == (
+        "sudo apt install /tmp/app.deb && gtr install --confirm --untrusted --from direct/o/r/1 "
+        "--origin 'https://example.test/app 1.2.deb?a=1&b=2' /tmp/app.deb"
+    )
+    assert shlex.split(command.split(" && ")[1])[-2] == origin
 
 
 def test_uninstall_handoff_command() -> None:

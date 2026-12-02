@@ -93,13 +93,13 @@ gtr download [SELECTION] TARGET
 gtr install -D|--download [SELECTION] [-k|--keep-source] [-l|--link NAME:PATH ... | --no-links] TARGET
 gtr install --update -D|--download [SELECTION] [--tag OLD_TAG] [--id ID] TARGET
 gtr install [-k|--keep-source] [-l|--link NAME:PATH ... | --no-links] PATH
-gtr install -u|--untrusted --from PROVIDER/OWNER/REPO/TAG \
+gtr install -u|--untrusted --from PROVIDER/OWNER/REPO/TAG [--origin TEXT] \
   [-l|--link NAME:PATH ... | --no-links] PATH
 gtr install --venv PATH PATH_TO_WHEEL.whl
 gtr install --pipx [--name NAME] PATH
 gtr install --update [-k|--keep-source] [--tag OLD_TAG] [--id ID] PATH
 gtr install --update --untrusted --from PROVIDER/OWNER/REPO/NEW_TAG \
-  [--tag OLD_TAG] [--id ID] PATH
+  [--origin TEXT] [--tag OLD_TAG] [--id ID] PATH
 gtr install --confirm [-k|--keep-source] [--untrusted --from PROVIDER/OWNER/REPO/TAG] PACKAGE.deb|PACKAGE.rpm
 gtr uninstall [-k|--keep-source] [--tag TAG] [--id ID] [--confirm] NAME
 gtr list [-i|--installed]
@@ -135,7 +135,7 @@ Library calls still raise their original exceptions.
 
 ### Downloads and installation
 
-Downloads are saved under `APP_DIR/{provider}/{owner}/{repo}/{tag}/{filename}`, for example `~/.gtr/github/astral-sh/uv/0.5.0/uv-x86_64-unknown-linux-gnu.tar.gz`. `APP_DIR` defaults to `~/.gtr` on every OS and is managed by gtr; set `APP_DIR` in the configuration to move it. `{provider}` is `github` or the name of a configured custom provider, so the same `owner/repo` on two providers never shares a directory. If a tag contains `/`, only the directory name replaces `/` with `-`; API lookups still use the exact tag.
+Downloads are saved under `APP_DIR/{provider}/{owner}/{repo}/{tag}/{filename}`, for example `~/.gtr/github/astral-sh/uv/0.5.0/uv-x86_64-unknown-linux-gnu.tar.gz`. `APP_DIR` defaults to `~/.gtr` on every OS and is managed by gtr; set `APP_DIR` in the configuration to move it. `{provider}` is `github`, `direct` (see [Apps without a forge](#apps-without-a-forge)), or the name of a configured custom provider, so the same `owner/repo` on two providers never shares a directory. If a tag contains `/`, only the directory name replaces `/` with `-`; API lookups still use the exact tag.
 
 > **Upgrading from earlier versions:** gtr no longer reads the `APP_DIR/{owner}/{repo}/{tag}` layout, the `~/Apps` default, install records in `APP_DIR/.gtr`, or launchers in `APP_DIR/bin`, and does not migrate them. Before upgrading, uninstall your apps with the previous gtr version (`gtr list --installed` shows them), then upgrade, run `gtr ensurepath`, and reinstall them, for example with `gtr install -D github/OWNER/REPO`. Leftover `APP_DIR/.gtr` files and `APP_DIR/bin` directories are left untouched and can be deleted by hand.
 
@@ -156,7 +156,7 @@ gtr download 'github/OWNER/REPO/v1.2.0/*musl*.tar.gz'   # asset-name pattern (qu
 gtr download github/OWNER/REPO/cli/v1.2.0/.zip          # tags may contain '/': tag cli/v1.2.0
 ```
 
-- `PROVIDER` is required: `github`, or the name of a custom provider in the configuration. `gitlab` and `gitea` targets parse but their downloads are not implemented yet.
+- `PROVIDER` is required: `github`, or the name of a custom provider in the configuration. `gitlab` and `gitea` targets parse but their downloads are not implemented yet. `direct` targets fail with the `gtr install --untrusted --from direct/...` command to use instead.
 - Without `TAG`, the target means the latest release.
 - `SELECTOR` is the last segment when it starts with `.` (an extension, same as `--ext`) or contains `*`, `?`, or `[` (an asset-name pattern). Everything between the repository and the selector is the tag. Git tag names cannot start a path component with `.` or contain those characters, so this is never ambiguous.
 - Patterns match whole asset names, ignoring case. A pattern ending in a known extension (`*musl*.tar.gz`, `*.deb`) also sets the asset kind. Patterns narrow the assets before platform selection, which still applies: use `--os`/`--arch` to pick another platform. Unlike `--ext`, a pattern never falls back to the source archive. `*` alone selects nothing.
@@ -214,7 +214,7 @@ gtr does not install system packages. Run:
 ```
 
 - `.deb`/`.rpm` assets are chosen only when you ask for them, through `--ext`, a selector such as `github/OWNER/REPO/.deb` or `'github/OWNER/REPO/*.deb'`, or `assets.linux.preferred_extensions`. Preferences and `install -D` use them only when this machine's distribution supports them: Debian/Ubuntu family with `apt` for `.deb`, Fedora/RHEL family with `dnf` or SUSE family with `zypper` for `.rpm` (read from `ID`/`ID_LIKE` in `/etc/os-release`, with the package tools on `PATH`). `gtr download github/OWNER/REPO/.deb` works anywhere, for example to fetch a package for another machine.
-- `install -D` exits `0` after printing the command and writes no install record. A local `gtr install ./app.deb` exits `1` with the same command; outside the downloaded layout the confirm part includes `--untrusted --from PROVIDER/OWNER/REPO/TAG` placeholders.
+- `install -D` exits `0` after printing the command and writes no install record; its confirm part passes `--origin` with the download URL, so the confirmed record keeps it. A local `gtr install ./app.deb` exits `1` with the same command; outside the downloaded layout the confirm part includes `--untrusted --from PROVIDER/OWNER/REPO/TAG` placeholders.
 - `gtr install --confirm PATH` reads the package name and version from the file (`dpkg-deb` or `rpm`), checks the system package database (`dpkg-query` or `rpm`), and only then records a `system_package` install. It fails if the package is missing or installed at another version. Confirming a newer version replaces the older record of the same package, and the package file is removed unless `--keep-source` is given.
 - `gtr uninstall NAME` for a system package prints `sudo apt remove PKG && gtr uninstall --confirm PROVIDER/OWNER/REPO --id ID`, exits `0`, and keeps the record; `gtr uninstall --confirm` checks the package is gone and then removes the record.
 - `gtr install --update -D TARGET` keeps the package kind, downloads the new package, and prints the install-and-confirm command; the old record stays until you confirm.
@@ -228,7 +228,7 @@ Python wheel assets (`.whl`) can be downloaded like other release assets and ins
 
 Use `gtr install --pipx PATH` for Python application archives or wheels that expose command-line entry points. GTR invokes `pipx` through the current Python environment, deletes the source after a successful install unless `--keep-source` is used, and passes `--name NAME` to pipx as a suffix when provided. With `--keep-source`, archive sources are also extracted into the repo/tag directory and pipx installs from that extracted directory.
 
-Successful installs are recorded as YAML metadata in `APP_DIR/installs.yaml`, grouped by `provider/owner/repo` with multiple install records per repo. Records include the provider, the installed tag, absolute source and destination paths (relative `PATH` arguments are resolved, so uninstall works from any directory), extracted executables, created links and shortcuts, process details, notes, and the pipx package name when applicable. Failed process installs are not recorded. For pipx installs, GTR stores `--name` when provided; otherwise it parses pipx output and raises if the installed package name cannot be determined.
+Successful installs are recorded as YAML metadata in `APP_DIR/installs.yaml`, grouped by `provider/owner/repo` with multiple install records per repo. Records include the provider, the installed tag, absolute source and destination paths (relative `PATH` arguments are resolved, so uninstall works from any directory), extracted executables, created links and shortcuts, process details, notes, the pipx package name when applicable, and the [origin](#install-origin) when known. Failed process installs are not recorded. For pipx installs, GTR stores `--name` when provided; otherwise it parses pipx output and raises if the installed package name cannot be determined.
 
 Use `gtr uninstall NAME` to remove an installed record from metadata and clean up recorded artifacts. `NAME` can be `provider/owner/repo`, or `owner/repo` or a repo name when it identifies a single installed repository; otherwise gtr lists the matching `provider/owner/repo` names. If multiple records match, use `--tag TAG` or `--id ID`; when stdin is interactive, GTR prompts for a record, otherwise it fails with choices. By default uninstall removes recorded links and shortcuts that still point into the app's directory (a launcher replaced by another tool is kept and reported in a note), runs best-effort `pipx uninstall` when a pipx package name is known, and removes the whole `APP_DIR/{provider}/{owner}/{repo}/{tag}` directory. Use `--keep-source` to keep destination files while still removing links/shortcuts and pipx installs. Windows installer-like records do not attempt system uninstall yet and report a manual uninstall note.
 
@@ -237,6 +237,23 @@ Use `gtr install --update PATH` or `gtr.update(PATH)` to update from an explicit
 Use `gtr list` or `gtr.list_apps()` to inspect downloaded and installed apps under `APP_DIR`. The default view scans `APP_DIR/{provider}/{owner}/{repo}/{tag}` for known providers (other directories in `APP_DIR`, such as software gtr did not download, are ignored) and overlays install metadata; each tag directory is one downloaded item with top-level content counts, and each installed metadata record is shown as a separate starred row. Use `gtr list --installed` to show metadata-installed records only, including records whose destination is missing. Human output uses Rich panels grouped by provider, owner, and repo; add `--yaml` for the same grouped structure as data (a `providers` list, each with `name` and `owners`).
 
 Use `gtr install --untrusted --from PROVIDER/OWNER/REPO/TAG PATH` to install a local file outside the downloaded layout. `--from` is a release target with a tag and no selector; it determines the destination `APP_DIR/{provider}/{owner}/{repo}/{tag}`, and slash-containing tags replace `/` with `-` only for the directory name.
+
+#### Apps without a forge
+
+Apps published outside a supported forge (SourceForge, a vendor website, a file-sharing link) use the built-in `direct` provider. Download the file yourself, then install it with `OWNER` as the publisher and `REPO` as the app name:
+
+```sh
+gtr install --untrusted --from direct/acme/tool/1.2 \
+  --origin https://sourceforge.net/projects/tool/files/tool-1.2.AppImage ./tool-1.2.AppImage
+gtr install --update --untrusted --from direct/acme/tool/1.3 ./tool-1.3.AppImage
+gtr uninstall tool
+```
+
+`direct` apps live in `APP_DIR/direct/{owner}/{repo}/{tag}` and update, uninstall, and list like any other provider. gtr cannot download them: `gtr download direct/...` and `gtr install -D direct/...` fail and show the install command to use. A configuration entry named `direct` never defines a custom provider.
+
+#### Install origin
+
+Every install record has an optional `origin` saying where the file came from. Pass `--origin TEXT` (a URL, or a short description such as `sourceforge` or `USB stick from vendor`) to any local install, including `--untrusted`, `--update`, and `--confirm`. `install -D` records the downloaded asset or source archive URL itself and rejects `--origin`; for `.deb`/`.rpm` handoffs, the printed `--confirm` command carries that URL as `--origin`. Updates record only the origin of the new version; the old one is never carried over. `gtr list --installed` shows `from=HOST` for URL origins and the text otherwise; `--yaml` shows the full value. The origin is informational: gtr never fetches it. Records written before this field existed show no origin.
 
 Link creation creates command launchers (symlinks, or `NAME.cmd` wrappers on Windows) in the launcher directory and user-menu shortcuts for the current platform. The launcher directory is `BIN_DIR` from the configuration when set, else `$XDG_BIN_HOME`, else `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), the same directory pipx and uv use. Use repeatable `--link NAME:PATH` to create exact links and skip auto-detection. If no link option is provided, executable candidates are auto-detected and selected interactively when stdin is a TTY; use `--no-links` to skip link creation entirely.
 

@@ -30,8 +30,10 @@ from .sessions import get_provider_session
 GITHUB = "github"
 GITLAB = "gitlab"
 GITEA = "gitea"
+DIRECT = "direct"
+"""Built-in provider for apps without a supported forge; it has no release operations."""
 
-PROVIDERS: list[str] = [GITHUB, GITLAB, GITEA]
+PROVIDERS: list[str] = [GITHUB, GITLAB, GITEA, DIRECT]
 BUILTIN_PROVIDER_URLS = {
     GITHUB: "https://github.com",
     GITLAB: "https://gitlab.com",
@@ -46,7 +48,7 @@ DOWNLOAD_SOURCE_ASSET = "asset"
 DOWNLOAD_SOURCE_ARCHIVE = "archive"
 ARCHIVE_EXTENSIONS = {".zip", ".tar.gz", ".tgz"}
 COMPOUND_EXTENSIONS = COMPOUND_ASSET_EXTENSIONS
-RESERVED_CONFIG_KEYS = {"APP_DIR", "BIN_DIR", "assets", GITHUB, GITLAB, GITEA}
+RESERVED_CONFIG_KEYS = {"APP_DIR", "BIN_DIR", "assets", GITHUB, GITLAB, GITEA, DIRECT}
 
 
 @dataclass(frozen=True)
@@ -87,11 +89,14 @@ class RemoteURLTarget:
 
 @dataclass(frozen=True)
 class ProviderInfo:
-    """A provider gtr knows: ``name`` names directories and records, ``type`` its API."""
+    """A provider gtr knows: ``name`` names directories and records, ``type`` its API.
+
+    ``base_url`` is ``None`` for :data:`DIRECT`, which no URL resolves to.
+    """
 
     name: str
     type: str
-    base_url: str
+    base_url: str | None
 
 
 @dataclass(frozen=True)
@@ -243,12 +248,16 @@ def _validate_provider_name(name: str) -> str:
 def providers() -> dict[str, ProviderInfo]:
     """Return the known providers by name: the built-ins plus configured custom providers.
 
-    A custom provider is a top-level configuration entry with ``url`` and ``provider``
-    keys; its entry name becomes the provider name.
+    The built-ins are ``github``, ``gitlab``, ``gitea``, and ``direct`` (apps without a
+    supported forge, installed from manually downloaded files). A custom provider is a
+    top-level configuration entry with ``url`` and ``provider`` keys; its entry name
+    becomes the provider name. Entries named after a built-in never define a custom
+    provider.
 
     :raises ValueError: when a custom provider name cannot be used as a directory name.
     """
     registry = {name: ProviderInfo(name=name, type=name, base_url=url) for name, url in BUILTIN_PROVIDER_URLS.items()}
+    registry[DIRECT] = ProviderInfo(name=DIRECT, type=DIRECT, base_url=None)
     for root in sorted(_conf_roots() - RESERVED_CONFIG_KEYS):
         url = CONF.get(f"{root}.url")
         provider = CONF.get(f"{root}.provider")
@@ -275,6 +284,27 @@ def remote_for(provider: str, owner: str, repo: str) -> Remote:
     return Remote(base_url=info.base_url, provider=info.type, owner=owner, repo=repo, name=info.name)
 
 
+def require_release_support(remote: Remote, command: str) -> Github:
+    """Return ``remote`` when gtr supports its release operations, else raise ``ValueError``.
+
+    Call it before any network access. For :data:`DIRECT` the error explains how to
+    install a manually downloaded file; for other providers it names the provider.
+
+    :param command: what the user asked for, such as ``Download``, used in the message.
+    """
+    if isinstance(remote, Github):
+        return remote
+    if remote.name == DIRECT:
+        context = "direct/OWNER/REPO/TAG"
+        if remote._owner and remote._repo:
+            context = f"direct/{remote._owner}/{remote._repo}/TAG"
+        raise ValueError(
+            f"{command} is not available for the direct provider: direct apps are downloaded manually. "
+            f"Install the downloaded file with: gtr install --untrusted --from {context} PATH"
+        )
+    raise ValueError(f"{command} is not implemented for provider: {remote.name}")
+
+
 def path_segment(value: str, name: str) -> str:
     """Return ``value`` when it is usable as one directory or file name, else raise ``ValueError``."""
     if not value or value in {".", ".."} or "/" in value or "\\" in value:
@@ -299,7 +329,9 @@ def release_dir(app_dir: Path, provider: str, owner: str, repo: str, tag: str) -
 
 def _custom_provider_for_url(base_url: str) -> ProviderInfo | None:
     for info in providers().values():
-        if info.name not in BUILTIN_PROVIDER_URLS and info.base_url.startswith(base_url):
+        if info.name in BUILTIN_PROVIDER_URLS or info.base_url is None:
+            continue
+        if info.base_url.startswith(base_url):
             return info
     return None
 

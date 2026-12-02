@@ -44,6 +44,7 @@ from .remotes import (
     path_segment,
     providers,
     release_dir,
+    require_release_support,
     tag_dir_name,
 )
 from . import syspkg
@@ -133,6 +134,8 @@ class ListItemInfo:
     package_name: str | None = None
     package_version: str | None = None
     package_manager: str | None = None
+    origin: str | None = None
+    """Where an installed record's file came from; ``None`` for downloaded-only items."""
 
 
 @dataclass(frozen=True)
@@ -397,6 +400,7 @@ def _record_successful_install(
     context: _InstallContext,
     info: InstallInfo,
     selection: SelectionInputs | None = None,
+    origin: str | None = None,
 ) -> None:
     if not _install_succeeded(info):
         return
@@ -431,6 +435,7 @@ def _record_successful_install(
             package_name=info.package_name,
             package_version=info.package_version,
             package_manager=info.package_manager,
+            origin=origin,
         ),
         path=metadata_file,
     )
@@ -438,6 +443,13 @@ def _record_successful_install(
 
 def _metadata_file() -> Path:
     return _app_dir() / METADATA_FILENAME
+
+
+def _check_origin(origin: str | None) -> str | None:
+    """Return ``origin`` unchanged, raising ``ValueError`` when it is empty or blank."""
+    if origin is not None and not origin.strip():
+        raise ValueError("The origin cannot be empty; pass a URL or a short description, or omit --origin")
+    return origin
 
 
 def _record_paths(record: InstallRecord, key: str) -> tuple[Path, ...]:
@@ -730,6 +742,7 @@ def _scan_installs(groups: _ListGroups, data: dict[str, Any]) -> None:
                 package_name=_record_text(record, "package_name"),
                 package_version=_record_text(record, "package_version"),
                 package_manager=_record_text(record, "package_manager"),
+                origin=_record_text(record, "origin"),
             ),
         )
 
@@ -1565,19 +1578,22 @@ def update(
     pipx: bool = False,
     pipx_name: str | None = None,
     selection: SelectionInputs | None = None,
+    origin: str | None = None,
 ) -> UpdateInfo:
     """Replace an installed record of the same repository with ``source``.
 
     Trusted sources take their context from ``APP_DIR/PROVIDER/OWNER/REPO/TAG/FILENAME``;
     untrusted sources need ``provider``, ``owner``, ``repo``, and ``new_tag``. ``tag``
     and ``install_id`` select the old record. ``selection`` is stored on the new
-    install record (see :func:`install_from_url`).
+    install record (see :func:`install_from_url`). ``origin`` is the new file's origin
+    (see :func:`install`); the old record's origin is never carried over.
 
     Launcher names reused from the old record (or given in ``links``) are checked
     before the old install is removed: a name now held by a file gtr does not own
     raises ``FileExistsError`` and leaves the old install in place.
     """
     path = _install_path(source)
+    _check_origin(origin)
     if untrusted:
         context = _untrusted_context(provider, owner, repo, new_tag)
     else:
@@ -1637,6 +1653,7 @@ def update(
         pipx=update_pipx,
         pipx_name=update_pipx_name,
         selection=selection,
+        origin=origin,
     )
     if isinstance(installed, UpdateInfo):
         raise RuntimeError("Unexpected nested update result")
@@ -1672,6 +1689,7 @@ def install(
     new_tag: str | None = None,
     install_id: str | None = None,
     selection: SelectionInputs | None = None,
+    origin: str | None = None,
 ) -> InstallInfo | UpdateInfo:
     """Install a local release file and record it in ``APP_DIR/installs.yaml``.
 
@@ -1688,8 +1706,14 @@ def install(
 
     ``selection`` stores the asset selection inputs on the install record; it is
     set by :func:`install_from_url` and left empty for local-path installs.
+
+    ``origin`` records where the file came from: a URL or a short description such
+    as ``sourceforge``. It is informational only and never fetched; an empty or
+    blank value raises ``ValueError``. :func:`install_from_url` sets it to the
+    downloaded file URL.
     """
     path = _install_path(source)
+    _check_origin(origin)
     if update:
         if venv is not None or expected_paths is not None:
             raise ValueError("--venv and expected paths are not supported for updates")
@@ -1708,6 +1732,7 @@ def install(
             pipx=pipx,
             pipx_name=pipx_name,
             selection=selection,
+            origin=origin,
         )
     if new_tag is not None or install_id is not None:
         raise ValueError("new_tag and install_id can only be used with update=True")
@@ -1789,7 +1814,7 @@ def install(
     else:
         raise ValueError(f"Unsupported install archive: {path.name}")
 
-    _record_successful_install(context, info, selection)
+    _record_successful_install(context, info, selection, origin)
     return info
 
 
@@ -1831,8 +1856,7 @@ def _plan_url_install(
     tag: str | None = None,
 ) -> _UrlPlan:
     target = Remote.parse_target(url)
-    if not isinstance(target.remote, Github):
-        raise NotImplementedError(f"Install from URL is not implemented for provider: {target.remote.name}")
+    github = require_release_support(target.remote, "Install from URL")
     if target.kind == "commit":
         raise ValueError(
             f"Commit URLs cannot be installed: {url}. Use a repository, release, tag, or release asset URL."
@@ -1855,9 +1879,9 @@ def _plan_url_install(
     locked_kind: str | None = None
     user_kind = ext or (pattern_extension(pattern) if pattern else None)
     if update:
-        owner, repo = target.remote._repo_path()
+        owner, repo = github._repo_path()
         data = load_metadata(_metadata_file())
-        repo_key = make_repo_key(target.remote.name or "github", owner, repo)
+        repo_key = make_repo_key(github.name or "github", owner, repo)
         old_record = _select_update_record(data, repo_key, install_id, interactive=interactive, tag=tag)
         recorded = SelectionInputs.from_record(old_record.data.get("selection"))
         requested = _selection_requested(target_os, arch, ext, filters) or pattern is not None
@@ -1871,7 +1895,7 @@ def _plan_url_install(
                 ext = locked_kind
 
     return _UrlPlan(
-        github=target.remote,
+        github=github,
         tag=target.tag,
         filename=target.filename if target.kind == "asset" else None,
         source_archive=target.kind == "archive",
@@ -1967,11 +1991,14 @@ def install_from_url(
     :param choose: callback that picks one asset when several fit; ties raise without it.
     :param tag: old install record tag for updates.
 
+    The install record's ``origin`` is the URL of the downloaded (or reused) asset or
+    source archive, not ``url``.
+
     An existing downloaded file with the expected size is reused. When the install
     fails after the download, the file is kept and the exception notes name it.
     A selected ``.deb``/``.rpm`` package is downloaded but not installed: the result
-    carries a :class:`HandoffInfo` with the install-and-confirm command and no
-    install record is written.
+    carries a :class:`HandoffInfo` with the install-and-confirm command, whose
+    ``--origin`` keeps the download URL, and no install record is written.
     """
     if update and venv is not None:
         raise ValueError("--venv is not supported for updates")
@@ -2028,8 +2055,8 @@ def install_from_url(
         manager = syspkg.manager_for(package_kind)
         handoff = HandoffInfo(
             package_manager=manager,
-            command=syspkg.install_handoff_command(manager, download.path),
-            confirm_command=syspkg.confirm_install_command(download.path),
+            command=syspkg.install_handoff_command(manager, download.path, origin=download.source_url),
+            confirm_command=syspkg.confirm_install_command(download.path, origin=download.source_url),
         )
         return DownloadInstallInfo(download=download, handoff=handoff)
 
@@ -2045,6 +2072,7 @@ def install_from_url(
             update=update,
             install_id=plan.old_record.id if plan.old_record is not None else None,
             selection=inputs,
+            origin=download.source_url,
         )
     except Exception as exc:
         if download.path.exists():
@@ -2528,6 +2556,7 @@ def confirm_system_package(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
+    origin: str | None = None,
 ) -> InstallInfo:
     """Record a ``.deb``/``.rpm`` package that the system package manager installed.
 
@@ -2538,11 +2567,13 @@ def confirm_system_package(
     An earlier ``system_package`` record of the same repository and package name is
     replaced (its directory is removed unless ``keep_source`` or shared), and the
     package file is removed unless ``keep_source``. The system package itself is
-    never touched.
+    never touched. ``origin`` is stored on the record as in :func:`install`.
 
-    :raises ValueError: when ``source`` is not a package or the version is not installed.
+    :raises ValueError: when ``source`` is not a package, the version is not installed,
+        or ``origin`` is empty.
     """
     path = _install_path(source)
+    _check_origin(origin)
     kind = syspkg.package_kind(path)
     if kind is None:
         raise ValueError(f"--confirm requires a .deb or .rpm package: {path.name}")
@@ -2595,5 +2626,5 @@ def confirm_system_package(
         package_version=package.version,
         package_manager=manager,
     )
-    _record_successful_install(context, info, SelectionInputs(ext=kind))
+    _record_successful_install(context, info, SelectionInputs(ext=kind), origin)
     return info

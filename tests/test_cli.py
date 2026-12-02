@@ -513,6 +513,7 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         update: bool,
         new_tag: str | None,
         install_id: str | None,
+        origin: str | None = None,
     ) -> InstallInfo:
         called["path"] = path
         called["keep_source"] = keep_source
@@ -584,6 +585,7 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
         update: bool,
         new_tag: str | None,
         install_id: str | None,
+        origin: str | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -662,6 +664,7 @@ def test_install_command_passes_link_specs(monkeypatch, tmp_path) -> None:
         update: bool,
         new_tag: str | None,
         install_id: str | None,
+        origin: str | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -730,6 +733,7 @@ def test_install_command_passes_no_links(monkeypatch, tmp_path) -> None:
         update: bool,
         new_tag: str | None,
         install_id: str | None,
+        origin: str | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -789,6 +793,7 @@ def test_install_command_passes_venv(monkeypatch, tmp_path) -> None:
         update: bool,
         new_tag: str | None,
         install_id: str | None,
+        origin: str | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -844,6 +849,7 @@ def test_install_command_passes_pipx_options(monkeypatch, tmp_path) -> None:
         update: bool,
         new_tag: str | None,
         install_id: str | None,
+        origin: str | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -949,6 +955,7 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
         update: bool,
         new_tag: str | None,
         install_id: str | None,
+        origin: str | None = None,
     ) -> UpdateInfo:
         called.update(
             {
@@ -1164,6 +1171,7 @@ def test_list_command_prints_grouped_yaml(monkeypatch, capsys, tmp_path) -> None
         installed=True,
         install_id="record-1",
         destination=tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",
+        origin="https://sourceforge.net/projects/tool/files/tool.zip",
     )
     info = AppListInfo(
         app_dir=tmp_path / "apps",
@@ -1246,6 +1254,7 @@ def test_list_command_prints_grouped_yaml(monkeypatch, capsys, tmp_path) -> None
                                                 "package_name": None,
                                                 "package_version": None,
                                                 "package_manager": None,
+                                                "origin": "https://sourceforge.net/projects/tool/files/tool.zip",
                                             }
                                         ],
                                     }
@@ -1606,7 +1615,7 @@ def test_install_confirm_prints_result(monkeypatch, capsys, tmp_path) -> None:
 
     assert called == {
         "path": "app_1.2.0_amd64.deb", "keep_source": True, "untrusted": False,
-        "provider": None, "owner": None, "repo": None, "tag": None,
+        "provider": None, "owner": None, "repo": None, "tag": None, "origin": None,
     }
     assert capsys.readouterr().out == (
         f"Confirmed apt package app 1.2.0 into {tmp_path / 'dest'} source_removed=True\n"
@@ -1715,6 +1724,161 @@ def test_install_target_without_download_flag_suggests_d(monkeypatch, capsys, tm
 
     assert exc.value.code == 1
     assert "gtr install -D github/OWNER/REPO" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["download", "direct/acme/tool/1.2"],
+        ["download", "--dry-run", "direct/acme/tool/1.2"],
+        ["install", "-D", "direct/acme/tool/1.2"],
+        ["install", "-D", "--dry-run", "direct/acme/tool/1.2"],
+        ["install", "--update", "-D", "direct/acme/tool/1.2"],
+    ],
+)
+def test_direct_targets_explain_manual_install_without_network(argv, monkeypatch, capsys) -> None:
+    def no_network(*args: object, **kwargs: object) -> None:
+        pytest.fail("network access")
+
+    monkeypatch.setattr(requests.Session, "request", no_network)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+
+    assert exc.value.code == 1
+    err = " ".join(capsys.readouterr().err.split())
+    assert "direct apps are downloaded manually" in err
+    assert "gtr install --untrusted --from direct/acme/tool/TAG PATH" in err
+
+
+def test_install_direct_target_without_download_flag_suggests_untrusted(monkeypatch, capsys, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "install", lambda *args, **kwargs: pytest.fail("install called"))
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["install", "direct/acme/tool/1.2"])
+
+    assert exc.value.code == 1
+    err = " ".join(capsys.readouterr().err.split())
+    assert "gtr install --untrusted --from direct/acme/tool/1.2 PATH" in err
+    assert "-D" not in err
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (
+            ["--untrusted", "--from", "direct/acme/tool/1.2", "--origin", "https://sourceforge.net/x", "t.AppImage"],
+            {"provider": "direct", "owner": "acme", "repo": "tool", "tag": "1.2", "origin": "https://sourceforge.net/x"},
+        ),
+        (
+            ["--update", "--untrusted", "--from", "direct/acme/tool/1.3", "--origin", "USB stick", "t.AppImage"],
+            {"update": True, "new_tag": "1.3", "origin": "USB stick"},
+        ),
+        (["t.AppImage"], {"origin": None}),
+    ],
+)
+def test_install_command_passes_origin(argv, expected, monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_install(path: str, **kwargs: object) -> InstallInfo | UpdateInfo:
+        called.update(kwargs)
+        info = InstallInfo(source_path=Path(path), destination=tmp_path, extracted_paths=(), kind="appimage")
+        if kwargs["update"]:
+            return UpdateInfo(
+                provider="direct", owner="acme", repo="tool", old_tag="1.2", new_tag="1.3", old_install_id="old",
+                uninstall=UninstallInfo(
+                    name="tool", provider="direct", owner="acme", repo="tool", tag="1.2", install_id="old",
+                    destination=tmp_path,
+                ),
+                install=info,
+            )
+        return info
+
+    monkeypatch.setattr(cli, "install", fake_install)
+
+    cli.main(["install", *argv])
+
+    assert {key: called[key] for key in expected} == expected
+
+
+def test_install_confirm_passes_origin(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_confirm(path: str, **kwargs: object) -> InstallInfo:
+        called.update(kwargs)
+        return InstallInfo(
+            source_path=Path(path), destination=tmp_path, extracted_paths=(), kind="system_package",
+            package_name="app", package_version="1.2.0", package_manager="apt",
+        )
+
+    monkeypatch.setattr(cli, "confirm_system_package", fake_confirm)
+
+    cli.main(["install", "--confirm", "--origin", "vendor portal", "app_1.2.0_amd64.deb"])
+
+    assert called["origin"] == "vendor portal"
+
+
+def test_install_download_rejects_origin(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(cli, "install_from_url", lambda *args, **kwargs: pytest.fail("install_from_url called"))
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["install", "-D", "--origin", "sourceforge", "github/OWNER/REPO"])
+
+    assert exc.value.code == 1
+    assert "-D records the downloaded file URL as the origin itself" in capsys.readouterr().err
+
+
+def test_list_shows_origin_host_and_escapes_text(monkeypatch, capsys, tmp_path) -> None:
+    def item(install_id: str, origin: str | None) -> ListItemInfo:
+        return ListItemInfo(name="1.2", kind="appimage", path=tmp_path, installed=True, install_id=install_id, origin=origin)
+
+    tag = TagListInfo(
+        name="1.2",
+        path=tmp_path,
+        items=(
+            item("a", "https://sourceforge.net/projects/tool/files/tool.AppImage"),
+            item("b", "[red]USB stick[/red]"),
+            item("c", None),
+        ),
+    )
+    info = AppListInfo(
+        app_dir=tmp_path,
+        installed_only=True,
+        providers=(
+            ProviderListInfo(
+                name="direct",
+                owners=(OwnerListInfo(name="acme", repos=(RepoListInfo(owner="acme", name="tool", tags=(tag,)),)),),
+            ),
+        ),
+    )
+    monkeypatch.setattr(cli, "list_apps", lambda *, installed: info)
+    monkeypatch.setenv("COLUMNS", "200")
+
+    cli.main(["list", "--installed"])
+
+    out = capsys.readouterr().out
+    assert "from=sourceforge.net" in out
+    assert "projects/tool" not in out
+    assert "from=[red]USB stick[/red]" in out
+    assert out.count("from=") == 2
+
+
+def test_install_help_shows_direct_and_origin(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["install", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "--origin TEXT" in out
+    assert "not with -D" in out
+    assert "gtr install --untrusted --from direct/PUBLISHER/APP/VERSION --origin URL ./app.AppImage" in out
+    assert "updates never keep the old origin" in out
+
+
+def test_download_help_explains_direct(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["download", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "direct (apps without a supported forge) has no downloads" in out
 
 
 def test_install_existing_local_path_named_like_a_target_installs(monkeypatch, tmp_path) -> None:
