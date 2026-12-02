@@ -64,7 +64,62 @@ def test_parse_custom_repo_url_uses_config(monkeypatch) -> None:
 
     assert remote is not None
     assert remote.provider == "gitea"
+    assert remote.name == "internal"
     assert remote.url == "https://git.example.test/owner/repo"
+
+
+def test_custom_github_type_is_not_treated_as_github_com(monkeypatch) -> None:
+    monkeypatch.setattr(
+        remotes,
+        "CONF",
+        _conf(**{"corp.url": "https://github.corp.test", "corp.provider": "github"}),
+    )
+
+    remote = Remote.parse_url("https://github.corp.test/owner/repo")
+
+    assert remote is not None
+    assert not isinstance(remote, Github)
+    assert remote.provider == "github"
+    assert remote.name == "corp"
+
+
+def test_builtin_remotes_are_named_after_their_provider() -> None:
+    remote = Remote.parse_url("https://github.com/owner/repo")
+
+    assert remote is not None
+    assert remote.name == "github"
+
+
+def test_providers_include_builtins_and_custom_entries(monkeypatch) -> None:
+    monkeypatch.setattr(
+        remotes,
+        "CONF",
+        _conf(**{"corp.url": "https://git.corp.test/", "corp.provider": "gitea", "other.token": "x"}),
+    )
+
+    registry = remotes.providers()
+
+    assert sorted(registry) == ["corp", "gitea", "github", "gitlab"]
+    assert registry["corp"] == remotes.ProviderInfo(name="corp", type="gitea", base_url="https://git.corp.test")
+    assert isinstance(remotes.remote_for("github", "o", "r"), Github)
+    corp = remotes.remote_for("corp", "o", "r")
+    assert not isinstance(corp, Github)
+    assert (corp.name, corp.provider) == ("corp", "gitea")
+
+
+@pytest.mark.parametrize("name", ["bin", "corp\\x"])
+def test_invalid_custom_provider_names_are_rejected(monkeypatch, name: str) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(**{f"{name}.url": "https://x.test", f"{name}.provider": "gitea"}))
+
+    with pytest.raises(ValueError, match="Invalid custom provider name"):
+        remotes.providers()
+
+
+def test_remote_for_unknown_provider_lists_known_names(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+
+    with pytest.raises(ValueError, match="Known providers: gitea, github, gitlab"):
+        remotes.remote_for("bitbucket", "o", "r")
 
 
 def test_parse_commit_url_returns_target() -> None:
@@ -140,6 +195,85 @@ def test_parse_url_target_returns_github_context(url: str, expected: dict[str, o
     assert target.filename == expected["filename"]
     assert target.ext == expected["ext"]
     assert target.latest == expected["latest"]
+
+
+@pytest.mark.parametrize(
+    ("text", "tag", "ext", "pattern"),
+    [
+        ("github/octanima/bigit", None, None, None),
+        ("github/octanima/bigit/v7.0.0", "v7.0.0", None, None),
+        ("github/octanima/bigit/cli/v1.2.0/.zip", "cli/v1.2.0", ".zip", None),
+        ("github/octanima/bigit/.AppImage", None, ".AppImage", None),
+        ("github/octanima/bigit/latest", "latest", None, None),
+        ("github/octanima/bigit/v7.0.0/*musl*.tar.gz", "v7.0.0", None, "*musl*.tar.gz"),
+        ("github/octanima/bigit/tool-[ab].zip", None, None, "tool-[ab].zip"),
+        ("github/octanima/bigit/v1?", None, None, "v1?"),
+        ("github/octanima/bigit/*", None, None, None),
+        ("github/octanima/.github/v1", "v1", None, None),
+    ],
+)
+def test_parse_target_release_forms(
+    monkeypatch, text: str, tag: str | None, ext: str | None, pattern: str | None
+) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+
+    target = Remote.parse_target(text)
+
+    assert isinstance(target.remote, Github)
+    assert target.remote.name == "github"
+    assert target.kind == "release"
+    assert (target.tag, target.ext, target.pattern) == (tag, ext, pattern)
+    assert target.latest is (tag is None)
+
+
+def test_parse_target_keeps_urls(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+
+    target = Remote.parse_target("https://github.com/apple/swift-protobuf/releases/tag/v1.0.0")
+
+    assert (target.kind, target.tag) == ("release", "v1.0.0")
+
+
+@pytest.mark.parametrize("value", ["C:\\Apps\\tool.zip", "github/o/r", "./tool.zip", "/tmp/tool.zip"])
+def test_is_url_rejects_paths_and_targets(value: str) -> None:
+    assert not Remote.is_url(value)
+
+
+def test_parse_target_custom_provider(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(**{"corp.url": "https://git.corp.test", "corp.provider": "gitea"}))
+
+    target = Remote.parse_target("corp/owner/repo/v1")
+
+    assert not isinstance(target.remote, Github)
+    assert (target.remote.name, target.remote.provider, target.tag) == ("corp", "gitea", "v1")
+
+
+def test_parse_target_missing_provider_suggests_github(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+
+    with pytest.raises(ValueError, match="Known providers: gitea, github, gitlab") as excinfo:
+        Remote.parse_target("OWNER/REPO")
+
+    assert "github/OWNER/REPO" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "github/OWNER",
+        "github/OWNER/REPO/.zip/v1.0.0",
+        "github/OWNER/REPO/*/v1.0.0",
+        "github//REPO",
+        "github/OWNER/REPO/",
+        "github/OWNER/../v1",
+        "github/OWNER/REPO/./v1",
+    ],
+)
+def test_parse_target_rejects_malformed_targets(monkeypatch, text: str) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+
+    with pytest.raises(ValueError, match=r"PROVIDER/OWNER/REPO\[/TAG\]\[/SELECTOR\]"):
+        Remote.parse_target(text)
 
 
 @pytest.mark.parametrize(
@@ -506,7 +640,7 @@ def test_download_asset_prefers_release_asset_by_content_type(monkeypatch, tmp_p
     result = Github(owner="apple", repo="swift-protobuf").download_asset(None, ".tar.gz")
 
     assert isinstance(result, DownloadInfo)
-    assert result.path == tmp_path / "apple" / "swift-protobuf" / "v1.0.0" / "tool-linux"
+    assert result.path == tmp_path / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "tool-linux"
     assert result.path.read_bytes() == b"asset-data"
     assert result.source == "asset"
     assert result.source_url == "https://example.test/tool-linux"
@@ -541,7 +675,7 @@ def test_download_asset_matches_asset_by_suffix_when_content_type_does_not_match
 
     result = Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", "zip")
 
-    assert result.path == tmp_path / "apple" / "swift-protobuf" / "v1.0.0" / "tool.zip"
+    assert result.path == tmp_path / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "tool.zip"
     assert result.path.read_bytes() == b"zip-data"
     assert result.source == "asset"
     assert result.asset is not None
@@ -572,7 +706,7 @@ def test_download_wheel_asset_matches_by_content_type(monkeypatch, tmp_path) -> 
 
     result = Github(owner="apple", repo="swift-protobuf").download_asset(None, ".whl")
 
-    assert result.path == tmp_path / "apple" / "swift-protobuf" / "v1.0.0" / "tool-any-name"
+    assert result.path == tmp_path / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "tool-any-name"
     assert result.path.read_bytes() == b"wheel-data"
     assert result.source == "asset"
     assert result.asset is not None
@@ -603,7 +737,7 @@ def test_download_wheel_asset_matches_by_suffix(monkeypatch, tmp_path) -> None:
 
     result = Github(owner="apple", repo="swift-protobuf").download_asset(None, ".whl")
 
-    assert result.path == tmp_path / "apple" / "swift-protobuf" / "v1.0.0" / "tool-1.0.0-py3-none-any.whl"
+    assert result.path == tmp_path / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "tool-1.0.0-py3-none-any.whl"
     assert result.path.read_bytes() == b"wheel-data"
     assert result.source == "asset"
 
@@ -626,7 +760,7 @@ def test_download_asset_falls_back_to_source_archive(monkeypatch, tmp_path) -> N
 
     result = Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", ".zip")
 
-    assert result.path == tmp_path / "apple" / "swift-protobuf" / "v1.0.0" / "v1.0.0.zip"
+    assert result.path == tmp_path / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "v1.0.0.zip"
     assert result.path.read_bytes() == b"archive-data"
     assert result.source == "archive"
     assert result.source_url == "https://github.com/apple/swift-protobuf/archive/refs/tags/v1.0.0.zip"
@@ -658,7 +792,7 @@ def test_download_asset_replaces_slashes_in_tag_directory(monkeypatch, tmp_path)
 
     result = Github(owner="apple", repo="swift-protobuf").download_asset("release/v1.0.0", ".zip")
 
-    assert result.path == tmp_path / "apple" / "swift-protobuf" / "release-v1.0.0" / "tool.zip"
+    assert result.path == tmp_path / "github" / "apple" / "swift-protobuf" / "release-v1.0.0" / "tool.zip"
     assert result.path.read_bytes() == b"zip-data"
     assert result.tag_name == "release/v1.0.0"
 
@@ -701,7 +835,7 @@ def test_download_asset_raises_when_multiple_assets_match(monkeypatch, tmp_path)
 def test_download_asset_fails_if_destination_exists(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     payload = _release_payload()
-    destination = tmp_path / "apple" / "swift-protobuf" / "v1.0.0"
+    destination = tmp_path / "github" / "apple" / "swift-protobuf" / "v1.0.0"
     destination.mkdir(parents=True)
     (destination / "tool.tar.gz").write_bytes(b"existing")
     responses.get(
@@ -813,7 +947,7 @@ def test_download_exact_asset_among_siblings(monkeypatch, tmp_path) -> None:
         "v1.0.0", filename="tool-aarch64-apple-darwin.tar.gz"
     )
 
-    assert result.path == tmp_path / "apple" / "swift-protobuf" / "v1.0.0" / "tool-aarch64-apple-darwin.tar.gz"
+    assert result.path == tmp_path / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "tool-aarch64-apple-darwin.tar.gz"
 
 
 @responses.activate
@@ -854,7 +988,7 @@ def test_download_tie_raises_without_chooser_and_uses_chooser(monkeypatch, tmp_p
 def test_download_reuses_existing_file_with_matching_size(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     responses.get(LATEST_URL, json=_multi_platform_payload(), status=200)
-    destination = tmp_path / "apple" / "swift-protobuf" / "v1.0.0"
+    destination = tmp_path / "github" / "apple" / "swift-protobuf" / "v1.0.0"
     destination.mkdir(parents=True)
     (destination / "tool-x86_64-unknown-linux-gnu.tar.gz").write_bytes(b"four")
 
@@ -869,7 +1003,7 @@ def test_download_reuses_existing_file_with_matching_size(monkeypatch, tmp_path)
 def test_download_reuse_rejects_size_mismatch(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     responses.get(LATEST_URL, json=_multi_platform_payload(), status=200)
-    destination = tmp_path / "apple" / "swift-protobuf" / "v1.0.0"
+    destination = tmp_path / "github" / "apple" / "swift-protobuf" / "v1.0.0"
     destination.mkdir(parents=True)
     partial = destination / "tool-x86_64-unknown-linux-gnu.tar.gz"
     partial.write_bytes(b"x")
@@ -938,3 +1072,47 @@ def test_resolve_asset_report_lists_every_asset(monkeypatch) -> None:
     assert statuses["tool-x86_64-unknown-linux-gnu.tar.gz"] == ("selected", None)
     assert statuses["tool-aarch64-apple-darwin.tar.gz"] == ("excluded", "built for macos")
     assert statuses["tool-x86_64-unknown-linux-gnu.tar.gz.sha256"] == ("excluded", "checksum or signature file")
+
+
+@responses.activate
+def test_pattern_never_falls_back_to_source_archive(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    payload = _release_payload()
+    payload["assets"] = []
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/tags/v1.0.0",
+        json=payload,
+        status=200,
+    )
+
+    resolution = Github(owner="apple", repo="swift-protobuf").resolve_asset("v1.0.0", pattern="*.zip")
+
+    assert resolution.outcome == "no_match"
+    assert resolution.source_url is None
+    with pytest.raises(AssetSelectionError, match=r"pattern \*\.zip"):
+        Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", pattern="*.zip")
+
+
+@responses.activate
+def test_resolve_asset_report_shows_pattern_exclusions(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    responses.get(LATEST_URL, json=_multi_platform_payload(), status=200)
+
+    resolution = Github(owner="apple", repo="swift-protobuf").resolve_asset(pattern="*gnu*")
+    report = resolution.report()
+
+    assert report["pattern"] == "*gnu*"
+    assert report["selected"] == "tool-x86_64-unknown-linux-gnu.tar.gz"
+    assert resolution.inputs.pattern == "*gnu*"
+    statuses = {item["name"]: (item["status"], item["reason"]) for item in report["assets"]}
+    assert statuses["tool-aarch64-apple-darwin.tar.gz"] == ("excluded", "does not match pattern *gnu*")
+
+
+def test_pattern_cannot_name_an_exact_file_or_source_archive(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    github = Github(owner="apple", repo="swift-protobuf")
+
+    with pytest.raises(ValueError, match="pattern"):
+        github.resolve_asset("v1", filename="tool.zip", pattern="*.zip")
+    with pytest.raises(ValueError, match="pattern"):
+        github.resolve_asset("v1", ".zip", source_archive=True, pattern="*.zip")

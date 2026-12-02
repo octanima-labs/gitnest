@@ -13,13 +13,22 @@ from gtr import platforms
 from gtr.platforms import Platform, SelectionInputs, select_assets
 from gtr.remotes import AssetInfo, AssetResolution, CommitInfo, DownloadInfo, Github, ReleaseInfo, TagInfo
 from gtr.utils import DownloadInstallInfo, EnsurePathInfo, InstallInfo, UninstallInfo, UpdateInfo
-from gtr.utils import AppListInfo, ListItemInfo, OwnerListInfo, RepoListInfo, TagListInfo
+from gtr.utils import AppListInfo, ListItemInfo, OwnerListInfo, ProviderListInfo, RepoListInfo, TagListInfo
+
+
+class _Conf:
+    _entries: tuple[object, ...] = ()
+
+    def get(self, key: str) -> object:
+        return "~/Apps" if key == "APP_DIR" else None
 
 
 @pytest.fixture(autouse=True)
 def _linux_host(monkeypatch) -> None:
     monkeypatch.setattr(platforms, "detect_platform", lambda: Platform("linux", "x86_64", "gnu"))
     monkeypatch.setattr("gtr.remotes.host_package_kinds", lambda: frozenset())
+    # Provider names come from the configuration; keep the real user configuration out of tests.
+    monkeypatch.setattr("gtr.remotes.CONF", _Conf())
 
 
 def test_repository_url_reports_commit_url_guidance_without_traceback(monkeypatch, tmp_path) -> None:
@@ -301,7 +310,7 @@ def test_download_command_prints_destination(monkeypatch, capsys, tmp_path) -> N
     )
     monkeypatch.setattr(Github, "download_asset", lambda self, tag, ext, **kwargs: download)
 
-    cli.main(["download", "--owner", "apple", "--repo", "swift-protobuf", "--ext", ".tar.gz"])
+    cli.main(["download", "--ext", ".tar.gz", "github/apple/swift-protobuf"])
 
     assert capsys.readouterr().out == f"Downloaded tool.tar.gz to {tmp_path / 'tool.tar.gz'}\n"
 
@@ -334,7 +343,6 @@ def test_download_asset_url_selects_exact_file(monkeypatch, capsys, tmp_path) ->
     cli.main(
         [
             "download",
-            "--url",
             "https://github.com/apple/swift-protobuf/releases/download/v1.0.0/tool.tar.gz",
         ]
     )
@@ -355,11 +363,10 @@ def test_download_release_url_without_ext_uses_platform_selection(monkeypatch, c
     cli.main(
         [
             "download",
-            "--url",
             "https://github.com/apple/swift-protobuf/releases/tag/v1.0.0",
-            "--asset",
+            "--asset-name",
             "musl",
-            "--asset",
+            "--asset-name",
             "^debug",
         ]
     )
@@ -379,7 +386,7 @@ def test_download_platform_overrides(monkeypatch, tmp_path) -> None:
     called: dict[str, object] = {}
     _capture_download(monkeypatch, tmp_path, called)
 
-    cli.main(["download", "--url", "https://github.com/apple/swift-protobuf", "--os", "darwin", "--arch", "aarch64"])
+    cli.main(["download", "github/apple/swift-protobuf", "--os", "darwin", "--arch", "aarch64"])
 
     assert called["platform"] == Platform("macos", "arm64")
 
@@ -388,7 +395,7 @@ def test_download_archive_url_downloads_source_archive(monkeypatch, tmp_path) ->
     called: dict[str, object] = {}
     _capture_download(monkeypatch, tmp_path, called)
 
-    cli.main(["download", "--url", "https://github.com/apple/swift-protobuf/archive/refs/tags/v1.0.0.zip"])
+    cli.main(["download", "https://github.com/apple/swift-protobuf/archive/refs/tags/v1.0.0.zip"])
 
     assert called["ext"] == ".zip"
     assert called["source_archive"] is True
@@ -398,11 +405,16 @@ def test_download_archive_url_downloads_source_archive(monkeypatch, tmp_path) ->
     ("argv", "message"),
     [
         (
-            ["--url", "https://github.com/apple/swift-protobuf/releases/download/v1.0.0/tool.zip", "--os", "linux"],
+            ["https://github.com/apple/swift-protobuf/releases/download/v1.0.0/tool.zip", "--os", "linux"],
             "--os cannot be used with a URL that names a file",
         ),
-        (["--url", "https://github.com/apple/swift-protobuf/commit/abc"], "Commit URLs cannot be downloaded"),
-        (["--url", "https://github.com/apple/swift-protobuf", "--arch", "sparc"], "Unknown architecture: sparc"),
+        (["https://github.com/apple/swift-protobuf/commit/abc"], "Commit URLs cannot be downloaded"),
+        (["github/apple/swift-protobuf", "--arch", "sparc"], "Unknown architecture: sparc"),
+        (["--ext", ".zip", "github/apple/swift-protobuf/.tar.gz"], "its selector already sets the asset kind"),
+        (["--ext", ".zip", "github/apple/swift-protobuf/*musl*"], "its selector already sets the asset kind"),
+        (["apple/swift-protobuf"], "Did you mean github/apple/swift-protobuf?"),
+        (["github/apple/swift-protobuf/.zip/v1"], "PROVIDER/OWNER/REPO[/TAG][/SELECTOR]"),
+        (["gitlab/apple/swift-protobuf"], "Download is not implemented for provider: gitlab"),
     ],
 )
 def test_download_rejects_invalid_selection(argv, message, capsys) -> None:
@@ -438,7 +450,7 @@ def test_download_dry_run_prints_report_without_downloading(monkeypatch, capsys)
     monkeypatch.setattr(Github, "resolve_asset", lambda self, *args, **kwargs: _resolution())
     monkeypatch.setattr(Github, "download_asset", lambda *args, **kwargs: pytest.fail("downloaded"))
 
-    cli.main(["download", "--dry-run", "--url", "https://github.com/apple/swift-protobuf"])
+    cli.main(["download", "--dry-run", "github/apple/swift-protobuf"])
 
     assert capsys.readouterr().out == (
         "Release v1.0.0 for linux/x86_64 (gnu)\n"
@@ -451,7 +463,7 @@ def test_download_dry_run_prints_report_without_downloading(monkeypatch, capsys)
 def test_download_dry_run_yaml(monkeypatch, capsys) -> None:
     monkeypatch.setattr(Github, "resolve_asset", lambda self, *args, **kwargs: _resolution())
 
-    cli.main(["download", "--yaml", "--dry-run", "--url", "https://github.com/apple/swift-protobuf"])
+    cli.main(["download", "--yaml", "--dry-run", "https://github.com/apple/swift-protobuf"])
 
     report = yaml.safe_load(capsys.readouterr().out)
     assert report["result"] == "selected"
@@ -486,6 +498,7 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         *,
         keep_source: bool,
         untrusted: bool,
+        provider: str | None,
         owner: str | None,
         repo: str | None,
         tag: str | None,
@@ -501,6 +514,7 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         called["path"] = path
         called["keep_source"] = keep_source
         called["untrusted"] = untrusted
+        called["provider"] = provider
         called["owner"] = owner
         called["repo"] = repo
         called["tag"] = tag
@@ -529,6 +543,7 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         "path": "tool.zip",
         "keep_source": True,
         "untrusted": False,
+        "provider": None,
         "owner": None,
         "repo": None,
         "tag": None,
@@ -554,6 +569,7 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
         *,
         keep_source: bool,
         untrusted: bool,
+        provider: str | None,
         owner: str | None,
         repo: str | None,
         tag: str | None,
@@ -571,6 +587,7 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
                 "path": path,
                 "keep_source": keep_source,
                 "untrusted": untrusted,
+                "provider": provider,
                 "owner": owner,
                 "repo": repo,
                 "tag": tag,
@@ -597,12 +614,8 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
         [
             "install",
             "--untrusted",
-            "--owner",
-            "apple",
-            "--repo",
-            "swift-protobuf",
-            "--tag",
-            "v1.0.0",
+            "--from",
+            "github/apple/swift-protobuf/v1.0.0",
             "tool.zip",
         ]
     )
@@ -611,6 +624,7 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
         "path": "tool.zip",
         "keep_source": False,
         "untrusted": True,
+        "provider": "github",
         "owner": "apple",
         "repo": "swift-protobuf",
         "tag": "v1.0.0",
@@ -633,6 +647,7 @@ def test_install_command_passes_link_specs(monkeypatch, tmp_path) -> None:
         *,
         keep_source: bool,
         untrusted: bool,
+        provider: str | None,
         owner: str | None,
         repo: str | None,
         tag: str | None,
@@ -700,6 +715,7 @@ def test_install_command_passes_no_links(monkeypatch, tmp_path) -> None:
         *,
         keep_source: bool,
         untrusted: bool,
+        provider: str | None,
         owner: str | None,
         repo: str | None,
         tag: str | None,
@@ -758,6 +774,7 @@ def test_install_command_passes_venv(monkeypatch, tmp_path) -> None:
         *,
         keep_source: bool,
         untrusted: bool,
+        provider: str | None,
         owner: str | None,
         repo: str | None,
         tag: str | None,
@@ -812,6 +829,7 @@ def test_install_command_passes_pipx_options(monkeypatch, tmp_path) -> None:
         *,
         keep_source: bool,
         untrusted: bool,
+        provider: str | None,
         owner: str | None,
         repo: str | None,
         tag: str | None,
@@ -884,14 +902,28 @@ def test_install_command_requires_context_with_untrusted(capsys) -> None:
     with pytest.raises(SystemExit) as exc:
         cli.main(["install", "--untrusted", "tool.zip"])
     assert exc.value.code == 1
-    assert "--owner, --repo, and --tag" in capsys.readouterr().err
+    assert "--untrusted requires --from PROVIDER/OWNER/REPO/TAG" in capsys.readouterr().err
 
 
-def test_install_command_rejects_context_without_untrusted(capsys) -> None:
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["--from", "github/apple/swift-protobuf/v1.0.0"], "--from requires --untrusted"),
+        (["--untrusted", "--from", "github/apple/swift-protobuf"], "--from needs a tag"),
+        (["--untrusted", "--from", "github/apple/swift-protobuf/v1.0.0/.zip"], "--from names a release, not an asset"),
+        (["--untrusted", "--from", "github/apple/swift-protobuf/v1.0.0/*"], "--from names a release, not an asset"),
+        (["--untrusted", "--from", "https://github.com/apple/swift-protobuf"], "not a URL"),
+        (["--untrusted", "--from", "apple/swift-protobuf/v1"], "Unknown provider"),
+        (["--tag", "v1.0.0"], "can only be used with --update"),
+        (["--owner", "apple"], "unrecognized arguments"),
+        (["--new-tag", "v2"], "unrecognized arguments"),
+    ],
+)
+def test_install_command_from_constraints(argv, message, capsys) -> None:
     with pytest.raises(SystemExit) as exc:
-        cli.main(["install", "--owner", "apple", "tool.zip"])
-    assert exc.value.code == 1
-    assert "can only be used with --untrusted" in capsys.readouterr().err
+        cli.main(["install", *argv, "tool.zip"])
+    assert exc.value.code in {1, 2}
+    assert message in capsys.readouterr().err
 
 
 def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_path) -> None:
@@ -902,6 +934,7 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
         *,
         keep_source: bool,
         untrusted: bool,
+        provider: str | None,
         owner: str | None,
         repo: str | None,
         tag: str | None,
@@ -919,6 +952,7 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
                 "path": path,
                 "keep_source": keep_source,
                 "untrusted": untrusted,
+                "provider": provider,
                 "owner": owner,
                 "repo": repo,
                 "tag": tag,
@@ -934,6 +968,7 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
         )
         uninstall_info = UninstallInfo(
             name="apple/swift-protobuf",
+            provider="github",
             owner="apple",
             repo="swift-protobuf",
             tag="v1.0.0",
@@ -948,6 +983,7 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
             kind="archive",
         )
         return UpdateInfo(
+            provider="github",
             owner="apple",
             repo="swift-protobuf",
             old_tag="v1.0.0",
@@ -978,6 +1014,7 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
         "path": str(tmp_path / "tool.zip"),
         "keep_source": True,
         "untrusted": False,
+        "provider": None,
         "owner": None,
         "repo": None,
         "tag": "v1.0.0",
@@ -991,26 +1028,32 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
         "install_id": "old-id",
     }
     assert capsys.readouterr().out == (
-        "Updated apple/swift-protobuf v1.0.0 -> v2.0.0 old_id=old-id new_kind=archive\n"
+        "Updated github/apple/swift-protobuf v1.0.0 -> v2.0.0 old_id=old-id new_kind=archive\n"
     )
 
 
 def test_install_update_command_requires_new_tag_for_untrusted(capsys) -> None:
     with pytest.raises(SystemExit) as exc:
-        cli.main(
-            [
-                "install",
-                "--update",
-                "--untrusted",
-                "--owner",
-                "apple",
-                "--repo",
-                "swift-protobuf",
-                "tool.zip",
-            ]
-        )
+        cli.main(["install", "--update", "--untrusted", "--from", "github/apple/swift-protobuf", "tool.zip"])
     assert exc.value.code == 1
-    assert "--new-tag" in capsys.readouterr().err
+    assert "--from needs a tag" in capsys.readouterr().err
+
+
+def test_install_untrusted_update_uses_from_tag_as_new_tag(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_install(path: str, **kwargs: object) -> InstallInfo:
+        called.update(kwargs)
+        return InstallInfo(source_path=Path(path), destination=tmp_path, extracted_paths=(), kind="archive")
+
+    monkeypatch.setattr(cli, "install", fake_install)
+
+    cli.main(
+        ["install", "--update", "--untrusted", "--from", "github/apple/swift-protobuf/v2.0.0", "--tag", "v1.0.0", "a.zip"]
+    )
+
+    assert (called["provider"], called["owner"], called["repo"]) == ("github", "apple", "swift-protobuf")
+    assert (called["tag"], called["new_tag"], called["update"]) == ("v1.0.0", "v2.0.0", True)
 
 
 def test_uninstall_command_passes_selectors(monkeypatch, capsys, tmp_path) -> None:
@@ -1033,6 +1076,7 @@ def test_uninstall_command_passes_selectors(monkeypatch, capsys, tmp_path) -> No
         )
         return UninstallInfo(
             name=name,
+            provider="github",
             owner="apple",
             repo="swift-protobuf",
             tag="v1.0.0",
@@ -1053,7 +1097,7 @@ def test_uninstall_command_passes_selectors(monkeypatch, capsys, tmp_path) -> No
         "install_id": "record-1",
     }
     assert capsys.readouterr().out == (
-        "Uninstalled apple/swift-protobuf v1.0.0 id=record-1 "
+        "Uninstalled github/apple/swift-protobuf v1.0.0 id=record-1 "
         "removed_paths=1 kept_paths=0\n"
     )
 
@@ -1061,6 +1105,7 @@ def test_uninstall_command_passes_selectors(monkeypatch, capsys, tmp_path) -> No
 def test_uninstall_command_prints_yaml(monkeypatch, capsys, tmp_path) -> None:
     info = UninstallInfo(
         name="swift-protobuf",
+        provider="github",
         owner="apple",
         repo="swift-protobuf",
         tag="v1.0.0",
@@ -1079,6 +1124,7 @@ def test_uninstall_command_prints_yaml(monkeypatch, capsys, tmp_path) -> None:
 
     assert yaml.safe_load(capsys.readouterr().out) == {
         "name": "swift-protobuf",
+        "provider": "github",
         "owner": "apple",
         "repo": "swift-protobuf",
         "tag": "v1.0.0",
@@ -1098,7 +1144,7 @@ def test_uninstall_command_prints_yaml(monkeypatch, capsys, tmp_path) -> None:
 
 
 def test_list_command_prints_empty_panel(monkeypatch, capsys, tmp_path) -> None:
-    info = AppListInfo(app_dir=tmp_path / "apps", installed_only=False, owners=())
+    info = AppListInfo(app_dir=tmp_path / "apps", installed_only=False, providers=())
     monkeypatch.setattr(cli, "list_apps", lambda *, installed: info)
 
     cli.main(["list"])
@@ -1119,18 +1165,23 @@ def test_list_command_prints_grouped_yaml(monkeypatch, capsys, tmp_path) -> None
     info = AppListInfo(
         app_dir=tmp_path / "apps",
         installed_only=True,
-        owners=(
-            OwnerListInfo(
-                name="apple",
-                repos=(
-                    RepoListInfo(
-                        owner="apple",
-                        name="swift-protobuf",
-                        tags=(
-                            TagListInfo(
-                                name="v1.0.0",
-                                path=tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",
-                                items=(item,),
+        providers=(
+            ProviderListInfo(
+                name="github",
+                owners=(
+                    OwnerListInfo(
+                        name="apple",
+                        repos=(
+                            RepoListInfo(
+                                owner="apple",
+                                name="swift-protobuf",
+                                tags=(
+                                    TagListInfo(
+                                        name="v1.0.0",
+                                        path=tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",
+                                        items=(item,),
+                                    ),
+                                ),
                             ),
                         ),
                     ),
@@ -1151,44 +1202,49 @@ def test_list_command_prints_grouped_yaml(monkeypatch, capsys, tmp_path) -> None
     assert yaml.safe_load(capsys.readouterr().out) == {
         "app_dir": str(tmp_path / "apps"),
         "installed_only": True,
-        "owners": [
+        "providers": [
             {
-                "name": "apple",
-                "repos": [
+                "name": "github",
+                "owners": [
                     {
-                        "owner": "apple",
-                        "name": "swift-protobuf",
-                        "tags": [
+                        "name": "apple",
+                        "repos": [
                             {
-                                "name": "v1.0.0",
-                                "path": str(tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0"),
-                                "items": [
+                                "owner": "apple",
+                                "name": "swift-protobuf",
+                                "tags": [
                                     {
                                         "name": "v1.0.0",
-                                        "kind": "archive",
-                                        "path": str(
-                                            tmp_path
-                                            / "apps"
-                                            / "apple"
-                                            / "swift-protobuf"
-                                            / "v1.0.0"
-                                        ),
-                                        "installed": True,
-                                        "missing": False,
-                                        "install_id": "record-1",
-                                        "source_path": None,
-                                        "destination": str(
-                                            tmp_path
-                                            / "apps"
-                                            / "apple"
-                                            / "swift-protobuf"
-                                            / "v1.0.0"
-                                        ),
-                                        "content_counts": None,
-                                        "selection": None,
-                                        "package_name": None,
-                                        "package_version": None,
-                                        "package_manager": None,
+                                        "path": str(tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0"),
+                                        "items": [
+                                            {
+                                                "name": "v1.0.0",
+                                                "kind": "archive",
+                                                "path": str(
+                                                    tmp_path
+                                                    / "apps"
+                                                    / "apple"
+                                                    / "swift-protobuf"
+                                                    / "v1.0.0"
+                                                ),
+                                                "installed": True,
+                                                "missing": False,
+                                                "install_id": "record-1",
+                                                "source_path": None,
+                                                "destination": str(
+                                                    tmp_path
+                                                    / "apps"
+                                                    / "apple"
+                                                    / "swift-protobuf"
+                                                    / "v1.0.0"
+                                                ),
+                                                "content_counts": None,
+                                                "selection": None,
+                                                "package_name": None,
+                                                "package_version": None,
+                                                "package_manager": None,
+                                            }
+                                        ],
                                     }
                                 ],
                             }
@@ -1303,6 +1359,7 @@ def _download_install_info(tmp_path: Path, *, reused: bool = False, update: bool
     )
     if update:
         updated = UpdateInfo(
+            provider="github",
             owner="apple",
             repo="swift-protobuf",
             old_tag="v0.9.0",
@@ -1310,6 +1367,7 @@ def _download_install_info(tmp_path: Path, *, reused: bool = False, update: bool
             old_install_id="old",
             uninstall=UninstallInfo(
                 name="apple/swift-protobuf",
+                provider="github",
                 owner="apple",
                 repo="swift-protobuf",
                 tag="v0.9.0",
@@ -1332,7 +1390,7 @@ def test_install_download_calls_install_from_url(monkeypatch, capsys, tmp_path) 
     monkeypatch.setattr(cli, "install_from_url", fake_install_from_url)
     monkeypatch.setattr(cli, "install", lambda *args, **kwargs: pytest.fail("local install called"))
 
-    cli.main(["install", "-D", "https://github.com/apple/swift-protobuf", "--asset", "musl", "--no-links"])
+    cli.main(["install", "-D", "https://github.com/apple/swift-protobuf", "--asset-name", "musl", "--no-links"])
 
     assert called["url"] == "https://github.com/apple/swift-protobuf"
     assert called["filters"] == ("musl",)
@@ -1362,7 +1420,7 @@ def test_install_download_reports_reuse_and_update(monkeypatch, capsys, tmp_path
     assert called["install_id"] == "old"
     out = capsys.readouterr().out
     assert "Reusing downloaded tool.tar.gz at" in out
-    assert "Updated apple/swift-protobuf v0.9.0 -> v1.0.0 old_id=old new_kind=archive" in out
+    assert "Updated github/apple/swift-protobuf v0.9.0 -> v1.0.0 old_id=old new_kind=archive" in out
 
 
 def test_install_download_yaml_has_download_and_install_keys(monkeypatch, capsys, tmp_path) -> None:
@@ -1407,11 +1465,11 @@ def test_install_url_without_download_flag_suggests_d(monkeypatch, capsys) -> No
 @pytest.mark.parametrize(
     ("argv", "message"),
     [
-        (["-D", "--tag", "v1.0.0", "https://github.com/o/r"], "the version comes from the URL"),
+        (["-D", "--tag", "v1.0.0", "https://github.com/o/r"], "the version comes from the target"),
         (["-D", "--untrusted", "https://github.com/o/r"], "-D/--download cannot be used with --untrusted"),
-        (["-D", "./tool.zip"], "-D/--download requires a GitHub URL"),
+        (["-D", "--from", "github/o/r/v1", "github/o/r"], "-D/--download cannot be used with --from"),
         (["-D", "--id", "x", "https://github.com/o/r"], "--id can only be used with --update"),
-        (["--asset", "musl", "./app.tar.gz"], "--asset requires -D/--download"),
+        (["--asset-name", "musl", "./app.tar.gz"], "--asset-name requires -D/--download"),
         (["--os", "linux", "--dry-run", "./app.tar.gz"], "--os, --dry-run require -D/--download"),
     ],
 )
@@ -1449,7 +1507,7 @@ def test_download_dry_run_names_deciding_and_ignored_preferences(monkeypatch, ca
     )
     monkeypatch.setattr(Github, "resolve_asset", lambda self, *args, **kwargs: resolution)
 
-    cli.main(["download", "--dry-run", "--url", "https://github.com/apple/swift-protobuf"])
+    cli.main(["download", "--dry-run", "github/apple/swift-protobuf"])
 
     out = capsys.readouterr().out
     assert "Decided by preference: .appimage" in out
@@ -1510,13 +1568,13 @@ def test_install_download_handoff_yaml(monkeypatch, capsys, tmp_path) -> None:
 def test_local_deb_install_exits_1_with_command(monkeypatch, capsys, tmp_path) -> None:
     from gtr import syspkg, utils
 
-    class _Conf:
+    class _AppConf:
         def get(self, key):
             return tmp_path / "apps" if key == "APP_DIR" else None
 
-    monkeypatch.setattr(utils, "CONF", _Conf())
+    monkeypatch.setattr(utils, "CONF", _AppConf())
     monkeypatch.setattr(syspkg, "detect_linux_family", lambda: "debian")
-    path = tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.2.0" / "app_1.2.0_amd64.deb"
+    path = tmp_path / "apps" / "github" / "apple" / "swift-protobuf" / "v1.2.0" / "app_1.2.0_amd64.deb"
     path.parent.mkdir(parents=True)
     path.write_bytes(b"deb")
 
@@ -1544,7 +1602,8 @@ def test_install_confirm_prints_result(monkeypatch, capsys, tmp_path) -> None:
     cli.main(["install", "--confirm", "--keep-source", "app_1.2.0_amd64.deb"])
 
     assert called == {
-        "path": "app_1.2.0_amd64.deb", "keep_source": True, "untrusted": False, "owner": None, "repo": None, "tag": None,
+        "path": "app_1.2.0_amd64.deb", "keep_source": True, "untrusted": False,
+        "provider": None, "owner": None, "repo": None, "tag": None,
     }
     assert capsys.readouterr().out == (
         f"Confirmed apt package app 1.2.0 into {tmp_path / 'dest'} source_removed=True\n"
@@ -1556,8 +1615,10 @@ def test_install_confirm_prints_result(monkeypatch, capsys, tmp_path) -> None:
     [
         (["--confirm", "-D", "https://github.com/o/r"], "--confirm cannot be used with -D/--download"),
         (["--confirm", "--pipx", "app.deb"], "--confirm cannot be used with --pipx"),
-        (["--confirm", "--asset", "x", "app.deb"], "--confirm cannot be used with --asset"),
-        (["--confirm", "--owner", "o", "app.deb"], "can only be used with --untrusted"),
+        (["--confirm", "--asset-name", "x", "app.deb"], "--confirm cannot be used with --asset-name"),
+        (["--confirm", "--from", "github/o/r/v1", "app.deb"], "--from requires --untrusted"),
+        (["--confirm", "--untrusted", "app.deb"], "--untrusted requires --from"),
+        (["--confirm", "--tag", "v1", "app.deb"], "--confirm cannot be used with --tag"),
     ],
 )
 def test_install_confirm_conflicts(argv, message, capsys) -> None:
@@ -1568,9 +1629,9 @@ def test_install_confirm_conflicts(argv, message, capsys) -> None:
 
 
 def test_uninstall_system_package_prints_handoff_and_exits_0(monkeypatch, capsys, tmp_path) -> None:
-    command = "sudo apt remove app && gtr uninstall --confirm apple/swift-protobuf --id x"
+    command = "sudo apt remove app && gtr uninstall --confirm github/apple/swift-protobuf --id x"
     info = UninstallInfo(
-        name="apple/swift-protobuf", owner="apple", repo="swift-protobuf", tag="v1.2.0", install_id="x",
+        name="apple/swift-protobuf", provider="github", owner="apple", repo="swift-protobuf", tag="v1.2.0", install_id="x",
         destination=tmp_path, handoff_command=command,
     )
     monkeypatch.setattr(cli, "uninstall", lambda name, **kwargs: info)
@@ -1586,7 +1647,8 @@ def test_uninstall_confirm_passes_flag(monkeypatch, tmp_path) -> None:
     def fake_uninstall(name: str, **kwargs: object) -> UninstallInfo:
         called.update(kwargs)
         return UninstallInfo(
-            name=name, owner="apple", repo="swift-protobuf", tag="v1.2.0", install_id="x", destination=tmp_path,
+            name=name, provider="github", owner="apple", repo="swift-protobuf", tag="v1.2.0", install_id="x",
+            destination=tmp_path,
             metadata_removed=True,
         )
 
@@ -1603,8 +1665,104 @@ def test_help_describes_system_package_handoff(capsys) -> None:
         cli.main(["install", "--help"])
     install_help = " ".join(capsys.readouterr().out.split())
     assert "--confirm" in install_help
-    assert "gtr install -D --ext .deb https://github.com/OWNER/REPO" in install_help
+    assert "gtr install -D github/OWNER/REPO/.deb" in install_help
     assert "never runs sudo" in install_help
     with pytest.raises(SystemExit):
         cli.main(["uninstall", "--help"])
     assert "--confirm" in capsys.readouterr().out
+
+
+# --- release targets ------------------------------------------------------------
+
+
+def test_download_target_passes_tag_and_pattern(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+    _capture_download(monkeypatch, tmp_path, called)
+
+    cli.main(["download", "github/apple/swift-protobuf/cli/v1.2.0/*musl*.tar.gz"])
+
+    assert called["url"] == "https://github.com/apple/swift-protobuf"
+    assert (called["tag"], called["ext"], called["pattern"]) == ("cli/v1.2.0", None, "*musl*.tar.gz")
+    assert called["platform"] == Platform("linux", "x86_64", "gnu")
+
+
+def test_download_extension_selector_acts_as_ext(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+    _capture_download(monkeypatch, tmp_path, called)
+
+    cli.main(["download", "github/apple/swift-protobuf/.zip"])
+
+    assert (called["tag"], called["ext"], called["pattern"]) == (None, ".zip", None)
+
+
+@pytest.mark.parametrize("argv", [["--owner", "apple", "--repo", "r"], ["--url", "https://github.com/o/r"]])
+def test_download_removed_repository_flags_are_usage_errors(argv, capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["download", *argv])
+    assert exc.value.code == 2
+    assert "TARGET" in capsys.readouterr().err
+
+
+def test_install_target_without_download_flag_suggests_d(monkeypatch, capsys, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "install", lambda *args, **kwargs: pytest.fail("install called"))
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["install", "github/OWNER/REPO"])
+
+    assert exc.value.code == 1
+    assert "gtr install -D github/OWNER/REPO" in capsys.readouterr().err
+
+
+def test_install_existing_local_path_named_like_a_target_installs(monkeypatch, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
+    local = tmp_path / "github" / "o" / "r.zip"
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b"zip")
+    called: dict[str, object] = {}
+
+    def fake_install(path: str, **kwargs: object) -> InstallInfo:
+        called["path"] = path
+        return InstallInfo(source_path=Path(path), destination=tmp_path, extracted_paths=(), kind="archive")
+
+    monkeypatch.setattr(cli, "install", fake_install)
+
+    cli.main(["install", "github/o/r.zip"])
+
+    assert called["path"] == "github/o/r.zip"
+
+
+def test_install_update_download_passes_old_record_tag(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_install_from_url(url: str, **kwargs: object) -> DownloadInstallInfo:
+        called.update({"url": url, **kwargs})
+        return _download_install_info(tmp_path, update=True)
+
+    monkeypatch.setattr(cli, "install_from_url", fake_install_from_url)
+
+    cli.main(["install", "--update", "--tag", "v0.9.0", "-D", "github/apple/swift-protobuf/.AppImage"])
+
+    assert called["url"] == "github/apple/swift-protobuf/.AppImage"
+    assert (called["update"], called["tag"]) == (True, "v0.9.0")
+
+
+def test_download_help_shows_targets(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["download", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "TARGET" in out
+    assert "gtr download github/OWNER/REPO" in out
+    assert "'github/OWNER/REPO/v1.0.0/*musl*.tar.gz'" in out
+    assert "--owner" not in out and "--url" not in out
+
+
+def test_install_help_shows_from(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["install", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "--from PROVIDER/OWNER/REPO/TAG" in out
+    assert "gtr install --untrusted --from github/OWNER/REPO/v1.0.0 ./app.AppImage" in out
+    assert "gtr install -D github/OWNER/REPO" in out
+    for removed in ("--owner", "--repo", "--new-tag"):
+        assert removed not in out

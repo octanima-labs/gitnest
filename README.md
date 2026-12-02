@@ -39,7 +39,8 @@ download = my_repo.download_asset(tag='v1.0.0', ext='.tar.gz', filters=['musl'])
 download = my_repo.download_asset(platform=Platform('macos', 'arm64'))
 install(download)
 update(download)
-install_from_url('https://github.com/owner/repo')  # download + install in one step
+install_from_url('github/owner/repo')  # download + install in one step (URLs work too)
+Remote.parse_target('github/owner/repo/v1.0.0/.tar.gz')  # release target -> provider, repo, tag, selector
 list_apps()
 ensure_path()
 ```
@@ -55,16 +56,18 @@ gtr install --help
 gtr tag get --help
 ```
 
-For example, inspect a repository's latest release or list installed apps:
+For example, install an app, inspect a repository's latest release, or list installed apps:
 
 ```sh
+gtr install -D github/astral-sh/uv
 gtr release latest --owner astral-sh --repo uv
 gtr list --installed
 ```
 
 The release lookup uses the GitHub API and requires network access.
 In the reference below, uppercase values such as `OWNER`, `TAG`, and `PATH`
-are placeholders for your repository, version, or local path.
+are placeholders for your repository, version, or local path. `TARGET` is a
+[release target](#release-targets) such as `github/OWNER/REPO/v1.0.0` or a GitHub URL.
 
 ```text
 gtr track URL [URL ...]
@@ -86,26 +89,25 @@ gtr release latest --url URL
 gtr release get --owner OWNER --repo REPO TAG
 gtr release get --url URL
 
-gtr download --owner OWNER --repo REPO [--tag TAG] [SELECTION]
-gtr download --url URL [SELECTION]
-gtr install -D|--download [SELECTION] [-k|--keep-source] [-l|--link NAME:PATH ... | --no-links] URL
-gtr install --update -D|--download [SELECTION] [--id ID] URL
+gtr download [SELECTION] TARGET
+gtr install -D|--download [SELECTION] [-k|--keep-source] [-l|--link NAME:PATH ... | --no-links] TARGET
+gtr install --update -D|--download [SELECTION] [--tag OLD_TAG] [--id ID] TARGET
 gtr install [-k|--keep-source] [-l|--link NAME:PATH ... | --no-links] PATH
-gtr install -u|--untrusted -o|--owner OWNER -r|--repo REPO -t|--tag TAG \
+gtr install -u|--untrusted --from PROVIDER/OWNER/REPO/TAG \
   [-l|--link NAME:PATH ... | --no-links] PATH
 gtr install --venv PATH PATH_TO_WHEEL.whl
 gtr install --pipx [--name NAME] PATH
 gtr install --update [-k|--keep-source] [--tag OLD_TAG] [--id ID] PATH
-gtr install --update --untrusted --owner OWNER --repo REPO --new-tag NEW_TAG \
+gtr install --update --untrusted --from PROVIDER/OWNER/REPO/NEW_TAG \
   [--tag OLD_TAG] [--id ID] PATH
-gtr install --confirm [-k|--keep-source] PACKAGE.deb|PACKAGE.rpm
+gtr install --confirm [-k|--keep-source] [--untrusted --from PROVIDER/OWNER/REPO/TAG] PACKAGE.deb|PACKAGE.rpm
 gtr uninstall [-k|--keep-source] [--tag TAG] [--id ID] [--confirm] NAME
 gtr list [-i|--installed]
 
 gtr ensurepath
 gtr config
 
-SELECTION: [--ext EXT] [--os OS] [--arch ARCH] [--asset SUBSTR ...] [--dry-run]
+SELECTION: [--ext EXT] [--os OS] [--arch ARCH] [--asset-name SUBSTR ...] [--dry-run]
 ```
 
 Use `--yaml` for structured output. For nested `tag` and `release` commands,
@@ -133,80 +135,108 @@ Library calls still raise their original exceptions.
 
 ### Downloads and installation
 
-Downloads are saved under `APP_DIR/{owner}/{repo}/{tag}/{filename}`. If a tag contains `/`, only the directory name replaces `/` with `-`; API lookups still use the exact tag.
+Downloads are saved under `APP_DIR/{provider}/{owner}/{repo}/{tag}/{filename}`, for example `~/Apps/github/astral-sh/uv/0.5.0/uv-x86_64-unknown-linux-gnu.tar.gz`. `{provider}` is `github` or the name of a configured custom provider, so the same `owner/repo` on two providers never shares a directory. If a tag contains `/`, only the directory name replaces `/` with `-`; API lookups still use the exact tag.
 
-GitHub URL context is supported for `track`, `tag`, `release`, and `download`. `--url` is mutually exclusive with explicit `--owner`, `--repo`, and tag selectors. Supported canonical URL forms include `/commit/SHA`, `/releases/tag/TAG`, `/releases/latest`, `/releases/download/TAG/FILE`, `/archive/refs/tags/TAG.ext`, and `/tree/TAG`. A release asset URL (`/releases/download/TAG/FILE`) downloads exactly that file; an archive URL downloads the source archive. Neither accepts selection options.
+> **Upgrading from the `APP_DIR/{owner}/{repo}/{tag}` layout:** gtr no longer reads that layout or its install records and does not migrate them. Before upgrading, uninstall your apps with the previous gtr version (`gtr list --installed` shows them), then reinstall them, for example with `gtr install -D github/OWNER/REPO`. While old records remain in `APP_DIR/.gtr`, commands that read it fail and say so.
+
+#### Release targets
+
+`gtr download` and `gtr install -D` take one argument, `TARGET`: a release target or a GitHub URL.
+
+```text
+PROVIDER/OWNER/REPO[/TAG][/SELECTOR]
+```
+
+```sh
+gtr download github/OWNER/REPO                          # latest release, asset for this machine
+gtr download github/OWNER/REPO/v1.2.0                   # release v1.2.0
+gtr download github/OWNER/REPO/.AppImage                # latest release, AppImage kind (like --ext)
+gtr download github/OWNER/REPO/v1.2.0/.zip              # release v1.2.0, .zip kind
+gtr download 'github/OWNER/REPO/v1.2.0/*musl*.tar.gz'   # asset-name pattern (quote it)
+gtr download github/OWNER/REPO/cli/v1.2.0/.zip          # tags may contain '/': tag cli/v1.2.0
+```
+
+- `PROVIDER` is required: `github`, or the name of a custom provider in the configuration. `gitlab` and `gitea` targets parse but their downloads are not implemented yet.
+- Without `TAG`, the target means the latest release.
+- `SELECTOR` is the last segment when it starts with `.` (an extension, same as `--ext`) or contains `*`, `?`, or `[` (an asset-name pattern). Everything between the repository and the selector is the tag. Git tag names cannot start a path component with `.` or contain those characters, so this is never ambiguous.
+- Patterns match whole asset names, ignoring case. A pattern ending in a known extension (`*musl*.tar.gz`, `*.deb`) also sets the asset kind. Patterns narrow the assets before platform selection, which still applies: use `--os`/`--arch` to pick another platform. Unlike `--ext`, a pattern never falls back to the source archive. `*` alone selects nothing.
+- Quote patterns, otherwise your shell may expand them (zsh fails with "no matches found").
+- A selector and `--ext` cannot be combined; `--asset-name`, `--os`, and `--arch` can.
+
+GitHub URLs remain accepted by `download` and `install -D`, and by `track`, `tag`, and `release` through `--url` (mutually exclusive with `--owner`, `--repo`, and tag selectors). Supported canonical URL forms include `/commit/SHA`, `/releases/tag/TAG`, `/releases/latest`, `/releases/download/TAG/FILE`, `/archive/refs/tags/TAG.ext`, and `/tree/TAG`. A release asset URL (`/releases/download/TAG/FILE`) downloads exactly that file; an archive URL downloads the source archive. Neither accepts selection options.
 
 #### Choosing the asset for your machine
 
 For repository, release, and tag targets, `gtr download` and `gtr install -D` pick the release asset that fits this machine:
 
-1. Checksum, signature, certificate, SBOM, and attestation files are ignored.
-2. Only kinds gtr can install on the target OS are considered (Linux: AppImage, `.tar`, `.tar.gz`, `.tgz`, `.zip`, `.whl`; Windows: `.zip`, `.exe`, `.msi`, `.whl`; macOS: `.tar`, `.tar.gz`, `.tgz`, `.zip`, `.whl`). `--ext EXT` restricts this to one kind.
-3. `--asset SUBSTR` keeps assets whose name contains `SUBSTR`; `--asset ^SUBSTR` excludes them. The option is repeatable and case-insensitive.
+1. Checksum, signature, certificate, SBOM, and attestation files are ignored, and a target's pattern selector keeps only matching names.
+2. Only kinds gtr can install on the target OS are considered (Linux: AppImage, `.tar`, `.tar.gz`, `.tgz`, `.zip`, `.whl`; Windows: `.zip`, `.exe`, `.msi`, `.whl`; macOS: `.tar`, `.tar.gz`, `.tgz`, `.zip`, `.whl`). `--ext EXT`, an extension selector, or a pattern ending in an extension restricts this to one kind.
+3. `--asset-name SUBSTR` keeps assets whose name contains `SUBSTR`; `--asset-name ^SUBSTR` excludes them. The option is repeatable and case-insensitive.
 4. Assets are matched on whole name tokens for the OS (`linux`, `windows`/`win`/`msvc`, `macos`/`darwin`/`apple`), the architecture (`x86_64`/`amd64`/`x64`, `arm64`/`aarch64`, `x86`/`i686`, `armv7`/`armhf`), and, on Linux, the libc (`gnu`, `musl`). Wheels are matched by their Python compatibility tags.
 5. Fallbacks: Linux glibc accepts musl builds; macOS arm64 accepts universal, then x86_64 (Rosetta) builds; Windows arm64 accepts x64 builds; 64-bit x86 hosts accept 32-bit x86 builds only when no 64-bit build fits. Assets that name no OS are used only when no OS-specific asset fits.
 
 The platform is detected from the machine, including Apple silicon under Rosetta and Windows ARM64 running x64 Python. Override it with `--os linux|windows|macos` and `--arch x86_64|arm64|x86|armv7` (aliases such as `darwin`, `amd64`, and `aarch64` are accepted).
 
-Configured preferences (see [Asset preferences](#asset-preferences)) then decide among valid choices: `preferred_extensions` for the target OS are tried in order as if each were `--ext`, so the architecture and libc ranking happens within the preferred kind, and `preferred_variants` break any remaining tie. `--ext` replaces the extension preferences; `--asset` filters still apply first.
+Configured preferences (see [Asset preferences](#asset-preferences)) then decide among valid choices: `preferred_extensions` for the target OS are tried in order as if each were `--ext`, so the architecture and libc ranking happens within the preferred kind, and `preferred_variants` break any remaining tie. `--ext` or a selector that sets the kind replaces the extension preferences; patterns and `--asset-name` filters still apply first.
 
-If several assets still fit, gtr asks you to choose on an interactive terminal and otherwise fails with the candidate list. If none fit, it lists every asset with the reason it was excluded, including formats gtr cannot install yet such as `.tar.xz`, `.tar.zst`, `.deb`, or `.dmg`. When `--ext` is an archive format and the release has no asset of that kind, gtr downloads the repository source archive instead. `--dry-run` prints the detected platform, every asset with its status, and the result without downloading; add `--yaml` for the same report as data.
+If several assets still fit, gtr asks you to choose on an interactive terminal and otherwise fails with the candidate list. If none fit, it lists every asset with the reason it was excluded, including formats gtr cannot install yet such as `.tar.xz`, `.tar.zst`, `.deb`, or `.dmg`. When `--ext` or an extension selector is an archive format and the release has no asset of that kind, gtr downloads the repository source archive instead (patterns never do). `--dry-run` prints the detected platform, every asset with its status, and the result without downloading; add `--yaml` for the same report as data.
 
 #### One-step install
 
-`gtr install -D URL` downloads into `APP_DIR/{owner}/{repo}/{tag}/{filename}` and then installs that trusted file, with the same behavior and options as `gtr install PATH`:
+`gtr install -D TARGET` downloads into `APP_DIR/{provider}/{owner}/{repo}/{tag}/{filename}` and then installs that trusted file, with the same behavior and options as `gtr install PATH`:
 
 ```sh
-gtr install -D https://github.com/OWNER/REPO                       # latest release
-gtr install -D https://github.com/OWNER/REPO/releases/tag/v1.2.0   # specific version
-gtr install -D --asset musl https://github.com/OWNER/REPO
-gtr install -D --pipx --ext .whl https://github.com/OWNER/REPO
-gtr install -D --dry-run https://github.com/OWNER/REPO
-gtr install --update -D https://github.com/OWNER/REPO              # upgrade to latest
+gtr install -D github/OWNER/REPO                                   # latest release
+gtr install -D github/OWNER/REPO/v1.2.0                            # specific version
+gtr install -D --asset-name musl github/OWNER/REPO
+gtr install -D 'github/OWNER/REPO/*musl*.tar.gz'
+gtr install -D --pipx github/OWNER/REPO/.whl
+gtr install -D --dry-run github/OWNER/REPO
+gtr install -D https://github.com/OWNER/REPO/releases/tag/v1.2.0   # URLs work too
+gtr install --update -D github/OWNER/REPO                          # upgrade to latest
 ```
 
-`-D` cannot be combined with `--untrusted`, `--owner`, `--repo`, `--tag`, or `--new-tag`: the version comes from the URL. Selection options and `--dry-run` require `-D`. Passing a URL without `-D` fails with a hint. Commit URLs are rejected. "Latest" means GitHub's latest published release; repositories without releases fail with a message suggesting a tag URL.
+`-D` cannot be combined with `--untrusted` or `--from`, and `--tag` is accepted only with `--update` (to pick the installed record to replace): the version comes from the target. Selection options and `--dry-run` require `-D`. Passing a URL, or a release target that is not an existing local path, without `-D` fails with a hint. Commit URLs are rejected. "Latest" means GitHub's latest published release; repositories without releases fail with a message suggesting a target with a tag.
 
 An already downloaded file is reused when its size matches the release asset; a size mismatch fails and names the file. If the install fails after the download, the file is kept and the error shows the `gtr install PATH` command to retry.
 
-`--update -D` resolves the target release first and fails without downloading when that tag is already installed. It reuses the OS, architecture, libc, extension, and `--asset` filters recorded by the previous `-D` install unless you pass new selection options, which replace the recorded set. It also keeps the kind of the installed file (for example an AppImage stays an AppImage), even if your preferences changed since; pass `--ext` to switch kinds. If the new release no longer has that kind, the update fails before downloading. Install records created by `-D` store these selection inputs and the source URL; they appear in `gtr list --installed --yaml`.
+`--update -D` resolves the target release first and fails without downloading when that tag is already installed. It reuses the OS, architecture, libc, extension, `--asset-name` filters, and pattern recorded by the previous `-D` install unless you pass new selection options or a selector, which replace the recorded set. It also keeps the kind of the installed file (for example an AppImage stays an AppImage), even if your preferences changed since; pass `--ext`, an extension selector, or a pattern ending in an extension to switch kinds. A pattern that contains the version (`*1.2.0*`) will not match the next release, so prefer version-free patterns. If the new release no longer has that kind, the update fails before downloading. Install records created by `-D` store these selection inputs and the source URL or target; they appear in `gtr list --installed --yaml`.
 
 #### System packages (.deb and .rpm)
 
 gtr never installs or removes system packages and never runs `sudo`. Instead it downloads the package and prints one copy-paste command that pairs the package manager with a gtr confirmation, so gtr keeps tracking the app:
 
 ```sh
-$ gtr install -D --ext .deb https://github.com/OWNER/REPO
-Downloaded app_1.2.0_amd64.deb to /home/me/Apps/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb
+$ gtr install -D github/OWNER/REPO/.deb
+Downloaded app_1.2.0_amd64.deb to /home/me/Apps/github/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb
 gtr does not install system packages. Run:
-  sudo apt install /home/me/Apps/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb && gtr install --confirm /home/me/Apps/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb
+  sudo apt install /home/me/Apps/github/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb && gtr install --confirm /home/me/Apps/github/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb
 ```
 
-- `.deb`/`.rpm` assets are chosen only when you ask for them, through `--ext` or `assets.linux.preferred_extensions`. Preferences and `install -D` use them only when this machine's distribution supports them: Debian/Ubuntu family with `apt` for `.deb`, Fedora/RHEL family with `dnf` or SUSE family with `zypper` for `.rpm` (read from `ID`/`ID_LIKE` in `/etc/os-release`, with the package tools on `PATH`). `gtr download --ext .deb` works anywhere, for example to fetch a package for another machine.
-- `install -D` exits `0` after printing the command and writes no install record. A local `gtr install ./app.deb` exits `1` with the same command.
+- `.deb`/`.rpm` assets are chosen only when you ask for them, through `--ext`, a selector such as `github/OWNER/REPO/.deb` or `'github/OWNER/REPO/*.deb'`, or `assets.linux.preferred_extensions`. Preferences and `install -D` use them only when this machine's distribution supports them: Debian/Ubuntu family with `apt` for `.deb`, Fedora/RHEL family with `dnf` or SUSE family with `zypper` for `.rpm` (read from `ID`/`ID_LIKE` in `/etc/os-release`, with the package tools on `PATH`). `gtr download github/OWNER/REPO/.deb` works anywhere, for example to fetch a package for another machine.
+- `install -D` exits `0` after printing the command and writes no install record. A local `gtr install ./app.deb` exits `1` with the same command; outside the downloaded layout the confirm part includes `--untrusted --from PROVIDER/OWNER/REPO/TAG` placeholders.
 - `gtr install --confirm PATH` reads the package name and version from the file (`dpkg-deb` or `rpm`), checks the system package database (`dpkg-query` or `rpm`), and only then records a `system_package` install. It fails if the package is missing or installed at another version. Confirming a newer version replaces the older record of the same package, and the package file is removed unless `--keep-source` is given.
-- `gtr uninstall NAME` for a system package prints `sudo apt remove PKG && gtr uninstall --confirm NAME --id ID`, exits `0`, and keeps the record; `gtr uninstall --confirm` checks the package is gone and then removes the record.
-- `gtr install --update -D URL` keeps the package kind, downloads the new package, and prints the install-and-confirm command; the old record stays until you confirm.
+- `gtr uninstall NAME` for a system package prints `sudo apt remove PKG && gtr uninstall --confirm PROVIDER/OWNER/REPO --id ID`, exits `0`, and keeps the record; `gtr uninstall --confirm` checks the package is gone and then removes the record.
+- `gtr install --update -D TARGET` keeps the package kind, downloads the new package, and prints the install-and-confirm command; the old record stays until you confirm.
 - With `--yaml`, `install -D` output has `download` and `handoff` (`package_manager`, `command`, `confirm_command`), and `gtr list --installed --yaml` shows `package_name`, `package_version`, and `package_manager`.
 
 > **Breaking changes:** `gtr download --ext` is now optional and narrows platform selection, so releases with several assets of the same kind no longer fail when one fits this machine. Release asset URLs now download that exact file instead of any asset with the same extension.
 
-By default, `gtr install` only accepts paths inside that downloaded layout. Archives are extracted into the same `APP_DIR/{owner}/{repo}/{tag}` directory as the downloaded asset, and AppImage files are marked executable in place.
+By default, `gtr install` only accepts paths inside that downloaded layout, `APP_DIR/{provider}/{owner}/{repo}/{tag}/{filename}`. Archives are extracted into the same `APP_DIR/{provider}/{owner}/{repo}/{tag}` directory as the downloaded asset, and AppImage files are marked executable in place.
 
 Python wheel assets (`.whl`) can be downloaded like other release assets and installed only into an explicit virtual environment root with `gtr install --venv PATH WHEEL.whl`. The virtual environment must contain `pyvenv.cfg`; GTR runs that environment's Python with `-m pip install` and deletes the wheel after a successful install unless `--keep-source` is used.
 
 Use `gtr install --pipx PATH` for Python application archives or wheels that expose command-line entry points. GTR invokes `pipx` through the current Python environment, deletes the source after a successful install unless `--keep-source` is used, and passes `--name NAME` to pipx as a suffix when provided. With `--keep-source`, archive sources are also extracted into the repo/tag directory and pipx installs from that extracted directory.
 
-Successful installs are recorded as YAML metadata in `APP_DIR/.gtr`, grouped by `owner/repo` with multiple install records per repo. Records include the installed tag, source and destination paths, extracted executables, created links and shortcuts, process details, notes, and the pipx package name when applicable. Failed process installs are not recorded. For pipx installs, GTR stores `--name` when provided; otherwise it parses pipx output and raises if the installed package name cannot be determined.
+Successful installs are recorded as YAML metadata in `APP_DIR/.gtr`, grouped by `provider/owner/repo` with multiple install records per repo. Records include the provider, the installed tag, absolute source and destination paths (relative `PATH` arguments are resolved, so uninstall works from any directory), extracted executables, created links and shortcuts, process details, notes, and the pipx package name when applicable. Failed process installs are not recorded. For pipx installs, GTR stores `--name` when provided; otherwise it parses pipx output and raises if the installed package name cannot be determined.
 
-Use `gtr uninstall NAME` to remove an installed record from metadata and clean up recorded artifacts. `NAME` can be exact `owner/repo` or a unique repo name. If multiple records match, use `--tag TAG` or `--id ID`; when stdin is interactive, GTR prompts for a record, otherwise it fails with choices. By default uninstall removes recorded links and shortcuts, runs best-effort `pipx uninstall` when a pipx package name is known, and removes the whole `APP_DIR/{owner}/{repo}/{tag}` directory. Use `--keep-source` to keep destination files while still removing links/shortcuts and pipx installs. Windows installer-like records do not attempt system uninstall yet and report a manual uninstall note.
+Use `gtr uninstall NAME` to remove an installed record from metadata and clean up recorded artifacts. `NAME` can be `provider/owner/repo`, or `owner/repo` or a repo name when it identifies a single installed repository; otherwise gtr lists the matching `provider/owner/repo` names. If multiple records match, use `--tag TAG` or `--id ID`; when stdin is interactive, GTR prompts for a record, otherwise it fails with choices. By default uninstall removes recorded links and shortcuts, runs best-effort `pipx uninstall` when a pipx package name is known, and removes the whole `APP_DIR/{provider}/{owner}/{repo}/{tag}` directory. Use `--keep-source` to keep destination files while still removing links/shortcuts and pipx installs. Windows installer-like records do not attempt system uninstall yet and report a manual uninstall note.
 
-Use `gtr install --update PATH` or `gtr.update(PATH)` to update from an explicit new source. Trusted update sources must follow `APP_DIR/{owner}/{repo}/{new-tag}/{filename}`; for local files outside `APP_DIR`, use `--untrusted --owner OWNER --repo REPO --new-tag NEW_TAG`. In update mode, `--tag` selects the old installed record, `--id` disambiguates records, and GTR prompts on interactive ambiguity. Updates fail if the target tag is already installed, uninstall the old record before installing the new source, infer old links best-effort unless new `--link` flags are provided, and reuse old pipx names. `--keep-source` keeps both old destination files and the new source. This milestone supports archives, AppImage, standalone `.exe`, and pipx updates; wheels without pipx, app bundles, and installer-like Windows records are deferred.
+Use `gtr install --update PATH` or `gtr.update(PATH)` to update from an explicit new source. Trusted update sources must follow `APP_DIR/{provider}/{owner}/{repo}/{new-tag}/{filename}`; for local files outside `APP_DIR`, use `--untrusted --from PROVIDER/OWNER/REPO/NEW_TAG`. In update mode, `--tag` selects the old installed record, `--id` disambiguates records, and GTR prompts on interactive ambiguity. Updates fail if the target tag is already installed, uninstall the old record before installing the new source, infer old links best-effort unless new `--link` flags are provided, and reuse old pipx names. `--keep-source` keeps both old destination files and the new source. This milestone supports archives, AppImage, standalone `.exe`, and pipx updates; wheels without pipx, app bundles, and installer-like Windows records are deferred.
 
-Use `gtr list` or `gtr.list_apps()` to inspect downloaded and installed apps under `APP_DIR`. The default view scans `APP_DIR/{owner}/{repo}/{tag}` and overlays install metadata; each tag directory is one downloaded item with top-level content counts, and each installed metadata record is shown as a separate starred row. Use `gtr list --installed` to show metadata-installed records only, including records whose destination is missing. Human output uses Rich panels grouped by owner and repo; add `--yaml` for the same grouped structure as data.
+Use `gtr list` or `gtr.list_apps()` to inspect downloaded and installed apps under `APP_DIR`. The default view scans `APP_DIR/{provider}/{owner}/{repo}/{tag}` for known providers (other directories in `APP_DIR`, such as `bin` or software gtr did not download, are ignored) and overlays install metadata; each tag directory is one downloaded item with top-level content counts, and each installed metadata record is shown as a separate starred row. Use `gtr list --installed` to show metadata-installed records only, including records whose destination is missing. Human output uses Rich panels grouped by provider, owner, and repo; add `--yaml` for the same grouped structure as data (a `providers` list, each with `name` and `owners`).
 
-Use `gtr install --untrusted --owner OWNER --repo REPO --tag TAG PATH` to install a local file outside `APP_DIR`. The provided owner/repo/tag context determines the destination under `APP_DIR`; slash-containing tags replace `/` with `-` only for the directory name.
+Use `gtr install --untrusted --from PROVIDER/OWNER/REPO/TAG PATH` to install a local file outside the downloaded layout. `--from` is a release target with a tag and no selector; it determines the destination `APP_DIR/{provider}/{owner}/{repo}/{tag}`, and slash-containing tags replace `/` with `-` only for the directory name.
 
 Link creation creates command links/wrappers in `APP_DIR/bin` and user-menu shortcuts for the current platform. Use repeatable `--link NAME:PATH` to create exact links and skip auto-detection. If no link option is provided, executable candidates are auto-detected and selected interactively when stdin is a TTY; use `--no-links` to skip link creation entirely.
 
@@ -214,7 +244,7 @@ Use `gtr ensurepath` or `gtr.ensure_path()` to ensure `APP_DIR/bin` is available
 
 ### Installation safety
 
-`gtr install` accepts local paths; with `-D` it downloads a GitHub URL into `APP_DIR` first.
+`gtr install` accepts local paths; with `-D` it downloads a release target or GitHub URL into `APP_DIR` first.
 Check what `-D` would pick with `--dry-run`, especially on Windows, where installer-like assets execute.
 `--untrusted` permits sources outside the downloaded layout; it is not a sandbox.
 Only install assets you trust: Windows installer-like assets execute programs.
@@ -293,6 +323,12 @@ my-forge:
   url: https://git.example.com
   provider: gitea
 ```
+
+The entry name (`my-forge`) is the provider name: it starts release targets
+(`my-forge/OWNER/REPO/TAG`) and names the `APP_DIR/my-forge/...` directory and install
+records, so it must be a valid directory name and cannot be `bin`. `--untrusted --from` accepts
+custom providers; downloads from them (including GitHub Enterprise with `provider: github`)
+are not implemented yet.
 
 ## Documentation
 

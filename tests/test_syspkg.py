@@ -91,8 +91,8 @@ def test_install_command_uses_absolute_path(tmp_path, monkeypatch) -> None:
 
 
 def test_untrusted_confirm_command_includes_context() -> None:
-    command = syspkg.confirm_install_command("/tmp/app.deb", ("OWNER", "REPO", "TAG"))
-    assert command == "gtr install --confirm --untrusted --owner OWNER --repo REPO --tag TAG /tmp/app.deb"
+    command = syspkg.confirm_install_command("/tmp/app.deb", "PROVIDER/OWNER/REPO/TAG")
+    assert command == "gtr install --confirm --untrusted --from PROVIDER/OWNER/REPO/TAG /tmp/app.deb"
 
 
 def test_uninstall_handoff_command() -> None:

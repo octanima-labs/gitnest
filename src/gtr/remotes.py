@@ -18,6 +18,7 @@ from .platforms import (
     host_package_kinds,
     is_host_platform,
     normalize_ext,
+    normalize_pattern,
     pick_asset,
     resolve_platform,
     select_assets,
@@ -30,6 +31,14 @@ GITLAB = "gitlab"
 GITEA = "gitea"
 
 PROVIDERS: list[str] = [GITHUB, GITLAB, GITEA]
+BUILTIN_PROVIDER_URLS = {
+    GITHUB: "https://github.com",
+    GITLAB: "https://gitlab.com",
+    GITEA: "https://gitea.com",
+}
+RESERVED_PROVIDER_NAMES = {"bin"}
+TARGET_FORM = "PROVIDER/OWNER/REPO[/TAG][/SELECTOR]"
+PATTERN_CHARS = frozenset("*?[")
 RELEASE_DRAFT = "draft"
 RELEASE_PRERELEASE = "prerelease"
 RELEASE_STABLE = "stable"
@@ -58,6 +67,14 @@ class CommitTarget:
 
 @dataclass(frozen=True)
 class RemoteURLTarget:
+    """What a URL or release target names.
+
+    ``kind`` is ``repo``, ``commit``, ``tag``, ``release``, ``asset``, or ``archive``.
+    ``ext`` is the archive extension of archive URLs, the extension of asset URLs, or
+    the extension selector of a release target; ``pattern`` is a release target's
+    asset-name pattern selector.
+    """
+
     remote: Remote
     kind: str
     commit_id: str | None = None
@@ -65,6 +82,16 @@ class RemoteURLTarget:
     filename: str | None = None
     ext: str | None = None
     latest: bool = False
+    pattern: str | None = None
+
+
+@dataclass(frozen=True)
+class ProviderInfo:
+    """A provider gtr knows: ``name`` names directories and records, ``type`` its API."""
+
+    name: str
+    type: str
+    base_url: str
 
 
 @dataclass(frozen=True)
@@ -102,7 +129,7 @@ class ReleaseInfo:
 
 @dataclass(frozen=True)
 class DownloadInfo:
-    """A release file stored under ``APP_DIR/owner/repo/tag/filename``.
+    """A release file stored under ``APP_DIR/provider/owner/repo/tag/filename``.
 
     ``reused`` is true when an existing file was kept instead of downloaded.
     ``selection`` records the inputs used to choose the asset, when any.
@@ -185,6 +212,7 @@ class AssetResolution:
             if platform is None
             else {"os": platform.os, "arch": platform.arch, "libc": platform.libc},
             "ext": self.inputs.ext,
+            "pattern": self.inputs.pattern,
             "filters": list(self.inputs.filters),
             "result": self.outcome,
             "selected": selected,
@@ -203,12 +231,76 @@ def _conf_roots() -> set[str]:
     return {entry.key.split(".", maxsplit=1)[0] for entry in getattr(CONF, "_entries", ())}
 
 
-def _custom_provider_for_url(base_url: str) -> str | None:
-    for root in _conf_roots() - RESERVED_CONFIG_KEYS:
+def _validate_provider_name(name: str) -> str:
+    if not name or name.startswith(".") or "/" in name or "\\" in name or name in RESERVED_PROVIDER_NAMES:
+        raise ValueError(
+            f"Invalid custom provider name in configuration: {name!r}. Provider names become directory "
+            "names under APP_DIR, so they cannot be empty, start with '.', contain a path separator, or be 'bin'."
+        )
+    return name
+
+
+def providers() -> dict[str, ProviderInfo]:
+    """Return the known providers by name: the built-ins plus configured custom providers.
+
+    A custom provider is a top-level configuration entry with ``url`` and ``provider``
+    keys; its entry name becomes the provider name.
+
+    :raises ValueError: when a custom provider name cannot be used as a directory name.
+    """
+    registry = {name: ProviderInfo(name=name, type=name, base_url=url) for name, url in BUILTIN_PROVIDER_URLS.items()}
+    for root in sorted(_conf_roots() - RESERVED_CONFIG_KEYS):
         url = CONF.get(f"{root}.url")
         provider = CONF.get(f"{root}.provider")
-        if isinstance(url, str) and isinstance(provider, str) and url.startswith(base_url):
-            return provider
+        if isinstance(url, str) and isinstance(provider, str):
+            name = _validate_provider_name(root)
+            registry[name] = ProviderInfo(name=name, type=provider, base_url=url.rstrip("/"))
+    return registry
+
+
+def remote_for(provider: str, owner: str, repo: str) -> Remote:
+    """Return the remote for ``owner/repo`` on the provider named ``provider``.
+
+    Only the built-in ``github`` provider returns a :class:`Github` remote; other
+    providers return a :class:`Remote` whose operations are not implemented yet.
+
+    :raises ValueError: when ``provider`` is not a known provider name.
+    """
+    registry = providers()
+    info = registry.get(provider)
+    if info is None:
+        raise ValueError(f"Unknown provider: {provider}. Known providers: {', '.join(sorted(registry))}")
+    if info.name == GITHUB:
+        return Github(owner=owner, repo=repo)
+    return Remote(base_url=info.base_url, provider=info.type, owner=owner, repo=repo, name=info.name)
+
+
+def path_segment(value: str, name: str) -> str:
+    """Return ``value`` when it is usable as one directory or file name, else raise ``ValueError``."""
+    if not value or value in {".", ".."} or "/" in value or "\\" in value:
+        raise ValueError(f"Invalid {name} path segment: {value!r}")
+    return value
+
+
+def tag_dir_name(tag: str) -> str:
+    """Return the directory name of ``tag``: ``/`` becomes ``-``."""
+    return path_segment(tag.replace("/", "-"), "tag")
+
+
+def release_dir(app_dir: Path, provider: str, owner: str, repo: str, tag: str) -> Path:
+    """Return ``app_dir/provider/owner/repo/tag-dir``, validating every segment."""
+    return app_dir.joinpath(
+        path_segment(provider, "provider"),
+        path_segment(owner, "owner"),
+        path_segment(repo, "repo"),
+        tag_dir_name(tag),
+    )
+
+
+def _custom_provider_for_url(base_url: str) -> ProviderInfo | None:
+    for info in providers().values():
+        if info.name not in BUILTIN_PROVIDER_URLS and info.base_url.startswith(base_url):
+            return info
     return None
 
 
@@ -219,11 +311,19 @@ class Remote:
         provider: str | None = None,
         owner: str | None = None,
         repo: str | None = None,
+        name: str | None = None,
     ) -> None:
         self._base_url = base_url
         self._provider = provider
         self._owner = owner
         self._repo = repo
+        self._name = name or provider
+
+    @staticmethod
+    def is_url(value: str) -> bool:
+        """Return whether ``value`` has a URL scheme and host (``C:\\path`` does not)."""
+        split = urlsplit(value)
+        return bool(split.scheme and split.netloc)
 
     @staticmethod
     def parse_url(url: str) -> Remote | None:
@@ -234,21 +334,16 @@ class Remote:
 
         base_url = f"{split.scheme}://{split.netloc}"
         owner, repo = path_parts[0:2]
-        provider: str | None = None
 
+        custom = _custom_provider_for_url(base_url)
+        if custom is not None:
+            return Remote(base_url=base_url, provider=custom.type, owner=owner, repo=repo, name=custom.name)
         if "github" in split.netloc:
-            provider = GITHUB
-        elif "gitlab" in split.netloc:
-            provider = GITLAB
-        elif "gitea" in split.netloc:
-            provider = GITEA
-        else:
-            provider = _custom_provider_for_url(base_url)
-
-        if provider == GITHUB:
             return Github(base_url=base_url, owner=owner, repo=repo)
-        if provider in {GITLAB, GITEA}:
-            return Remote(base_url=base_url, provider=provider, owner=owner, repo=repo)
+        if "gitlab" in split.netloc:
+            return Remote(base_url=base_url, provider=GITLAB, owner=owner, repo=repo)
+        if "gitea" in split.netloc:
+            return Remote(base_url=base_url, provider=GITEA, owner=owner, repo=repo)
         return None
 
     @staticmethod
@@ -336,13 +431,81 @@ class Remote:
         return RemoteURLTarget(remote=remote, kind="repo")
 
     @staticmethod
+    def parse_target(text: str) -> RemoteURLTarget:
+        """Parse a URL or a ``PROVIDER/OWNER/REPO[/TAG][/SELECTOR]`` release target.
+
+        Arguments with a URL scheme and host go to :meth:`parse_url_target`. Other
+        arguments are release targets: the first three segments name the provider,
+        owner, and repository. A final segment that starts with ``.`` is an extension
+        selector (like ``--ext``); one containing ``*``, ``?``, or ``[`` is an
+        asset-name pattern (``*`` alone selects nothing). The segments in between form
+        the tag, joined with ``/``; without them the target is the latest release.
+        These rules are unambiguous because Git tag components cannot start with ``.``
+        or contain those characters.
+
+        :returns: a ``release`` target with ``tag``, ``latest``, ``ext``, and ``pattern``.
+        :raises ValueError: for unknown providers and malformed targets.
+        """
+        if Remote.is_url(text):
+            return Remote.parse_url_target(text)
+        return Remote.parse_release_target(text)
+
+    @staticmethod
+    def parse_release_target(text: str) -> RemoteURLTarget:
+        """Parse a ``PROVIDER/OWNER/REPO[/TAG][/SELECTOR]`` release target.
+
+        See :meth:`parse_target` for the rules.
+        """
+        segments = text.split("/")
+        registry = providers()
+        if segments[0] not in registry:
+            raise ValueError(
+                f"Unknown provider in target {text!r}: {segments[0]}. Targets have the form {TARGET_FORM}. "
+                f"Known providers: {', '.join(sorted(registry))}. Did you mean github/{text}?"
+            )
+        invalid = ValueError(f"Invalid release target {text!r}. Expected {TARGET_FORM}, e.g. github/OWNER/REPO/v1.0.0")
+        if len(segments) < 3 or any(not segment or segment in {".", ".."} for segment in segments):
+            raise invalid
+        provider, owner, repo, *rest = segments
+        selector: str | None = None
+        if rest and (rest[-1].startswith(".") or PATTERN_CHARS & set(rest[-1])):
+            selector = rest.pop()
+        if any(part.startswith(".") or PATTERN_CHARS & set(part) for part in rest):
+            raise invalid
+        tag = "/".join(rest) or None
+        ext: str | None = None
+        pattern: str | None = None
+        if selector is not None and PATTERN_CHARS & set(selector):
+            pattern = None if selector == "*" else selector
+        elif selector is not None:
+            ext = selector
+        return RemoteURLTarget(
+            remote=remote_for(provider, owner, repo),
+            kind="release",
+            tag=tag,
+            ext=ext,
+            latest=tag is None,
+            pattern=pattern,
+        )
+
+    @staticmethod
     def track_commit_url(url: str) -> list[CommitInfo]:
         target = Remote.parse_commit_url(url)
         return target.remote.track_commit(target.commit_id)
 
     @property
     def provider(self) -> str | None:
+        """Provider type, such as ``github`` or ``gitea``."""
         return self._provider
+
+    @property
+    def name(self) -> str | None:
+        """Provider name used for ``APP_DIR`` directories and install records.
+
+        Equal to :attr:`provider` for built-in providers; the configuration entry
+        name for custom providers.
+        """
+        return self._name
 
     @property
     def url(self) -> str:
@@ -396,6 +559,7 @@ class Remote:
         release: ReleaseInfo | None = None,
         preferences: AssetPreferences | None = None,
         install_packages: bool = False,
+        pattern: str | None = None,
     ) -> AssetResolution:
         """Resolve what :meth:`download_asset` would fetch, without downloading.
 
@@ -417,13 +581,14 @@ class Remote:
         release: ReleaseInfo | None = None,
         preferences: AssetPreferences | None = None,
         install_packages: bool = False,
+        pattern: str | None = None,
     ) -> DownloadInfo:
-        """Download a release asset or source archive into ``APP_DIR/owner/repo/tag/filename``.
+        """Download a release asset or source archive into ``APP_DIR/provider/owner/repo/tag/filename``.
 
         :param tag: exact release tag; ``None`` uses the latest release.
         :param ext: asset kind such as ``.tar.gz``, ``.zip``, or ``.whl``; narrows selection.
         :param platform: target platform; ``None`` detects the host.
-        :param filters: ``--asset`` substrings; a ``^`` prefix excludes.
+        :param filters: ``--asset-name`` substrings; a ``^`` prefix excludes.
         :param filename: exact asset name; skips platform selection.
         :param source_archive: download the repository source archive for ``ext``.
         :param choose: callback that picks one asset when several fit; ties raise without it.
@@ -436,6 +601,10 @@ class Remote:
             explicit ``.deb``/``.rpm`` ``ext`` must be supported by this machine's Linux
             family. Preferred ``.deb``/``.rpm`` entries are always checked when the
             target is this machine.
+        :param pattern: asset-name pattern (``*``, ``?``, ``[...]``; whole name, any case)
+            applied before platform selection. A literal known extension at its end sets
+            ``ext``. A pattern never falls back to the source archive and cannot be
+            combined with ``filename`` or ``source_archive``.
         """
         raise NotImplementedError
 
@@ -529,16 +698,6 @@ class Github(Remote):
         )
 
     @staticmethod
-    def _path_segment(value: str, name: str) -> str:
-        if not value or value in {".", ".."} or "/" in value or "\\" in value:
-            raise ValueError(f"Invalid {name} path segment: {value!r}")
-        return value
-
-    @classmethod
-    def _tag_path_segment(cls, tag: str) -> str:
-        return cls._path_segment(tag.replace("/", "-"), "tag")
-
-    @staticmethod
     def _filename_from_url(url: str) -> str:
         filename = Path(unquote(urlsplit(url).path)).name
         if not filename:
@@ -565,13 +724,8 @@ class Github(Remote):
     ) -> DownloadInfo:
         owner, repo = self._repo_path()
         app_dir = Path(str(CONF.get("APP_DIR") or "~/Apps")).expanduser()
-        destination = (
-            app_dir
-            / self._path_segment(owner, "owner")
-            / self._path_segment(repo, "repo")
-            / self._tag_path_segment(release.tag_name)
-        )
-        path = destination / self._path_segment(filename, "filename")
+        destination = release_dir(app_dir, self.name or GITHUB, owner, repo, release.tag_name)
+        path = destination / path_segment(filename, "filename")
         reused = False
         if path.exists():
             if not reuse:
@@ -683,11 +837,15 @@ class Github(Remote):
         release: ReleaseInfo | None = None,
         preferences: AssetPreferences | None = None,
         install_packages: bool = False,
+        pattern: str | None = None,
     ) -> AssetResolution:
         owner, repo = self._repo_path()
         normalized_ext = normalize_ext(ext) if ext else None
-        if filename is not None and (normalized_ext or filters or platform or source_archive):
-            raise ValueError("An exact asset filename cannot be combined with ext, platform, or asset filters")
+        asset_pattern = normalize_pattern(pattern)
+        if filename is not None and (normalized_ext or filters or platform or source_archive or asset_pattern):
+            raise ValueError("An exact asset filename cannot be combined with ext, platform, pattern, or asset filters")
+        if source_archive and asset_pattern is not None:
+            raise ValueError("A source archive download cannot be combined with an asset-name pattern")
         resolved_release = release or self._release_for(tag)
 
         if filename is not None:
@@ -716,6 +874,7 @@ class Github(Remote):
             preferences=preferences if preferences is not None else load_preferences(target.os, CONF),
             package_kinds=host_package_kinds() if is_host or install_packages else None,
             check_explicit_packages=install_packages,
+            pattern=asset_pattern,
         )
         inputs = SelectionInputs(
             os=target.os,
@@ -723,10 +882,16 @@ class Github(Remote):
             libc=target.libc,
             ext=normalized_ext,
             filters=selection.filters,
+            pattern=asset_pattern,
         )
         source_url: str | None = None
         archive_ext = ".tar.gz" if normalized_ext == ".tgz" else normalized_ext
-        if normalized_ext is not None and not selection.kind_matched and archive_ext in ARCHIVE_EXTENSIONS:
+        if (
+            normalized_ext is not None
+            and asset_pattern is None
+            and not selection.kind_matched
+            and archive_ext in ARCHIVE_EXTENSIONS
+        ):
             source_url = self._source_archive_url(owner, repo, resolved_release.tag_name, normalized_ext)
         return AssetResolution(release=resolved_release, inputs=inputs, selection=selection, source_url=source_url)
 
@@ -744,6 +909,7 @@ class Github(Remote):
         release: ReleaseInfo | None = None,
         preferences: AssetPreferences | None = None,
         install_packages: bool = False,
+        pattern: str | None = None,
     ) -> DownloadInfo:
         resolution = self.resolve_asset(
             tag,
@@ -755,6 +921,7 @@ class Github(Remote):
             release=release,
             preferences=preferences,
             install_packages=install_packages,
+            pattern=pattern,
         )
         if resolution.asset is None and resolution.source_url is not None:
             return self._download_to_app_dir(

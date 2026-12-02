@@ -279,7 +279,7 @@ def test_unsupported_archive_formats_are_reported() -> None:
     message = str(exc.value)
     assert "tool-linux-amd64.tar.xz: format .tar.xz is not supported for installation" in message
     assert "Formats gtr cannot install yet: .tar.xz" in message
-    assert "--asset" in message
+    assert "--asset-name" in message
 
 
 def test_pick_asset_tie_without_chooser_lists_candidates() -> None:
@@ -395,9 +395,86 @@ def test_resolve_platform_linux_override_on_other_host_defaults_to_gnu(monkeypat
 
 
 def test_selection_inputs_round_trip() -> None:
-    inputs = SelectionInputs(os="linux", arch="x86_64", libc="musl", ext=".tar.gz", filters=("musl",), source_url="u")
+    inputs = SelectionInputs(
+        os="linux", arch="x86_64", libc="musl", ext=".tar.gz", filters=("musl",), source_url="u", pattern="*musl*"
+    )
     assert SelectionInputs.from_record(inputs.as_record()) == inputs
     assert SelectionInputs.from_record(None) is None
+
+
+def test_selection_inputs_without_pattern_key_load() -> None:
+    inputs = SelectionInputs.from_record({"os": "linux", "arch": "x86_64", "filters": []})
+    assert inputs is not None and inputs.pattern is None
+
+
+# --- asset-name patterns ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        ("*musl*.tar.gz", ".tar.gz"),
+        ("*.deb", ".deb"),
+        ("tool-[ab].zip", ".zip"),
+        ("*.AppImage", ".appimage"),
+        ("*musl*", None),
+        ("tool-*-linux", None),
+        ("*.tar.*", None),
+    ],
+)
+def test_pattern_extension(pattern: str, expected: str | None) -> None:
+    assert platforms.pattern_extension(pattern) == expected
+
+
+@pytest.mark.parametrize(
+    ("names", "target", "kwargs", "expected"),
+    [
+        (UV, LINUX_GNU, {"pattern": "*musl*.tar.gz"}, ("uv-x86_64-unknown-linux-musl.tar.gz",)),
+        (UV, LINUX_GNU, {"pattern": "*MUSL*"}, ("uv-x86_64-unknown-linux-musl.tar.gz",)),
+        (UV, LINUX_GNU, {"pattern": "*"}, ("uv-x86_64-unknown-linux-gnu.tar.gz",)),
+        (UV, MACOS_ARM64, {"pattern": "uv-*-apple-darwin.tar.gz"}, ("uv-aarch64-apple-darwin.tar.gz",)),
+        (RIPGREP, WINDOWS, {"pattern": "*msvc*"}, ("ripgrep-14.1.1-x86_64-pc-windows-msvc.zip",)),
+        (NEOVIM, LINUX_GNU, {"pattern": "*.appimage"}, ("nvim.appimage",)),
+    ],
+)
+def test_select_assets_with_patterns(names, target, kwargs, expected) -> None:
+    assert _select(names, target, **kwargs) == expected
+
+
+def test_pattern_does_not_override_the_platform() -> None:
+    names = ("tool-darwin-arm64.tar.gz", "tool-linux-amd64.AppImage")
+    result = select_assets(_assets(*names), LINUX_GNU, pattern="*.tar.gz")  # type: ignore[arg-type]
+    assert result.candidates == ()
+    reasons = {decision.name: decision.reason for decision in result.decisions}
+    assert reasons["tool-linux-amd64.AppImage"] == "does not match pattern *.tar.gz"
+    assert reasons["tool-darwin-arm64.tar.gz"] == "built for macos"
+    with pytest.raises(AssetSelectionError, match=r"pattern \*\.tar\.gz"):
+        pick_asset(result)
+    assert _select(names, MACOS_ARM64, pattern="*.tar.gz") == ("tool-darwin-arm64.tar.gz",)
+
+
+def test_pattern_sets_the_package_kind() -> None:
+    result = select_assets(_assets(*PACKAGES), LINUX_GNU, pattern="*.deb", package_kinds=frozenset({".deb"}))  # type: ignore[arg-type]
+    assert [asset.name for asset in result.candidates] == ["app_1.2.0_amd64.deb"]
+    assert result.ext == ".deb"
+    blocked = select_assets(
+        _assets(*PACKAGES), LINUX_GNU, pattern="*.deb", package_kinds=frozenset(), check_explicit_packages=True  # type: ignore[arg-type]
+    )
+    assert blocked.candidates == ()
+
+
+def test_pattern_without_kind_uses_preferences() -> None:
+    names = ("tool-musl-x86_64.AppImage", "tool-x86_64-linux-musl.tar.gz", "tool-x86_64-linux-gnu.AppImage")
+    result = _pref(names, LINUX_GNU, AssetPreferences(extensions=(".AppImage", ".tar.gz")), pattern="*musl*")
+    assert [asset.name for asset in result.candidates] == ["tool-musl-x86_64.AppImage"]
+    assert result.pattern == "*musl*"
+
+
+def test_pattern_kind_replaces_preferences() -> None:
+    names = ("tool-x86_64-linux.AppImage", "tool-x86_64-linux.tar.gz")
+    result = _pref(names, LINUX_GNU, AssetPreferences(extensions=(".AppImage",)), pattern="*.tar.gz")
+    assert [asset.name for asset in result.candidates] == ["tool-x86_64-linux.tar.gz"]
+    assert result.preference is None
 
 
 # --- configured preferences -------------------------------------------------

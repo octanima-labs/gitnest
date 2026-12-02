@@ -20,13 +20,31 @@ from .metadata import (
     delete_install_record,
     installed_records,
     load_metadata,
+    make_repo_key,
     new_install_id,
     record_install,
     resolve_repo_key,
     save_metadata,
 )
-from .platforms import AssetSelectionError, Platform, SelectionInputs, asset_extension, resolve_platform
-from .remotes import AssetInfo, AssetResolution, DownloadInfo, Github, Remote
+from .platforms import (
+    AssetSelectionError,
+    Platform,
+    SelectionInputs,
+    asset_extension,
+    pattern_extension,
+    resolve_platform,
+)
+from .remotes import (
+    AssetInfo,
+    AssetResolution,
+    DownloadInfo,
+    Github,
+    Remote,
+    path_segment,
+    providers,
+    release_dir,
+    tag_dir_name,
+)
 from . import syspkg
 
 INSTALL_ARCHIVE = "archive"
@@ -68,6 +86,7 @@ class InstallInfo:
 @dataclass(frozen=True)
 class UninstallInfo:
     name: str
+    provider: str
     owner: str
     repo: str
     tag: str
@@ -87,6 +106,7 @@ class UninstallInfo:
 
 @dataclass(frozen=True)
 class UpdateInfo:
+    provider: str
     owner: str
     repo: str
     old_tag: str
@@ -144,6 +164,7 @@ class _UrlPlan:
     filters: tuple[str, ...]
     old_record: InstallRecord | None
     locked_kind: str | None = None
+    pattern: str | None = None
 
 
 @dataclass(frozen=True)
@@ -167,10 +188,18 @@ class OwnerListInfo:
 
 
 @dataclass(frozen=True)
+class ProviderListInfo:
+    name: str
+    owners: tuple[OwnerListInfo, ...]
+
+
+@dataclass(frozen=True)
 class AppListInfo:
+    """Apps grouped by provider, owner, repository, and tag."""
+
     app_dir: Path
     installed_only: bool
-    owners: tuple[OwnerListInfo, ...]
+    providers: tuple[ProviderListInfo, ...]
 
 
 @dataclass(frozen=True)
@@ -200,6 +229,7 @@ class _ShortcutSpec:
 @dataclass(frozen=True)
 class _InstallContext:
     destination: Path
+    provider: str
     owner: str
     repo: str
     tag: str
@@ -214,35 +244,35 @@ def _check_file_ext(path: str | Path, ext: str | list[str] | None) -> bool:
 
 
 def _install_path(source: DownloadInfo | str | Path) -> Path:
-    if isinstance(source, DownloadInfo):
-        return source.path.expanduser()
-    return Path(source).expanduser()
+    """Return the absolute source path, so install records never depend on the working directory."""
+    path = source.path if isinstance(source, DownloadInfo) else Path(source)
+    return path.expanduser().resolve(strict=False)
 
 
 def _app_dir() -> Path:
     return Path(str(CONF.get("APP_DIR") or "~/Apps")).expanduser()
 
 
-def _path_segment(value: str, name: str) -> str:
-    if not value or value in {".", ".."} or "/" in value or "\\" in value:
-        raise ValueError(f"Invalid {name} path segment: {value!r}")
-    return value
+_path_segment = path_segment
+_tag_path_segment = tag_dir_name
+TRUSTED_LAYOUT_HINT = (
+    "Install sources must follow APP_DIR/PROVIDER/OWNER/REPO/TAG/FILENAME; "
+    "for other files use --untrusted --from PROVIDER/OWNER/REPO/TAG"
+)
 
 
-def _tag_path_segment(tag: str) -> str:
-    return _path_segment(tag.replace("/", "-"), "tag")
-
-
-def _untrusted_context(owner: str | None, repo: str | None, tag: str | None) -> _InstallContext:
-    if owner is None or repo is None or tag is None:
-        raise ValueError("owner, repo, and tag are required for untrusted installs")
-    owner_dir = _path_segment(owner, "owner")
-    repo_dir = _path_segment(repo, "repo")
-    tag_dir = _tag_path_segment(tag)
+def _untrusted_context(
+    provider: str | None, owner: str | None, repo: str | None, tag: str | None
+) -> _InstallContext:
+    if provider is None or owner is None or repo is None or tag is None:
+        raise ValueError("provider, owner, repo, and tag are required for untrusted installs")
+    if provider not in providers():
+        raise ValueError(f"Unknown provider: {provider}. Known providers: {', '.join(sorted(providers()))}")
     return _InstallContext(
-        destination=_app_dir() / owner_dir / repo_dir / tag_dir,
-        owner=owner_dir,
-        repo=repo_dir,
+        destination=release_dir(_app_dir(), provider, owner, repo, tag),
+        provider=provider,
+        owner=owner,
+        repo=repo,
         tag=tag,
     )
 
@@ -251,29 +281,28 @@ def _install_context(
     source_path: Path,
     *,
     untrusted: bool = False,
+    provider: str | None = None,
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
 ) -> _InstallContext:
     if untrusted:
-        return _untrusted_context(owner, repo, tag)
-    if owner is not None or repo is not None or tag is not None:
-        raise ValueError("owner, repo, and tag can only be used with untrusted installs")
+        return _untrusted_context(provider, owner, repo, tag)
+    if provider is not None or owner is not None or repo is not None or tag is not None:
+        raise ValueError("provider, owner, repo, and tag can only be used with untrusted installs")
 
     resolved_app_dir = _app_dir().resolve(strict=False)
     resolved_source = source_path.resolve(strict=False)
     if not resolved_source.is_relative_to(resolved_app_dir):
-        raise ValueError(f"Cannot install outsourced tools: {source_path}")
+        raise ValueError(f"Cannot install a source outside APP_DIR: {source_path}. {TRUSTED_LAYOUT_HINT}")
 
     relative = resolved_source.relative_to(resolved_app_dir)
-    if len(relative.parts) != 4:
-        raise ValueError(
-            "Install source must follow APP_DIR/{owner}/{repo}/{tag}/{filename}: "
-            f"{source_path}"
-        )
-    owner_part, repo_part, tag_part, _filename = relative.parts
+    if len(relative.parts) != 5 or relative.parts[0] not in providers():
+        raise ValueError(f"{TRUSTED_LAYOUT_HINT}: {source_path}")
+    provider_part, owner_part, repo_part, tag_part, _filename = relative.parts
     return _InstallContext(
-        destination=source_path.parent,
+        destination=resolved_source.parent,
+        provider=provider_part,
         owner=owner_part,
         repo=repo_part,
         tag=tag_part,
@@ -284,6 +313,7 @@ def _install_destination(
     source_path: Path,
     *,
     untrusted: bool = False,
+    provider: str | None = None,
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
@@ -291,6 +321,7 @@ def _install_destination(
     return _install_context(
         source_path,
         untrusted=untrusted,
+        provider=provider,
         owner=owner,
         repo=repo,
         tag=tag,
@@ -365,11 +396,12 @@ def _record_successful_install(
     if not _install_succeeded(info):
         return
     install_id, installed_at = new_install_id(context.tag, info.source_path.name)
-    metadata_file = context.destination.parents[2] / ".gtr"
+    metadata_file = context.destination.parents[3] / ".gtr"
     record_install(
         InstallMetadata(
             id=install_id,
             status="installed",
+            provider=context.provider,
             owner=context.owner,
             repo=context.repo,
             tag=context.tag,
@@ -616,16 +648,20 @@ def _downloaded_tag_kind(counts: dict[str, int]) -> str:
     return "mixed"
 
 
+_ListGroups = dict[str, dict[str, dict[str, dict[str, dict[str, Any]]]]]
+
+
 def _add_list_item(
-    groups: dict[str, dict[str, dict[str, dict[str, Any]]]],
+    groups: _ListGroups,
     *,
+    provider: str,
     owner: str,
     repo: str,
     tag: str,
     tag_path: Path | None,
     item: ListItemInfo,
 ) -> None:
-    owner_group = groups.setdefault(owner, {})
+    owner_group = groups.setdefault(provider, {}).setdefault(owner, {})
     repo_group = owner_group.setdefault(repo, {})
     tag_group = repo_group.setdefault(tag, {"path": tag_path, "items": []})
     if tag_group["path"] is None and tag_path is not None:
@@ -633,39 +669,45 @@ def _add_list_item(
     tag_group["items"].append(item)
 
 
-def _scan_downloads(groups: dict[str, dict[str, dict[str, dict[str, Any]]]], app_dir: Path) -> None:
-    if not app_dir.is_dir():
-        return
-    for owner_path in sorted(app_dir.iterdir(), key=lambda path: path.name.lower()):
-        if not owner_path.is_dir() or owner_path.name.startswith(".") or owner_path.name == "bin":
+def _visible_dirs(path: Path) -> list[Path]:
+    return sorted(
+        (child for child in path.iterdir() if child.is_dir() and not child.name.startswith(".")),
+        key=lambda child: child.name.lower(),
+    )
+
+
+def _scan_downloads(groups: _ListGroups, app_dir: Path) -> None:
+    """Add one item per tag directory under known provider directories; ignore everything else."""
+    for provider in sorted(providers()):
+        provider_path = app_dir.joinpath(provider)
+        if not provider_path.is_dir():
             continue
-        for repo_path in sorted(owner_path.iterdir(), key=lambda path: path.name.lower()):
-            if not repo_path.is_dir() or repo_path.name.startswith("."):
-                continue
-            for tag_path in sorted(repo_path.iterdir(), key=lambda path: path.name.lower()):
-                if not tag_path.is_dir() or tag_path.name.startswith("."):
-                    continue
-                counts = _tag_content_counts(tag_path)
-                _add_list_item(
-                    groups,
-                    owner=owner_path.name,
-                    repo=repo_path.name,
-                    tag=tag_path.name,
-                    tag_path=tag_path,
-                    item=ListItemInfo(
-                        name=tag_path.name,
-                        kind=_downloaded_tag_kind(counts),
-                        path=tag_path,
-                        content_counts=counts,
-                    ),
-                )
+        for owner_path in _visible_dirs(provider_path):
+            for repo_path in _visible_dirs(owner_path):
+                for tag_path in _visible_dirs(repo_path):
+                    counts = _tag_content_counts(tag_path)
+                    _add_list_item(
+                        groups,
+                        provider=provider,
+                        owner=owner_path.name,
+                        repo=repo_path.name,
+                        tag=tag_path.name,
+                        tag_path=tag_path,
+                        item=ListItemInfo(
+                            name=tag_path.name,
+                            kind=_downloaded_tag_kind(counts),
+                            path=tag_path,
+                            content_counts=counts,
+                        ),
+                    )
 
 
-def _scan_installs(groups: dict[str, dict[str, dict[str, dict[str, Any]]]], data: dict[str, Any]) -> None:
+def _scan_installs(groups: _ListGroups, data: dict[str, Any]) -> None:
     for record in installed_records(data):
         source_path = _record_path(record, "source_path")
         _add_list_item(
             groups,
+            provider=record.provider,
             owner=record.owner,
             repo=record.repo,
             tag=record.tag,
@@ -687,36 +729,37 @@ def _scan_installs(groups: dict[str, dict[str, dict[str, dict[str, Any]]]], data
         )
 
 
-def _list_info_from_groups(
-    app_dir: Path,
-    installed_only: bool,
-    groups: dict[str, dict[str, dict[str, dict[str, Any]]]],
-) -> AppListInfo:
-    owners: list[OwnerListInfo] = []
-    for owner_name, owner_group in sorted(groups.items()):
-        repos: list[RepoListInfo] = []
-        for repo_name, repo_group in sorted(owner_group.items()):
-            tags: list[TagListInfo] = []
-            for tag_name, tag_group in sorted(repo_group.items()):
-                items = tuple(tag_group["items"])
-                if items:
-                    tags.append(
-                        TagListInfo(
-                            name=tag_name,
-                            path=tag_group["path"],
-                            items=items,
-                        )
-                    )
-            if tags:
-                repos.append(RepoListInfo(owner=owner_name, name=repo_name, tags=tuple(tags)))
-        if repos:
-            owners.append(OwnerListInfo(name=owner_name, repos=tuple(repos)))
-    return AppListInfo(app_dir=app_dir, installed_only=installed_only, owners=tuple(owners))
+def _list_info_from_groups(app_dir: Path, installed_only: bool, groups: _ListGroups) -> AppListInfo:
+    provider_infos: list[ProviderListInfo] = []
+    for provider_name, provider_group in sorted(groups.items()):
+        owners: list[OwnerListInfo] = []
+        for owner_name, owner_group in sorted(provider_group.items()):
+            repos: list[RepoListInfo] = []
+            for repo_name, repo_group in sorted(owner_group.items()):
+                tags = [
+                    TagListInfo(name=tag_name, path=tag_group["path"], items=tuple(tag_group["items"]))
+                    for tag_name, tag_group in sorted(repo_group.items())
+                    if tag_group["items"]
+                ]
+                if tags:
+                    repos.append(RepoListInfo(owner=owner_name, name=repo_name, tags=tuple(tags)))
+            if repos:
+                owners.append(OwnerListInfo(name=owner_name, repos=tuple(repos)))
+        if owners:
+            provider_infos.append(ProviderListInfo(name=provider_name, owners=tuple(owners)))
+    return AppListInfo(app_dir=app_dir, installed_only=installed_only, providers=tuple(provider_infos))
 
 
 def list_apps(*, installed: bool = False) -> AppListInfo:
+    """List downloaded and installed apps grouped by provider, owner, repository, and tag.
+
+    Downloads come from ``APP_DIR/PROVIDER/OWNER/REPO/TAG`` directories of known
+    providers; other directories (``bin``, dot entries, unrelated software) are
+    ignored. With ``installed=True`` only install records are listed, including
+    records whose destination is missing.
+    """
     app_dir = _app_dir()
-    groups: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
+    groups: _ListGroups = {}
     if not installed:
         _scan_downloads(groups, app_dir)
     data = load_metadata(_metadata_file())
@@ -1245,6 +1288,7 @@ def _local_package_error(
     path: Path,
     *,
     untrusted: bool,
+    provider: str | None,
     owner: str | None,
     repo: str | None,
     tag: str | None,
@@ -1254,14 +1298,14 @@ def _local_package_error(
         manager = syspkg.manager_for(kind)
     except ValueError as exc:
         return ValueError(f"gtr does not install system packages, and {exc}.")
-    context: tuple[str, str, str] | None = None
+    context: str | None = None
     if untrusted:
-        context = (owner or "OWNER", repo or "REPO", tag or "TAG")
+        context = f"{provider or 'PROVIDER'}/{owner or 'OWNER'}/{repo or 'REPO'}/{tag or 'TAG'}"
     else:
         try:
             _install_context(path)
         except ValueError:
-            context = ("OWNER", "REPO", "TAG")
+            context = "PROVIDER/OWNER/REPO/TAG"
     command = syspkg.install_handoff_command(manager, path, context)
     return ValueError(f"gtr does not install system packages. Run:\n  {command}")
 
@@ -1282,6 +1326,7 @@ def _system_package_uninstall_check(
         command = syspkg.uninstall_handoff_command(manager, package, record.repo_key, record.id)
         return UninstallInfo(
             name=name,
+            provider=record.provider,
             owner=record.owner,
             repo=record.repo,
             tag=record.tag,
@@ -1310,6 +1355,10 @@ def uninstall(
     confirm: bool = False,
 ) -> UninstallInfo:
     """Remove an installed record and its recorded artifacts.
+
+    ``name`` is a ``provider/owner/repo`` key, or an ``owner/repo`` or repository
+    name that identifies a single installed repository; ambiguous names raise with
+    the matching keys. ``tag`` and ``install_id`` select the record within it.
 
     For ``system_package`` records, gtr never removes the package: without
     ``confirm`` it returns the remove-and-confirm command in ``handoff_command``
@@ -1384,6 +1433,7 @@ def uninstall(
 
     return UninstallInfo(
         name=name,
+        provider=record.provider,
         owner=record.owner,
         repo=record.repo,
         tag=record.tag,
@@ -1406,6 +1456,7 @@ def update(
     *,
     keep_source: bool = False,
     untrusted: bool = False,
+    provider: str | None = None,
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
@@ -1419,18 +1470,21 @@ def update(
 ) -> UpdateInfo:
     """Replace an installed record of the same repository with ``source``.
 
-    ``selection`` is stored on the new install record (see :func:`install_from_url`).
+    Trusted sources take their context from ``APP_DIR/PROVIDER/OWNER/REPO/TAG/FILENAME``;
+    untrusted sources need ``provider``, ``owner``, ``repo``, and ``new_tag``. ``tag``
+    and ``install_id`` select the old record. ``selection`` is stored on the new
+    install record (see :func:`install_from_url`).
     """
     path = _install_path(source)
     if untrusted:
-        context = _untrusted_context(owner, repo, new_tag)
+        context = _untrusted_context(provider, owner, repo, new_tag)
     else:
         if new_tag is not None:
-            raise ValueError("--new-tag can only be used with --untrusted updates")
+            raise ValueError("A new tag can only be given for untrusted updates")
         context = _install_context(path)
 
     data = load_metadata(_metadata_file())
-    repo_key = f"{context.owner}/{context.repo}"
+    repo_key = make_repo_key(context.provider, context.owner, context.repo)
     matches = _matching_update_records(data, repo_key, tag=tag, install_id=install_id)
     old_record = _select_uninstall_record(matches)
     if any(record.repo_key == repo_key and record.tag == context.tag for record in installed_records(data)):
@@ -1466,6 +1520,7 @@ def update(
         path,
         keep_source=keep_source,
         untrusted=untrusted,
+        provider=context.provider if untrusted else None,
         owner=context.owner if untrusted else None,
         repo=context.repo if untrusted else None,
         tag=context.tag if untrusted else None,
@@ -1478,6 +1533,7 @@ def update(
     if isinstance(installed, UpdateInfo):
         raise RuntimeError("Unexpected nested update result")
     return UpdateInfo(
+        provider=context.provider,
         owner=context.owner,
         repo=context.repo,
         old_tag=old_record.tag,
@@ -1494,6 +1550,7 @@ def install(
     *,
     keep_source: bool = False,
     untrusted: bool = False,
+    provider: str | None = None,
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
@@ -1510,6 +1567,12 @@ def install(
 ) -> InstallInfo | UpdateInfo:
     """Install a local release file and record it in ``APP_DIR/.gtr``.
 
+    Trusted sources must be at ``APP_DIR/PROVIDER/OWNER/REPO/TAG/FILENAME`` for a
+    known provider, which supplies the install context. With ``untrusted=True`` any
+    path is accepted and ``provider``, ``owner``, ``repo``, and ``tag`` are required;
+    the install goes to ``APP_DIR/PROVIDER/OWNER/REPO/TAG``. Record paths are always
+    absolute, even for relative sources.
+
     ``selection`` stores the asset selection inputs on the install record; it is
     set by :func:`install_from_url` and left empty for local-path installs.
     """
@@ -1521,6 +1584,7 @@ def install(
             path,
             keep_source=keep_source,
             untrusted=untrusted,
+            provider=provider,
             owner=owner,
             repo=repo,
             tag=tag,
@@ -1535,13 +1599,14 @@ def install(
     if new_tag is not None or install_id is not None:
         raise ValueError("new_tag and install_id can only be used with update=True")
     if syspkg.package_kind(path) is not None:
-        raise _local_package_error(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
-    context = _install_context(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+        raise _local_package_error(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
+    context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     if pipx:
         info = install_pipx(
             path,
             keep_source=keep_source,
             untrusted=untrusted,
+            provider=provider,
             owner=owner,
             repo=repo,
             tag=tag,
@@ -1552,6 +1617,7 @@ def install(
             path,
             keep_source=keep_source,
             untrusted=untrusted,
+            provider=provider,
             owner=owner,
             repo=repo,
             tag=tag,
@@ -1563,6 +1629,7 @@ def install(
             path,
             keep_source=keep_source,
             untrusted=untrusted,
+            provider=provider,
             owner=owner,
             repo=repo,
             tag=tag,
@@ -1574,6 +1641,7 @@ def install(
             path,
             keep_source=keep_source,
             untrusted=untrusted,
+            provider=provider,
             owner=owner,
             repo=repo,
             tag=tag,
@@ -1584,6 +1652,7 @@ def install(
             path,
             keep_source=keep_source,
             untrusted=untrusted,
+            provider=provider,
             owner=owner,
             repo=repo,
             tag=tag,
@@ -1595,6 +1664,7 @@ def install(
         info = install_appimage(
             path,
             untrusted=untrusted,
+            provider=provider,
             owner=owner,
             repo=repo,
             tag=tag,
@@ -1602,7 +1672,7 @@ def install(
             no_links=no_links,
         )
     elif _check_file_ext(path, ".app") and path.is_dir():
-        info = install_app_bundle(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+        info = install_app_bundle(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     else:
         raise ValueError(f"Unsupported install archive: {path.name}")
 
@@ -1625,8 +1695,9 @@ def _select_update_record(
     install_id: str | None,
     *,
     interactive: bool,
+    tag: str | None = None,
 ) -> InstallRecord:
-    matches = _matching_update_records(data, repo_key, tag=None, install_id=install_id)
+    matches = _matching_update_records(data, repo_key, tag=tag, install_id=install_id)
     if interactive:
         return _select_uninstall_record(matches)
     if len(matches) > 1:
@@ -1644,32 +1715,43 @@ def _plan_url_install(
     update: bool,
     install_id: str | None,
     interactive: bool,
+    tag: str | None = None,
 ) -> _UrlPlan:
-    target = Remote.parse_url_target(url)
+    target = Remote.parse_target(url)
     if not isinstance(target.remote, Github):
-        raise NotImplementedError(f"Install from URL is not implemented for provider: {target.remote.provider}")
+        raise NotImplementedError(f"Install from URL is not implemented for provider: {target.remote.name}")
     if target.kind == "commit":
         raise ValueError(
             f"Commit URLs cannot be installed: {url}. Use a repository, release, tag, or release asset URL."
         )
     names_file = target.kind in {"asset", "archive"}
     if names_file and _selection_requested(target_os, arch, ext, filters):
-        raise ValueError("--ext, --os, --arch, and --asset cannot be used with a URL that names a file")
+        raise ValueError("--ext, --os, --arch, and --asset-name cannot be used with a URL that names a file")
+    selector_ext = None if names_file else target.ext
+    pattern = target.pattern
+    if (selector_ext or pattern) and ext:
+        raise ValueError(f"--ext cannot be used with {url}: its selector already sets the asset kind")
     if install_id is not None and not update:
         raise ValueError("install_id can only be used with update=True")
+    if tag is not None and not update:
+        raise ValueError("tag selects the old install record and can only be used with update=True")
+    ext = ext or selector_ext
 
     old_record: InstallRecord | None = None
     libc: str | None = None
     locked_kind: str | None = None
-    user_ext = ext
+    user_kind = ext or (pattern_extension(pattern) if pattern else None)
     if update:
         owner, repo = target.remote._repo_path()
         data = load_metadata(_metadata_file())
-        old_record = _select_update_record(data, f"{owner}/{repo}", install_id, interactive=interactive)
+        repo_key = make_repo_key(target.remote.name or "github", owner, repo)
+        old_record = _select_update_record(data, repo_key, install_id, interactive=interactive, tag=tag)
         recorded = SelectionInputs.from_record(old_record.data.get("selection"))
-        if not _selection_requested(target_os, arch, ext, filters) and recorded is not None and recorded.os:
+        requested = _selection_requested(target_os, arch, ext, filters) or pattern is not None
+        if not requested and recorded is not None and recorded.os:
             target_os, arch, libc, ext, filters = recorded.os, recorded.arch, recorded.libc, recorded.ext, recorded.filters
-        if user_ext is None and not names_file:
+            pattern = recorded.pattern
+        if user_kind is None and not names_file:
             source_path = old_record.data.get("source_path")
             locked_kind = asset_extension(Path(str(source_path)).name) if source_path else None
             if locked_kind is not None:
@@ -1685,6 +1767,7 @@ def _plan_url_install(
         filters=tuple(filters),
         old_record=old_record,
         locked_kind=locked_kind,
+        pattern=pattern,
     )
 
 
@@ -1697,6 +1780,7 @@ def _resolve_plan(plan: _UrlPlan) -> AssetResolution:
         filename=plan.filename,
         source_archive=plan.source_archive,
         install_packages=True,
+        pattern=plan.pattern,
     )
 
 
@@ -1709,12 +1793,14 @@ def resolve_install_url(
     filters: Sequence[str] = (),
     update: bool = False,
     install_id: str | None = None,
+    tag: str | None = None,
 ) -> AssetResolution:
     """Resolve what :func:`install_from_url` would download, without side effects.
 
-    Used for dry runs. With ``update=True`` the recorded selection inputs of the
-    old install are applied as they would be for a real update; an ambiguous old
-    record raises instead of prompting.
+    Used for dry runs. Accepts the same ``url`` forms as :func:`install_from_url`.
+    With ``update=True`` the recorded selection inputs of the old install are
+    applied as they would be for a real update; ``tag`` and ``install_id`` select
+    the old record, and an ambiguous old record raises instead of prompting.
     """
     plan = _plan_url_install(
         url,
@@ -1725,6 +1811,7 @@ def resolve_install_url(
         update=update,
         install_id=install_id,
         interactive=False,
+        tag=tag,
     )
     return _resolve_plan(plan)
 
@@ -1745,21 +1832,27 @@ def install_from_url(
     update: bool = False,
     install_id: str | None = None,
     choose: Callable[[Sequence[AssetInfo]], AssetInfo] | None = None,
+    tag: str | None = None,
 ) -> DownloadInstallInfo:
     """Download a GitHub release asset into the trusted layout, then install or update it.
 
-    :param url: repository, ``/releases/latest``, ``/releases/tag/TAG``, ``/tree/TAG``,
-        ``/releases/download/TAG/FILE``, or ``/archive/refs/tags/TAG.ext`` URL.
+    :param url: a ``PROVIDER/OWNER/REPO[/TAG][/SELECTOR]`` release target (see
+        :meth:`Remote.parse_target`), or a repository, ``/releases/latest``,
+        ``/releases/tag/TAG``, ``/tree/TAG``, ``/releases/download/TAG/FILE``, or
+        ``/archive/refs/tags/TAG.ext`` URL. A target's extension selector acts as
+        ``ext`` and its pattern selector filters asset names; either conflicts with ``ext``.
     :param target_os: OS override for asset selection.
     :param arch: architecture override for asset selection.
     :param ext: asset kind that narrows selection.
-    :param filters: ``--asset`` substrings; a ``^`` prefix excludes.
+    :param filters: ``--asset-name`` substrings; a ``^`` prefix excludes.
     :param update: replace an installed record of the repository; the target tag is
-        checked before downloading, the old record's selection inputs are reused
-        when no selection option is given, and the installed asset kind (from the
-        record's source file) is kept unless ``ext`` is given.
+        checked before downloading, the old record's selection inputs (including its
+        pattern) are reused when no selection option or selector is given, and the
+        installed asset kind (from the record's source file) is kept unless ``ext``,
+        an extension selector, or a pattern ending in an extension is given.
     :param install_id: old install record ID for updates.
     :param choose: callback that picks one asset when several fit; ties raise without it.
+    :param tag: old install record tag for updates.
 
     An existing downloaded file with the expected size is reused. When the install
     fails after the download, the file is kept and the exception notes name it.
@@ -1778,6 +1871,7 @@ def install_from_url(
         update=update,
         install_id=install_id,
         interactive=sys.stdin.isatty(),
+        tag=tag,
     )
     resolution = _resolve_plan(plan)
     if plan.old_record is not None:
@@ -1805,6 +1899,7 @@ def install_from_url(
             reuse=True,
             release=resolution.release,
             install_packages=True,
+            pattern=plan.pattern,
         )
     except AssetSelectionError as exc:
         if plan.locked_kind is not None:
@@ -1853,6 +1948,7 @@ def install_tar(
     *,
     keep_source: bool = False,
     untrusted: bool = False,
+    provider: str | None = None,
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
@@ -1860,7 +1956,7 @@ def install_tar(
     no_links: bool = False,
 ) -> InstallInfo:
     path = _install_path(source)
-    context = _install_context(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     destination = context.destination
     with tarfile.open(path, "r:*") as archive:
         tar_members = archive.getmembers()
@@ -1920,6 +2016,7 @@ def install_zip(
     *,
     keep_source: bool = False,
     untrusted: bool = False,
+    provider: str | None = None,
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
@@ -1927,7 +2024,7 @@ def install_zip(
     no_links: bool = False,
 ) -> InstallInfo:
     path = _install_path(source)
-    context = _install_context(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     destination = context.destination
     with zipfile.ZipFile(path) as archive:
         zip_members = archive.infolist()
@@ -1978,13 +2075,14 @@ def install_wheel(
     *,
     keep_source: bool = False,
     untrusted: bool = False,
+    provider: str | None = None,
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
     venv: str | Path | None = None,
 ) -> InstallInfo:
     source_path = Path(path).expanduser()
-    context = _install_context(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    context = _install_context(source_path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     python = _venv_python(venv)
     command = [str(python), "-m", "pip", "install", str(source_path)]
 
@@ -2025,13 +2123,14 @@ def install_pipx(
     *,
     keep_source: bool = False,
     untrusted: bool = False,
+    provider: str | None = None,
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
     name: str | None = None,
 ) -> InstallInfo:
     source_path = Path(path).expanduser()
-    context = _install_context(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    context = _install_context(source_path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     if not _check_file_ext(source_path, PIPX_EXTENSIONS):
         raise ValueError(f"Unsupported pipx install source: {source_path.name}")
 
@@ -2043,6 +2142,7 @@ def install_pipx(
                 source_path,
                 keep_source=True,
                 untrusted=untrusted,
+                provider=provider,
                 owner=owner,
                 repo=repo,
                 tag=tag,
@@ -2053,6 +2153,7 @@ def install_pipx(
                 source_path,
                 keep_source=True,
                 untrusted=untrusted,
+                provider=provider,
                 owner=owner,
                 repo=repo,
                 tag=tag,
@@ -2104,6 +2205,7 @@ def install_windows(
     *,
     keep_source: bool = False,
     untrusted: bool = False,
+    provider: str | None = None,
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
@@ -2112,7 +2214,7 @@ def install_windows(
     expected_paths: Sequence[str | Path] | None = None,
 ) -> InstallInfo:
     source_path = Path(path).expanduser()
-    context = _install_context(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    context = _install_context(source_path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     destination = context.destination
     kind = _windows_kind(source_path)
     if kind == INSTALL_WINDOWS_EXECUTABLE:
@@ -2210,6 +2312,7 @@ def install_appimage(
     path: str | Path,
     *,
     untrusted: bool = False,
+    provider: str | None = None,
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
@@ -2217,7 +2320,7 @@ def install_appimage(
     no_links: bool = False,
 ) -> InstallInfo:
     source_path = Path(path).expanduser()
-    context = _install_context(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    context = _install_context(source_path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     destination = context.destination
     destination.mkdir(parents=True, exist_ok=True)
     source_removed = False
@@ -2255,12 +2358,13 @@ def install_app_bundle(
     path: str | Path,
     *,
     untrusted: bool = False,
+    provider: str | None = None,
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
 ) -> InstallInfo:
     source_path = Path(path).expanduser()
-    destination = _install_destination(source_path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    destination = _install_destination(source_path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     if not source_path.is_dir():
         raise ValueError(f"App bundle must be a directory: {source_path}")
     return InstallInfo(
@@ -2277,6 +2381,7 @@ def confirm_system_package(
     *,
     keep_source: bool = False,
     untrusted: bool = False,
+    provider: str | None = None,
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
@@ -2285,7 +2390,8 @@ def confirm_system_package(
 
     Reads the package name and version from ``source`` and succeeds only when the
     system package database has exactly that version installed. The source context
-    follows the same trusted-layout and ``untrusted`` rules as :func:`install`.
+    follows the same trusted-layout and ``untrusted`` (``provider``, ``owner``,
+    ``repo``, ``tag``) rules as :func:`install`.
     An earlier ``system_package`` record of the same repository and package name is
     replaced (its directory is removed unless ``keep_source`` or shared), and the
     package file is removed unless ``keep_source``. The system package itself is
@@ -2299,7 +2405,7 @@ def confirm_system_package(
         raise ValueError(f"--confirm requires a .deb or .rpm package: {path.name}")
     if not path.is_file():
         raise FileNotFoundError(path)
-    context = _install_context(path, untrusted=untrusted, owner=owner, repo=repo, tag=tag)
+    context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     manager = syspkg.manager_for(kind)
     package = syspkg.read_package(path)
     installed = syspkg.installed_versions(package.name, kind)
@@ -2312,7 +2418,7 @@ def confirm_system_package(
 
     notes = [f"Confirmed {manager} package {package.name} {package.version}."]
     data = load_metadata(_metadata_file())
-    repo_key = f"{context.owner}/{context.repo}"
+    repo_key = make_repo_key(context.provider, context.owner, context.repo)
     replaced = [
         record
         for record in installed_records(data)

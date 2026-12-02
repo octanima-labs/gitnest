@@ -13,6 +13,7 @@ import shutil
 import subprocess
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Generic, Protocol, TypeVar
 
@@ -270,7 +271,7 @@ EXTENSION_CONTENT_TYPES = {
     ".zip": {"application/zip", "application/x-zip-compressed"},
     ".whl": {"application/x-wheel+zip", "application/vnd.python-wheel"},
 }
-SELECTION_HINT = "Narrow the selection with --asset, --os, --arch, or --ext."
+SELECTION_HINT = "Narrow the selection with --asset-name, --os, --arch, --ext, or a target selector."
 
 _WHEEL_LINUX_PLATFORM = re.compile(r"^(?P<family>manylinux|musllinux|linux)(?:\d+|_\d+_\d+)?_(?P<arch>.+)$")
 _WHEEL_MACOS_PLATFORM = re.compile(r"^macosx_\d+_\d+_(?P<arch>.+)$")
@@ -312,9 +313,10 @@ class Platform:
 class SelectionInputs:
     """Inputs used to choose a downloaded asset, as stored in install records.
 
-    ``os``, ``arch``, and ``libc`` are the resolved target platform, ``ext`` and
-    ``filters`` are the user's narrowing options, and ``source_url`` is the URL
-    the user installed from.
+    ``os``, ``arch``, and ``libc`` are the resolved target platform, ``ext``,
+    ``filters``, and ``pattern`` (a release target's asset-name pattern) are the
+    user's narrowing options, and ``source_url`` is the URL or target the user
+    installed from.
     """
 
     os: str | None = None
@@ -323,6 +325,7 @@ class SelectionInputs:
     ext: str | None = None
     filters: tuple[str, ...] = ()
     source_url: str | None = None
+    pattern: str | None = None
 
     def as_record(self) -> dict[str, Any]:
         """Return a YAML-safe mapping for install metadata."""
@@ -332,6 +335,7 @@ class SelectionInputs:
             "libc": self.libc,
             "ext": self.ext,
             "filters": list(self.filters),
+            "pattern": self.pattern,
             "source_url": self.source_url,
         }
 
@@ -355,6 +359,7 @@ class SelectionInputs:
             ext=text("ext"),
             filters=tuple(str(item) for item in filters),
             source_url=text("source_url"),
+            pattern=text("pattern"),
         )
 
 
@@ -395,6 +400,8 @@ class SelectionResult(Generic[A]):
     ``preference`` and ``variant`` name the configured entries that decided the
     selection; ``ignored_preferences`` lists extension entries not selectable on
     the target OS; ``preference_notes`` explains skipped system package entries.
+    ``pattern`` is the asset-name pattern applied, if any; ``ext`` includes the
+    kind taken from it.
     """
 
     platform: Platform
@@ -407,6 +414,7 @@ class SelectionResult(Generic[A]):
     variant: str | None = None
     ignored_preferences: tuple[str, ...] = ()
     preference_notes: tuple[str, ...] = ()
+    pattern: str | None = None
 
     @property
     def selected(self) -> A | None:
@@ -672,6 +680,25 @@ def asset_extension(name: str) -> str | None:
     return suffix if suffix in KNOWN_ASSET_EXTENSIONS else None
 
 
+def normalize_pattern(pattern: str | None) -> str | None:
+    """Return ``pattern``, or ``None`` when it is empty or ``*`` and so selects nothing."""
+    if pattern is None or pattern.strip() in {"", "*"}:
+        return None
+    return pattern
+
+
+def pattern_extension(pattern: str) -> str | None:
+    """Return the asset kind fixed by a pattern's literal ending, such as ``.tar.gz`` for ``*musl*.tar.gz``."""
+    last_special = max(pattern.rfind(char) for char in "*?[]")
+    tail = pattern[last_special + 1 :]
+    return asset_extension(f"x{tail}") if tail else None
+
+
+def matches_pattern(name: str, pattern: str) -> bool:
+    """Return whether the whole asset ``name`` matches ``pattern``, ignoring case on every OS."""
+    return fnmatchcase(name.lower(), pattern.lower())
+
+
 def is_sidecar(name: str) -> bool:
     """Return whether an asset is a checksum, signature, certificate, SBOM, or attestation file."""
     lower = name.lower()
@@ -855,7 +882,7 @@ def _validate_filters(filters: Sequence[str]) -> tuple[str, ...]:
     for item in filters:
         value = item.strip()
         if not value or value == "^":
-            raise ValueError("--asset filters cannot be empty")
+            raise ValueError("--asset-name filters cannot be empty")
         result.append(value)
     return tuple(result)
 
@@ -870,15 +897,20 @@ def select_assets(
     preferences: AssetPreferences | None = None,
     package_kinds: frozenset[str] | None = None,
     check_explicit_packages: bool = False,
+    pattern: str | None = None,
 ) -> SelectionResult[A]:
     """Choose the release assets that fit ``target``.
 
-    Stages, in order: drop sidecar files; keep the ``ext`` kind (or kinds gtr
-    can install on the target OS); apply ``filters`` (``^`` prefix excludes);
-    keep the target OS, then the best architecture tier, then the best Linux
-    libc tier. Assets naming no OS are used only when no OS-specific asset fits.
-    Wheels are judged by their compatibility tags, and by the running
+    Stages, in order: drop sidecar files; keep names matching ``pattern``
+    (whole name, case-insensitive ``*``/``?``/``[...]``); keep the ``ext`` kind
+    (or kinds gtr can install on the target OS); apply ``filters`` (``^`` prefix
+    excludes); keep the target OS, then the best architecture tier, then the best
+    Linux libc tier. Assets naming no OS are used only when no OS-specific asset
+    fits. Wheels are judged by their compatibility tags, and by the running
     interpreter's tags when ``check_interpreter`` is true.
+
+    Without ``ext``, a ``pattern`` whose literal ending is a known extension (for
+    example ``*musl*.tar.gz``) sets ``ext`` to it.
 
     Without ``ext``, ``preferences.extensions`` are tried in order as if each were
     ``ext``; the first entry leaving a candidate decides the kind, entries not
@@ -894,12 +926,17 @@ def select_assets(
 
     :returns: a :class:`SelectionResult`; a single candidate is the selection.
     """
+    asset_pattern = normalize_pattern(pattern)
+    if not ext and asset_pattern is not None:
+        ext = pattern_extension(asset_pattern)
     normalized_ext = normalize_ext(ext) if ext else None
     asset_filters = _validate_filters(filters)
     traits = [_asset_traits(asset.name) for asset in assets]
 
     def run(run_ext: str | None, blocked: str | None = None) -> tuple[list[int], dict[int, str], bool]:
-        return _run_pipeline(assets, traits, target, run_ext, asset_filters, check_interpreter, blocked)
+        return _run_pipeline(
+            assets, traits, target, run_ext, asset_filters, check_interpreter, blocked, asset_pattern
+        )
 
     explicit_block: str | None = None
     if (
@@ -963,6 +1000,7 @@ def select_assets(
         variant=variant,
         ignored_preferences=ignored,
         preference_notes=tuple(notes),
+        pattern=asset_pattern,
     )
 
 
@@ -974,6 +1012,7 @@ def _run_pipeline(
     asset_filters: tuple[str, ...],
     check_interpreter: bool,
     blocked_kind_reason: str | None = None,
+    pattern: str | None = None,
 ) -> tuple[list[int], dict[int, str], bool]:
     reasons: dict[int, str] = {}
     pool = list(range(len(assets)))
@@ -986,6 +1025,11 @@ def _run_pipeline(
         return indices
 
     pool = keep([i for i in pool if not is_sidecar(assets[i].name)], lambda i: "checksum or signature file")
+    if pattern is not None:
+        pool = keep(
+            [i for i in pool if matches_pattern(assets[i].name, pattern)],
+            _constant_reason(f"does not match pattern {pattern}"),
+        )
 
     if normalized_ext is not None:
         matching = [i for i in pool if _matches_ext(assets[i], normalized_ext)]
@@ -1007,13 +1051,13 @@ def _run_pipeline(
             needle = asset_filter[1:].lower()
             pool = keep(
                 [i for i in pool if needle not in assets[i].name.lower()],
-                _constant_reason(f"excluded by --asset {asset_filter}"),
+                _constant_reason(f"excluded by --asset-name {asset_filter}"),
             )
         else:
             needle = asset_filter.lower()
             pool = keep(
                 [i for i in pool if needle in assets[i].name.lower()],
-                _constant_reason(f"does not contain --asset {asset_filter}"),
+                _constant_reason(f"does not contain --asset-name {asset_filter}"),
             )
 
     if check_interpreter:
@@ -1082,7 +1126,9 @@ def _decision_lines(result: SelectionResult[Any]) -> str:
 
 def no_match_message(result: SelectionResult[Any]) -> str:
     """Describe why no asset fits, listing every release asset and the selection hint."""
-    if result.ext is not None and not result.kind_matched:
+    if result.pattern is not None:
+        headline = f"No release asset matching pattern {result.pattern} fits {result.platform}"
+    elif result.ext is not None and not result.kind_matched:
         headline = f"No release asset matches extension: {result.ext}"
     else:
         headline = f"No release asset fits {result.platform}"

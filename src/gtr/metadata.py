@@ -10,13 +10,20 @@ import yaml
 from .config import CONF
 
 
-METADATA_VERSION = 1
+METADATA_VERSION = 2
+"""Version 2 keys repositories by ``provider/owner/repo``; version 1 used ``owner/repo``."""
+
+
+def make_repo_key(provider: str, owner: str, repo: str) -> str:
+    """Return the ``provider/owner/repo`` key that groups install records."""
+    return f"{provider}/{owner}/{repo}"
 
 
 @dataclass(frozen=True)
 class InstallMetadata:
     id: str
     status: str
+    provider: str
     owner: str
     repo: str
     tag: str
@@ -48,6 +55,7 @@ class InstallMetadata:
 @dataclass(frozen=True)
 class InstallRecord:
     repo_key: str
+    provider: str
     owner: str
     repo: str
     data: dict[str, Any]
@@ -71,6 +79,14 @@ def metadata_path() -> Path:
 
 
 def load_metadata(path: Path | None = None) -> dict[str, Any]:
+    """Load the install metadata file, or an empty registry when it is missing.
+
+    A file in the previous format (version 1, without providers) is accepted only
+    when it holds no install records; it is written in the current format on the
+    next save.
+
+    :raises ValueError: for malformed files and previous-format files with records.
+    """
     registry_path = path or metadata_path()
     if not registry_path.exists():
         return {"version": METADATA_VERSION, "repos": {}}
@@ -84,7 +100,18 @@ def load_metadata(path: Path | None = None) -> dict[str, Any]:
         data["repos"] = {}
     elif not isinstance(repos, dict):
         raise ValueError(f"Invalid gtr metadata repos: {registry_path}")
-    data["version"] = data.get("version", METADATA_VERSION)
+    version = data.get("version", METADATA_VERSION)
+    if version != METADATA_VERSION:
+        if version == 1 and not any(
+            isinstance(repo_data, dict) and repo_data.get("installs") for repo_data in data["repos"].values()
+        ):
+            return {"version": METADATA_VERSION, "repos": {}}
+        raise ValueError(
+            f"gtr metadata file {registry_path} uses format version {version}, which this gtr version does not "
+            "read. Uninstall those apps with the previous gtr version (or remove the file and the app directories "
+            "it lists), then reinstall them."
+        )
+    data["version"] = version
     return data
 
 
@@ -102,10 +129,10 @@ def record_install(metadata: InstallMetadata, path: Path | None = None) -> None:
     if not isinstance(repos, dict):
         raise ValueError("Invalid gtr metadata repos")
 
-    repo_key = f"{metadata.owner}/{metadata.repo}"
+    repo_key = make_repo_key(metadata.provider, metadata.owner, metadata.repo)
     repo_data = repos.setdefault(
         repo_key,
-        {"owner": metadata.owner, "repo": metadata.repo, "installs": []},
+        {"provider": metadata.provider, "owner": metadata.owner, "repo": metadata.repo, "installs": []},
     )
     if not isinstance(repo_data, dict):
         raise ValueError(f"Invalid gtr metadata repo entry: {repo_key}")
@@ -125,8 +152,12 @@ def installed_records(data: dict[str, Any]) -> list[InstallRecord]:
     for repo_key, repo_data in repos.items():
         if not isinstance(repo_key, str) or not isinstance(repo_data, dict):
             raise ValueError(f"Invalid gtr metadata repo entry: {repo_key}")
-        owner = str(repo_data.get("owner") or repo_key.split("/", maxsplit=1)[0])
-        repo = str(repo_data.get("repo") or repo_key.split("/", maxsplit=1)[-1])
+        key_parts = repo_key.split("/", maxsplit=2)
+        if len(key_parts) != 3:
+            raise ValueError(f"Invalid gtr metadata repo key (expected provider/owner/repo): {repo_key}")
+        provider = str(repo_data.get("provider") or key_parts[0])
+        owner = str(repo_data.get("owner") or key_parts[1])
+        repo = str(repo_data.get("repo") or key_parts[2])
         installs = repo_data.get("installs", [])
         if not isinstance(installs, list):
             raise ValueError(f"Invalid gtr metadata installs for: {repo_key}")
@@ -137,6 +168,7 @@ def installed_records(data: dict[str, Any]) -> list[InstallRecord]:
                 records.append(
                     InstallRecord(
                         repo_key=repo_key,
+                        provider=provider,
                         owner=owner,
                         repo=repo,
                         data=install_record,
@@ -146,21 +178,25 @@ def installed_records(data: dict[str, Any]) -> list[InstallRecord]:
 
 
 def resolve_repo_key(data: dict[str, Any], name: str) -> str:
+    """Return the ``provider/owner/repo`` key that ``name`` identifies.
+
+    ``name`` is a full ``provider/owner/repo`` key, an ``owner/repo`` suffix, or a
+    repository name; the short forms must identify a single repository.
+
+    :raises ValueError: when nothing matches or several repositories match.
+    """
     repos = data.get("repos", {})
     if not isinstance(repos, dict):
         raise ValueError("Invalid gtr metadata repos")
-    if "/" in name:
-        if name not in repos:
-            raise ValueError(f"No installed repo matches: {name}")
+    if name in repos:
         return name
-
-    matches = [
-        repo_key
-        for repo_key, repo_data in repos.items()
-        if isinstance(repo_key, str)
-        and isinstance(repo_data, dict)
-        and str(repo_data.get("repo") or repo_key.split("/", maxsplit=1)[-1]) == name
-    ]
+    keys = [repo_key for repo_key, repo_data in repos.items() if isinstance(repo_key, str) and isinstance(repo_data, dict)]
+    if name.count("/") >= 2:
+        matches: list[str] = []
+    elif "/" in name:
+        matches = [repo_key for repo_key in keys if repo_key.split("/", maxsplit=1)[-1] == name]
+    else:
+        matches = [repo_key for repo_key in keys if repo_key.rsplit("/", maxsplit=1)[-1] == name]
     if not matches:
         raise ValueError(f"No installed repo matches: {name}")
     if len(matches) > 1:
@@ -201,6 +237,7 @@ def _install_metadata_model(metadata: InstallMetadata) -> dict[str, Any]:
     return {
         "id": metadata.id,
         "status": metadata.status,
+        "provider": metadata.provider,
         "owner": metadata.owner,
         "repo": metadata.repo,
         "tag": metadata.tag,
