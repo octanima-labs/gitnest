@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from contextlib import contextmanager
 import os
 import shlex
 import sys
@@ -218,6 +219,30 @@ def test_install_zip_accepts_download_info_and_can_keep_source(monkeypatch, tmp_
     assert (destination / "bin" / "run").read_bytes() == b"run"
 
 
+@pytest.mark.parametrize("filename", ["tool.tar.gz", "tool.zip"])
+def test_archive_extraction_reports_progress(monkeypatch, tmp_path, filename) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, filename)
+    files = {"tool/bin/run": b"r" * (utils.EXTRACT_CHUNK_SIZE + 5), "tool/README.md": b"docs"}
+    (_tar_archive if filename.endswith(".tar.gz") else _zip_archive)(archive_path, files)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    recorded: list[tuple[str, int, int]] = []
+
+    @contextmanager
+    def progress(description, total):
+        received = [0]
+        yield lambda count: received.__setitem__(0, received[0] + count)
+        recorded.append((description, total, received[0]))
+
+    monkeypatch.setattr(utils.ui, "progress_bytes", progress)
+
+    install(archive_path)
+
+    size = utils.EXTRACT_CHUNK_SIZE + 9
+    assert recorded == [(f"Extracting {filename}", size, size)]
+    assert (archive_path.parent / "bin" / "run").stat().st_size == utils.EXTRACT_CHUNK_SIZE + 5
+
+
 def test_install_records_metadata_for_successful_installs(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     home = tmp_path / "home"
@@ -296,6 +321,18 @@ def test_list_apps_collapses_tag_directory_to_one_download_item(monkeypatch, tmp
     assert tag.items[0].installed is False
     assert tag.items[0].content_counts == {"archive": 1, "directory": 1}
     assert len(tag.items) == 1
+
+
+def test_list_apps_ignores_interrupted_downloads(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    archive_path.write_bytes(b"archive")
+    archive_path.with_name("other.tar.gz.part").write_bytes(b"half")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    tag = list_apps().providers[0].owners[0].repos[0].tags[0]
+
+    assert tag.items[0].content_counts == {"archive": 1}
 
 
 def test_list_apps_overlays_installed_records(monkeypatch, tmp_path) -> None:
@@ -677,6 +714,8 @@ def test_update_trusted_archive_replaces_old_record_and_infers_links(monkeypatch
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(utils.sys, "platform", "linux")
+    # Interactive, but reused launcher names ask nothing: an empty stdin would raise EOFError.
+    monkeypatch.setattr("sys.stdin", _TTY(""))
 
     result = update(new_archive)
 
@@ -928,13 +967,79 @@ def test_install_zip_prompts_for_detected_executables(monkeypatch, tmp_path) -> 
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(utils.sys, "platform", "linux")
-    monkeypatch.setattr("sys.stdin", _TTY("2\n"))
+    monkeypatch.setattr("sys.stdin", _TTY("2\n\n"))
 
     result = install(archive_path)
 
     executable = app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "myapp"
     assert result.executable_paths == (executable,)
     assert result.link_paths == (tmp_path / "bin" / "swift-protobuf",)
+
+
+def _two_tool_zip(monkeypatch, tmp_path, answers: str) -> tuple[Path, Path]:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(archive_path, {"tool/bin/rg": b"#!/bin/sh\nexit 0\n", "tool/bin/rgx": b"#!/bin/sh\nexit 0\n"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    monkeypatch.setattr("sys.stdin", _TTY(answers))
+    return archive_path, archive_path.parent / "bin"
+
+
+def test_launcher_name_question_accepts_proposal(monkeypatch, tmp_path, capsys) -> None:
+    archive_path, _bin_path = _two_tool_zip(monkeypatch, tmp_path, "1\n\n")
+
+    result = install(archive_path)
+
+    assert result.link_paths == (tmp_path / "bin" / "swift-protobuf",)
+    assert "Launcher name for bin/rg [swift-protobuf]:" in capsys.readouterr().err
+
+
+def test_launcher_name_question_uses_typed_name_for_launcher_and_shortcut(monkeypatch, tmp_path) -> None:
+    archive_path, bin_path = _two_tool_zip(monkeypatch, tmp_path, "1\nrg\n")
+
+    result = install(archive_path)
+
+    assert result.link_paths == (tmp_path / "bin" / "rg",)
+    assert result.shortcut_paths == (_desktop_path(tmp_path, "rg"),)
+    assert os.readlink(tmp_path / "bin" / "rg") == str(bin_path / "rg")
+
+
+def test_launcher_name_question_proposes_names_per_executable(monkeypatch, tmp_path, capsys) -> None:
+    archive_path, _bin_path = _two_tool_zip(monkeypatch, tmp_path, "1 2\n\n\n")
+
+    result = install(archive_path)
+
+    err = capsys.readouterr().err
+    assert "[swift-protobuf-rg]" in err
+    assert "[swift-protobuf-rgx]" in err
+    assert result.link_paths == (tmp_path / "bin" / "swift-protobuf-rg", tmp_path / "bin" / "swift-protobuf-rgx")
+
+
+def test_launcher_name_question_asks_again_for_unusable_names(monkeypatch, tmp_path, capsys) -> None:
+    archive_path, _bin_path = _two_tool_zip(monkeypatch, tmp_path, "1 2\na/b\ntaken\nrg\nrg\nrgx\n")
+    taken = tmp_path / "bin" / "taken"
+    taken.parent.mkdir(parents=True)
+    taken.write_text("another tool")
+
+    result = install(archive_path)
+
+    err = " ".join(capsys.readouterr().err.split())
+    assert "'a/b' is not a valid launcher name" in err
+    assert f"Launcher name taken is taken: {taken} already exists." in err
+    assert "Launcher name rg is already chosen for another executable." in err
+    assert result.link_paths == (tmp_path / "bin" / "rg", tmp_path / "bin" / "rgx")
+    assert taken.read_text() == "another tool"
+
+
+def test_explicit_links_ask_no_question(monkeypatch, tmp_path, capsys) -> None:
+    archive_path, _bin_path = _two_tool_zip(monkeypatch, tmp_path, "")
+
+    result = install(archive_path, links=(("tool", "bin/rg"),))
+
+    assert result.link_paths == (tmp_path / "bin" / "tool",)
+    assert "Launcher name" not in capsys.readouterr().err
 
 
 def test_install_zip_skips_shortcut_when_noninteractive(monkeypatch, tmp_path) -> None:
@@ -1752,6 +1857,31 @@ def test_install_pipx_wheel_passes_suffix_and_records_app_name(monkeypatch, tmp_
     assert not path.exists()
 
 
+def test_install_pipx_runs_inside_a_spinner(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool-1.0.0-py3-none-any.whl")
+    path.write_bytes(b"wheel")
+    events: list[str] = []
+
+    @contextmanager
+    def spinner(description):
+        events.append(f"start {description}")
+        yield
+        events.append("stop")
+
+    def popen(command: list[str], **kwargs: object) -> _OutputProcess:
+        events.append("pipx")
+        return _OutputProcess(pid=1, exit_code=0, stdout="installed package tool 1.0.0\n")
+
+    monkeypatch.setattr(utils.ui, "spinner", spinner)
+    monkeypatch.setattr(utils.subprocess, "Popen", popen)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    install(path, pipx=True)
+
+    assert events == [f"start Running pipx install {path.name}", "pipx", "stop"]
+
+
 def test_install_pipx_archive_keep_source_extracts_and_installs_directory(
     monkeypatch,
     tmp_path,
@@ -1850,7 +1980,7 @@ def test_archive_extraction_keeps_executable_bits(monkeypatch, tmp_path, kind) -
     (_tar_archive if kind == "tar" else _zip_archive)(archive_path, files, modes)
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
     monkeypatch.setattr(utils.sys, "platform", "linux")
-    monkeypatch.setattr("sys.stdin", _TTY("1\n"))
+    monkeypatch.setattr("sys.stdin", _TTY("1\n\n"))
 
     result = install(archive_path)
 

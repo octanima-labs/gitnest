@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,6 +10,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 import requests
 
+from . import ui
 from .config import CONF
 from .config import app_dir as config_app_dir
 from .platforms import (
@@ -26,6 +29,8 @@ from .platforms import (
 )
 from .preferences import load_preferences
 from .sessions import get_provider_session
+
+log = logging.getLogger(__name__)
 
 GITHUB = "github"
 GITLAB = "gitlab"
@@ -46,6 +51,9 @@ RELEASE_PRERELEASE = "prerelease"
 RELEASE_STABLE = "stable"
 DOWNLOAD_SOURCE_ASSET = "asset"
 DOWNLOAD_SOURCE_ARCHIVE = "archive"
+DOWNLOAD_CHUNK_SIZE = 1024 * 1024
+PARTIAL_SUFFIX = ".part"
+"""Suffix of a download in progress; the file is renamed to its final name once complete."""
 ARCHIVE_EXTENSIONS = {".zip", ".tar.gz", ".tgz"}
 COMPOUND_EXTENSIONS = COMPOUND_ASSET_EXTENSIONS
 RESERVED_CONFIG_KEYS = {"APP_DIR", "BIN_DIR", "assets", GITHUB, GITLAB, GITEA, DIRECT}
@@ -661,7 +669,9 @@ class Github(Remote):
 
     def _get(self, url: str, **kwargs: Any) -> requests.Response:
         timeout = kwargs.pop("timeout", 10)
-        response = self._configure_session().get(url, timeout=timeout, **kwargs)
+        log.debug("GET %s", url)
+        with ui.spinner(f"Querying {urlsplit(url).netloc}"):
+            response = self._configure_session().get(url, timeout=timeout, **kwargs)
         response.raise_for_status()
         return response
 
@@ -772,9 +782,12 @@ class Github(Remote):
                 )
             reused = True
         else:
-            response = self._get(source_url)
             destination.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(response.content)
+            self._stream_to(source_url, path, size=asset.size if asset is not None else None)
+        if reused:
+            log.log(ui.SUCCESS, "Reusing downloaded %s at %s", filename, path)
+        else:
+            log.log(ui.SUCCESS, "Downloaded %s to %s", filename, path)
         return DownloadInfo(
             path=path,
             source_url=source_url,
@@ -787,6 +800,29 @@ class Github(Remote):
             reused=reused,
             selection=selection,
         )
+
+    def _stream_to(self, url: str, path: Path, *, size: int | None) -> None:
+        """Download ``url`` to ``path`` with a progress bar; ``path`` appears only once complete.
+
+        Chunks go to ``path.part``, which replaces ``path`` at the end and is removed on any
+        failure or interruption.
+        """
+        partial = path.with_name(f"{path.name}{PARTIAL_SUFFIX}")
+        log.debug("GET %s", url)
+        try:
+            with self._configure_session().get(url, timeout=10, stream=True) as response:
+                response.raise_for_status()
+                length = response.headers.get("Content-Length")
+                total = int(length) if length and length.isdigit() else size or None
+                with partial.open("wb") as file, ui.progress_bytes(path.name, total) as advance:
+                    for chunk in response.iter_content(DOWNLOAD_CHUNK_SIZE):
+                        file.write(chunk)
+                        advance(len(chunk))
+            os.replace(partial, path)
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
+        log.debug("Wrote %s", path)
 
     def track_commit(self, *commit_ids: str) -> list[CommitInfo]:
         if not commit_ids:
@@ -972,6 +1008,10 @@ class Github(Remote):
             asset = resolution.asset
         elif resolution.selection is not None:
             asset = pick_asset(resolution.selection, choose=choose)
+            inputs = resolution.inputs
+            if inputs.os and inputs.arch:
+                target = Platform(os=inputs.os, arch=inputs.arch, libc=inputs.libc)
+                log.info("Selected %s for %s", asset.name, target)
         else:
             raise RuntimeError("Asset resolution produced no outcome")
         return self._download_to_app_dir(

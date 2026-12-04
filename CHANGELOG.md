@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING** Status messages (selected asset, download, install, update, uninstall, PATH and config results, handoff commands, errors) and interactive questions moved from stdout to stderr. stdout now carries only data: `track`, `tag`, `release`, `list`, `--dry-run` reports, and `--yaml` documents. Scripts that read human messages from stdout must read stderr or use `--yaml`.
+- Messages are styled by level and reported when each step happens, so the download is reported before the launcher question. Errors start with `[!]` instead of `gtr: error:`.
+- Downloads stream to a `.part` file that is renamed once complete; a failed or interrupted download leaves no file to be reused by mistake.
+
+### Added
+
+- Progress bars for downloads and archive extraction, and spinners for GitHub queries, pipx, and app removal, shown when stderr is a terminal.
+- `-q/--quiet` and `-v/--verbose` on every command.
+- Interactive launcher naming: without `--link`, gtr asks each launcher name, proposing the repository name; taken or invalid names are asked again.
+- Install and update output lists the created launchers with their targets, the shortcuts, and every result note.
+
 ## [0.1.0] - 2026-12-04
 
 First release. Entries describe what gtr does in this version.

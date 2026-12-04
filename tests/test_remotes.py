@@ -1,3 +1,6 @@
+import logging
+from contextlib import contextmanager
+
 import pytest
 import requests
 import responses
@@ -1174,3 +1177,118 @@ def test_pattern_cannot_name_an_exact_file_or_source_archive(monkeypatch) -> Non
         github.resolve_asset("v1", filename="tool.zip", pattern="*.zip")
     with pytest.raises(ValueError, match="pattern"):
         github.resolve_asset("v1", ".zip", source_archive=True, pattern="*.zip")
+
+
+ARCHIVE_URL = "https://github.com/apple/swift-protobuf/archive/refs/tags/v1.0.0.zip"
+
+
+def _archive_release() -> None:
+    payload = _release_payload()
+    payload["assets"] = []
+    responses.get(
+        "https://api.github.com/repos/apple/swift-protobuf/releases/tags/v1.0.0",
+        json=payload,
+        status=200,
+    )
+
+
+def _archive_path(tmp_path):
+    return tmp_path / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "v1.0.0.zip"
+
+
+def _broken_stream(error: BaseException):
+    original = requests.Response.iter_content
+
+    def iter_content(self, chunk_size=1, decode_unicode=False):
+        if self.url != ARCHIVE_URL:
+            yield from original(self, chunk_size, decode_unicode)
+            return
+        yield b"first-half"
+        raise error
+
+    return iter_content
+
+
+@responses.activate
+def test_download_streams_large_content_with_progress(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _archive_release()
+    body = bytes(range(256)) * (3 * remotes.DOWNLOAD_CHUNK_SIZE // 256 + 7)
+    responses.get(ARCHIVE_URL, body=body, status=200, auto_calculate_content_length=True)
+    recorded: list[tuple[str, int | None, int]] = []
+
+    @contextmanager
+    def progress(description, total):
+        received = [0]
+        yield lambda count: received.__setitem__(0, received[0] + count)
+        recorded.append((description, total, received[0]))
+
+    monkeypatch.setattr(remotes.ui, "progress_bytes", progress)
+
+    result = Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", ".zip")
+
+    assert result.path.read_bytes() == body
+    assert recorded == [("v1.0.0.zip", len(body), len(body))]
+    assert list(result.path.parent.iterdir()) == [result.path]
+
+
+@pytest.mark.parametrize("error", [requests.ConnectionError("dropped"), KeyboardInterrupt()])
+@responses.activate
+def test_interrupted_download_leaves_no_file(monkeypatch, tmp_path, error) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _archive_release()
+    responses.get(ARCHIVE_URL, body=b"archive-data", status=200)
+    monkeypatch.setattr(requests.Response, "iter_content", _broken_stream(error))
+
+    with pytest.raises(type(error)):
+        Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", ".zip")
+
+    assert list(_archive_path(tmp_path).parent.iterdir()) == []
+
+
+@responses.activate
+def test_rerun_after_interrupted_download_downloads_again(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _archive_release()
+    responses.get(ARCHIVE_URL, body=b"archive-data", status=200)
+    github = Github(owner="apple", repo="swift-protobuf")
+    with monkeypatch.context() as patch:
+        patch.setattr(requests.Response, "iter_content", _broken_stream(requests.ConnectionError("dropped")))
+        with pytest.raises(requests.ConnectionError):
+            github.download_asset("v1.0.0", ".zip", reuse=True)
+
+    result = github.download_asset("v1.0.0", ".zip", reuse=True)
+
+    assert result.reused is False
+    assert result.path.read_bytes() == b"archive-data"
+
+
+@responses.activate
+def test_download_overwrites_stale_partial_file(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _archive_release()
+    responses.get(ARCHIVE_URL, body=b"archive-data", status=200)
+    stale = _archive_path(tmp_path).with_name("v1.0.0.zip.part")
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"stale-and-longer-than-the-archive")
+
+    result = Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", ".zip")
+
+    assert result.path.read_bytes() == b"archive-data"
+    assert not stale.exists()
+
+
+@responses.activate
+def test_download_logs_selection_and_result(monkeypatch, tmp_path, caplog) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    responses.get(LATEST_URL, json=_multi_platform_payload(), status=200)
+    responses.get("https://example.test/tool-x86_64-unknown-linux-gnu.tar.gz", body=b"data", status=200)
+    caplog.set_level(logging.DEBUG, logger="gtr")
+
+    result = Github(owner="apple", repo="swift-protobuf").download_asset()
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert f"GET {LATEST_URL}" in messages
+    assert "Selected tool-x86_64-unknown-linux-gnu.tar.gz for linux/x86_64 (gnu)" in messages
+    assert f"Downloaded tool-x86_64-unknown-linux-gnu.tar.gz to {result.path}" in messages
+    assert messages.index(f"GET {LATEST_URL}") < messages.index(f"Downloaded tool-x86_64-unknown-linux-gnu.tar.gz to {result.path}")

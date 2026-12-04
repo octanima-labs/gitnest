@@ -1,3 +1,5 @@
+import logging
+
 from .config import CONF
 from .platforms import Platform, SelectionInputs, detect_platform
 from .remotes import (
@@ -34,6 +36,9 @@ from .utils import (
     uninstall,
     update,
 )
+
+# Library callers see no gtr messages unless they configure logging; the CLI configures it in gtr.ui.
+logging.getLogger(__name__).addHandler(logging.NullHandler())
 
 __all__ = [
     "AssetInfo",

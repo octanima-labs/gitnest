@@ -45,6 +45,10 @@ list_apps()
 ensure_path()
 ```
 
+Library calls print nothing and show no progress. gtr reports its steps through
+the standard `logging` module under the `gtr` logger (a `NullHandler` keeps it
+silent by default); configure logging to see them.
+
 ### CLI usage
 
 Start with help, then explore a command:
@@ -122,16 +126,39 @@ gtr list --installed --yaml
 `--yaml` also works before the top-level command (`gtr --yaml list`).
 `track --output PATH` writes CSV **and** prints results; an existing CSV is overwritten.
 
+### Output, progress, and verbosity
+
+stdout carries data only: `track`, `tag`, `release`, and `list` results, the
+`--dry-run` report, and every `--yaml` document. Everything else goes to stderr:
+status messages (selected asset, download, install result, created launchers
+and shortcuts, notes), warnings such as the `.deb`/`.rpm` handoff command,
+errors, and interactive questions. Messages appear when each step happens, with
+a level prefix: `[*]` information, `[+]` success, `[-]` warning, `[!]` error.
+So `gtr install --yaml -D ... > result.yaml` stays a valid YAML document even
+when gtr asks which executables get launchers.
+
+When stderr is a terminal, gtr shows a progress bar with size, speed, and
+remaining time while downloading and extracting, and a spinner while it queries
+GitHub, runs pipx, or removes an app directory. Redirected stderr gets the
+messages without progress indicators, one line per message.
+
+`-q/--quiet` shows only warnings, errors, and questions, without progress
+indicators; `-v/--verbose` adds debug detail such as requested URLs and written
+or removed files. Both work before or after the command name
+(`gtr -q install ...` or `gtr install -q ...`) and cannot be combined.
+
 ### Errors and exit codes
 
 `gtr track --url` requires a commit URL such as
 `https://github.com/OWNER/REPO/commit/SHA`, not the repository homepage.
 Alternatively, pass a commit ID with `gtr track --owner OWNER --repo REPO SHA`.
 
-Command failures print `gtr: error: ...` to stderr without a Python traceback,
-including when `--yaml` is used. Exit codes are `0` for success/help, `1` for
-command failures, `2` for argument-parser errors, and `130` for Ctrl-C.
-Library calls still raise their original exceptions.
+Command failures print `[!] ...` to stderr without a Python traceback (shown
+with `--verbose`), followed by hints such as the kept download and the retry
+command, including when `--yaml` is used. Exit codes are `0` for success/help,
+`1` for command failures, `2` for argument-parser errors, and `130` for Ctrl-C.
+An interrupted or failed download leaves no partial file behind, so the next
+run downloads it again. Library calls still raise their original exceptions.
 
 ### Downloads and installation
 
@@ -257,7 +284,7 @@ gtr uninstall tool
 
 Every install record has an optional `origin` saying where the file came from. Pass `--origin TEXT` (a URL, or a short description such as `sourceforge` or `USB stick from vendor`) to any local install, including `--untrusted`, `--update`, and `--confirm`. `install -D` records the downloaded asset or source archive URL itself and rejects `--origin`; for `.deb`/`.rpm` handoffs, the printed `--confirm` command carries that URL as `--origin`. Updates record only the origin of the new version; the old one is never carried over. `gtr list --installed` shows `from=HOST` for URL origins and the text otherwise; `--yaml` shows the full value. The origin is informational: gtr never fetches it. Records written before this field existed show no origin.
 
-Link creation creates command launchers (symlinks, or `NAME.cmd` wrappers on Windows) in the launcher directory and user-menu shortcuts for the current platform. The launcher directory is `BIN_DIR` from the configuration when set, else `$XDG_BIN_HOME`, else `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), the same directory pipx and uv use. Use repeatable `--link NAME:PATH` to create exact links and skip auto-detection. If no link option is provided, executable candidates are auto-detected and selected interactively when stdin is a TTY; use `--no-links` to skip link creation entirely.
+Link creation creates command launchers (symlinks, or `NAME.cmd` wrappers on Windows) in the launcher directory and user-menu shortcuts for the current platform. The launcher directory is `BIN_DIR` from the configuration when set, else `$XDG_BIN_HOME`, else `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), the same directory pipx and uv use. Use repeatable `--link NAME:PATH` to create exact links and skip auto-detection. If no link option is provided and stdin is a TTY, gtr lists the detected executables, asks which ones get launchers, and then asks each launcher name, proposing the repository name (or `REPO-STEM` when several are selected); Enter accepts the proposal, and an invalid, repeated, or taken name is asked again. Each launcher gets a user-menu shortcut of the same name, and the install output lists both. Non-interactive installs create no links; use `--no-links` to skip link creation entirely. Updates reuse the old launcher names without asking.
 
 Because the launcher directory is shared, gtr never overwrites a file there. All launcher and shortcut names are checked before any is created; if one is taken (including by a broken link), the install fails naming the file, creates no launchers, keeps the source, and removes the files it extracted, so you can retry with another `--link NAME:PATH` or `--no-links`.
 

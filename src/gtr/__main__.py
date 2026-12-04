@@ -15,6 +15,7 @@ from rich.console import Console, Group
 from rich.markup import escape
 from rich.panel import Panel
 
+from . import ui
 from .config import CONF
 from .platforms import SELECTION_HINT, Platform, resolve_platform
 from .remotes import (
@@ -47,6 +48,8 @@ from .utils import (
     uninstall,
 )
 
+log = ui.cli_logger()
+
 
 @dataclass(frozen=True)
 class ConfigEditInfo:
@@ -66,7 +69,7 @@ def _model(value: Any) -> Any:
 
 
 def _print_yaml(value: Any) -> None:
-    print(yaml.safe_dump(_model(value), sort_keys=False).rstrip())
+    ui.out(yaml.safe_dump(_model(value), sort_keys=False).rstrip())
 
 
 def _print_commits(commits: Sequence[CommitInfo], *, yaml_output: bool) -> None:
@@ -74,7 +77,7 @@ def _print_commits(commits: Sequence[CommitInfo], *, yaml_output: bool) -> None:
         _print_yaml(commits)
         return
     for commit in commits:
-        print(commit)
+        ui.out(str(commit))
 
 
 def _print_tags(tags: Sequence[TagInfo], *, yaml_output: bool) -> None:
@@ -82,7 +85,7 @@ def _print_tags(tags: Sequence[TagInfo], *, yaml_output: bool) -> None:
         _print_yaml(tags)
         return
     for tag in tags:
-        print(f"{tag.name} {tag.sha}")
+        ui.out(f"{tag.name} {tag.sha}")
 
 
 def _print_releases(releases: Sequence[ReleaseInfo], *, yaml_output: bool) -> None:
@@ -90,22 +93,13 @@ def _print_releases(releases: Sequence[ReleaseInfo], *, yaml_output: bool) -> No
         _print_yaml(releases)
         return
     for release in releases:
-        print(f"{release.tag_name} {release.classification} {release.name or ''}".rstrip())
-
-
-def _print_selected(download: DownloadInfo) -> None:
-    selection = download.selection
-    if download.asset is not None and selection is not None and selection.os and selection.arch:
-        target = Platform(os=selection.os, arch=selection.arch, libc=selection.libc)
-        print(f"Selected {download.filename} for {target}")
+        ui.out(f"{release.tag_name} {release.classification} {release.name or ''}".rstrip())
 
 
 def _print_download(download: DownloadInfo, *, yaml_output: bool) -> None:
+    # The selection and the download are reported by the library when they happen.
     if yaml_output:
         _print_yaml(download)
-        return
-    _print_selected(download)
-    print(f"Downloaded {download.filename} to {download.path}")
 
 
 def _download_summary(download: DownloadInfo) -> dict[str, Any]:
@@ -128,31 +122,31 @@ def _print_resolution(resolution: AssetResolution, *, yaml_output: bool) -> None
         return
     platform = report["platform"]
     target = f" for {Platform(**platform)}" if platform is not None else ""
-    print(f"Release {report['release']}{target}")
+    ui.out(f"Release {report['release']}{target}")
     if report["pattern"]:
-        print(f"Pattern: {report['pattern']}")
+        ui.out(f"Pattern: {report['pattern']}")
     for item in report["assets"]:
         reason = f" ({item['reason']})" if item["reason"] else ""
-        print(f"  {item['status']:<9}  {item['name']}{reason}")
+        ui.out(f"  {item['status']:<9}  {item['name']}{reason}")
     if report["preference"]:
-        print(f"Decided by preference: {report['preference']}")
+        ui.out(f"Decided by preference: {report['preference']}")
     if report["variant"]:
-        print(f"Tie broken by variant: {report['variant']}")
+        ui.out(f"Tie broken by variant: {report['variant']}")
     if report["ignored_preferences"] and platform is not None:
-        print(f"Ignored on {platform['os']}: {', '.join(report['ignored_preferences'])}")
+        ui.out(f"Ignored on {platform['os']}: {', '.join(report['ignored_preferences'])}")
     for note in report["preference_notes"]:
-        print(f"Preference {note}")
+        ui.out(f"Preference {note}")
     result = report["result"]
     if result == "selected":
-        print(f"Result: selected {report['selected']}")
+        ui.out(f"Result: selected {report['selected']}")
     elif result == "exact":
-        print(f"Result: exact asset {report['selected']}")
+        ui.out(f"Result: exact asset {report['selected']}")
     elif result == "source_archive":
-        print(f"Result: source archive {report['source_url']}")
+        ui.out(f"Result: source archive {report['source_url']}")
     elif result == "ambiguous":
-        print(f"Result: ambiguous between {', '.join(report['candidates'])}. {SELECTION_HINT}")
+        ui.out(f"Result: ambiguous between {', '.join(report['candidates'])}. {SELECTION_HINT}")
     else:
-        print(f"Result: no matching asset. {SELECTION_HINT}")
+        ui.out(f"Result: no matching asset. {SELECTION_HINT}")
 
 
 def _print_download_install(info: DownloadInstallInfo, *, yaml_output: bool) -> None:
@@ -166,14 +160,9 @@ def _print_download_install(info: DownloadInstallInfo, *, yaml_output: bool) -> 
             payload["install"] = info.install
         _print_yaml(payload)
         return
-    download = info.download
-    _print_selected(download)
-    if download.reused:
-        print(f"Reusing downloaded {download.filename} at {download.path}")
-    else:
-        print(f"Downloaded {download.filename} to {download.path}")
+    # The selection and the download are reported by the library when they happen.
     if info.handoff is not None:
-        print(f"gtr does not install system packages. Run:\n  {info.handoff.command}")
+        log.warning("gtr does not install system packages. Run:\n  %s", info.handoff.command)
     elif info.update is not None:
         _print_update(info.update, yaml_output=False)
     elif info.install is not None:
@@ -181,10 +170,7 @@ def _print_download_install(info: DownloadInstallInfo, *, yaml_output: bool) -> 
 
 
 def _prompt_asset(candidates: Sequence[AssetInfo]) -> AssetInfo:
-    print("Several release assets fit. Select one:")
-    for index, candidate in enumerate(candidates, 1):
-        print(f"{index}. {candidate.name}")
-    selection = input("Selection: ").strip()
+    selection = ui.choose("Several release assets fit. Select one:", [candidate.name for candidate in candidates])
     try:
         selected = int(selection)
     except ValueError as exc:
@@ -238,27 +224,53 @@ def _selection_options(args: Namespace, *, include_dry_run: bool = False) -> lis
     return [name for name, value in options if value]
 
 
+def _log_notes(notes: Sequence[str]) -> None:
+    for note in notes:
+        log.info("%s", note)
+
+
+def _log_install_details(info: InstallInfo) -> None:
+    """Report the launchers and shortcuts an install created, then its notes."""
+    if len(info.link_paths) == len(info.executable_paths):
+        for link, executable in zip(info.link_paths, info.executable_paths, strict=True):
+            log.info("Launcher %s -> %s", link, executable)
+    else:
+        for link in info.link_paths:
+            log.info("Launcher %s", link)
+    for shortcut in info.shortcut_paths:
+        log.info("Shortcut %s", shortcut)
+    if info.source_removed:
+        log.debug("Removed source %s", info.source_path)
+    if info.exit_code is not None:
+        log.debug("Process %s exited with code %s", info.process_id, info.exit_code)
+    _log_notes(info.notes)
+
+
 def _print_install(info: InstallInfo, *, yaml_output: bool) -> None:
     if yaml_output:
         _print_yaml(info)
         return
-    process = ""
-    if info.exit_code is not None:
-        process = f" exit_code={info.exit_code}"
-    print(
-        f"Installed {info.source_path.name} as {info.kind} into {info.destination} "
-        f"source_removed={info.source_removed}{process}"
-    )
+    log.log(ui.SUCCESS, "Installed %s as %s into %s", info.source_path.name, info.kind, info.destination)
+    _log_install_details(info)
 
 
 def _print_update(info: UpdateInfo, *, yaml_output: bool) -> None:
     if yaml_output:
         _print_yaml(info)
         return
-    print(
-        f"Updated {info.provider}/{info.owner}/{info.repo} {info.old_tag} -> {info.new_tag} "
-        f"old_id={info.old_install_id} new_kind={info.install.kind}"
+    log.log(
+        ui.SUCCESS,
+        "Updated %s/%s/%s %s -> %s as %s into %s",
+        info.provider,
+        info.owner,
+        info.repo,
+        info.old_tag,
+        info.new_tag,
+        info.install.kind,
+        info.install.destination,
     )
+    _log_install_details(info.install)
+    _log_notes((*info.uninstall.notes, *info.notes))
 
 
 def _print_uninstall(info: UninstallInfo, *, yaml_output: bool) -> None:
@@ -266,13 +278,22 @@ def _print_uninstall(info: UninstallInfo, *, yaml_output: bool) -> None:
         _print_yaml(info)
         return
     if info.handoff_command is not None:
-        print(f"gtr does not remove system packages. Run:\n  {info.handoff_command}")
+        log.warning("gtr does not remove system packages. Run:\n  %s", info.handoff_command)
         return
-    pipx = f" pipx_exit_code={info.pipx_exit_code}" if info.pipx_exit_code is not None else ""
-    print(
-        f"Uninstalled {info.provider}/{info.owner}/{info.repo} {info.tag} id={info.install_id} "
-        f"removed_paths={len(info.removed_paths)} kept_paths={len(info.kept_paths)}{pipx}"
+    log.log(
+        ui.SUCCESS,
+        "Uninstalled %s/%s/%s %s (id %s)",
+        info.provider,
+        info.owner,
+        info.repo,
+        info.tag,
+        info.install_id,
     )
+    for path in info.removed_paths:
+        log.debug("Removed %s", path)
+    if info.pipx_exit_code is not None:
+        log.debug("pipx uninstall exited with code %s", info.pipx_exit_code)
+    _log_notes(info.notes)
 
 
 def _origin_label(origin: str) -> str:
@@ -328,9 +349,10 @@ def _print_ensure_path(info: EnsurePathInfo, *, yaml_output: bool) -> None:
         return
     if info.changed:
         target = info.modified_path or info.registry_key or info.method
-        print(f"Added {info.target_path} to PATH via {target}")
-    else:
-        print(f"PATH already includes {info.target_path} via {info.method}")
+        log.log(ui.SUCCESS, "Added %s to PATH via %s", info.target_path, target)
+    elif not info.notes:
+        log.info("PATH already includes %s via %s", info.target_path, info.method)
+    _log_notes(info.notes)
 
 
 def _print_config_edit(info: ConfigEditInfo, *, yaml_output: bool) -> None:
@@ -338,9 +360,9 @@ def _print_config_edit(info: ConfigEditInfo, *, yaml_output: bool) -> None:
         _print_yaml(info)
         return
     if info.path is None:
-        print("Configuration editor closed")
+        log.info("Configuration editor closed")
     else:
-        print(f"Configuration editor closed: {info.path}")
+        log.info("Configuration editor closed: %s", info.path)
 
 
 def _write_commit_csv(path: Path, commits: Sequence[CommitInfo]) -> None:
@@ -582,10 +604,15 @@ def _install_confirm(args: Namespace) -> None:
     if args.yaml:
         _print_yaml(info)
         return
-    print(
-        f"Confirmed {info.package_manager} package {info.package_name} {info.package_version} "
-        f"into {info.destination} source_removed={info.source_removed}"
+    log.log(
+        ui.SUCCESS,
+        "Confirmed %s package %s %s into %s",
+        info.package_manager,
+        info.package_name,
+        info.package_version,
+        info.destination,
     )
+    _log_notes(info.notes)
 
 
 def _install(args: Namespace) -> None:
@@ -725,7 +752,13 @@ def _add_selection_args(parser: ArgumentParser, *, scope: str) -> None:
 def _parser() -> ArgumentParser:
     parser = ArgumentParser(
         prog="gtr",
-        description="Track GitHub commits, inspect releases, and download and manage app assets.",
+        description=(
+            "Track GitHub commits, inspect releases, and download and manage app assets.\n\n"
+            "Data (tag, release, track, list, --dry-run reports, and every --yaml document)\n"
+            "goes to stdout. Status messages, progress bars, spinners, questions, warnings,\n"
+            "and errors go to stderr; progress appears only when stderr is a terminal.\n"
+            "-q/--quiet and -v/--verbose work before or after the command name."
+        ),
         formatter_class=RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
@@ -740,6 +773,7 @@ def _parser() -> ArgumentParser:
         ),
     )
     parser.add_argument("--yaml", action="store_true", help="print structured YAML output")
+    _add_verbosity_args(parser, default=False)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     track = subparsers.add_parser(
@@ -898,8 +932,11 @@ def _parser() -> ArgumentParser:
             "install's selection options and pattern unless new ones are given, and keeps the\n"
             "installed asset kind (e.g. AppImage) over configured preferences unless --ext or\n"
             "a selector sets the kind. Quote patterns so the shell passes them unchanged.\n\n"
-            "Without link flags, new installs prompt for executables only on interactive stdin;\n"
-            "non-interactive installs skip links. Explicit links also create user-menu shortcuts.\n"
+            "Without link flags, new installs ask (on interactive stdin only) which executables\n"
+            "get launchers, then each launcher name; Enter accepts the proposed name (the\n"
+            "repository name, or REPO-STEM for several). Taken or invalid names are asked\n"
+            "again. Non-interactive installs skip links. Every launcher also gets a user-menu\n"
+            "shortcut of the same name; the result lists both.\n"
             "Launchers go to the launcher directory (see gtr ensurepath --help). If a launcher\n"
             "name is taken, the install fails before creating any launcher: pick another\n"
             "name with --link NAME:PATH or use --no-links.\n"
@@ -1031,11 +1068,33 @@ def _parser() -> ArgumentParser:
     return parser
 
 
+def _add_verbosity_args(parser: ArgumentParser, *, default: Any) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        default=default,
+        help="show only warnings, errors, and questions on stderr; no progress indicators",
+    )
+    group.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=default,
+        help="also show debug detail on stderr, such as requested URLs and written or removed files",
+    )
+
+
 def _set_command_parsers(parser: ArgumentParser) -> None:
-    """Record each command's own parser so unknown arguments are reported with its usage."""
+    """Record each command's own parser so unknown arguments are reported with its usage.
+
+    Every command parser also accepts -q/--quiet and -v/--verbose, so they work after the command name.
+    """
     for action in parser._subparsers._group_actions if parser._subparsers else ():
         for command_parser in getattr(action, "choices", {}).values():
             command_parser.set_defaults(command_parser=command_parser)
+            _add_verbosity_args(command_parser, default=SUPPRESS)
             _set_command_parsers(command_parser)
 
 
@@ -1058,20 +1117,35 @@ def _error_message(error: Exception) -> str:
     return message
 
 
+def _verbosity(args: Namespace, parser: ArgumentParser) -> int:
+    """Return the ui verbosity; -q and -v may come before and after the command name, but not both."""
+    if args.quiet and args.verbose:
+        getattr(args, "command_parser", parser).error("-q/--quiet and -v/--verbose cannot be used together")
+    if args.quiet:
+        return ui.QUIET
+    return ui.VERBOSE if args.verbose else ui.NORMAL
+
+
 def main(argv: Sequence[str] | None = None) -> None:
+    """Run the gtr CLI: status on stderr, data on stdout, exit 1 on errors, 2 on usage, 130 on Ctrl-C."""
     parser = _parser()
+    ui.configure(ui.NORMAL)
     try:
         args, extras = parser.parse_known_args(argv)
         if extras:
             getattr(args, "command_parser", parser).error(f"unrecognized arguments: {' '.join(extras)}")
+        ui.configure(_verbosity(args, parser))
         args.func(args)
     except KeyboardInterrupt:
-        parser.exit(130, "gtr: interrupted\n")
-    except Exception as error:  # noqa: BLE001
+        log.error("Interrupted")
+        raise SystemExit(130) from None
+    except Exception as error:
         # The CLI owns presentation; library callers still receive the original exceptions.
         message = _error_message(error)
         notes = getattr(error, "__notes__", ())
-        parser.exit(1, "\n".join((f"gtr: error: {message}", *notes)) + "\n")
+        log.error("%s", "\n".join((message, *notes)))
+        log.debug("Traceback of the error above", exc_info=error)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
