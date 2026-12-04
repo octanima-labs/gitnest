@@ -87,7 +87,7 @@ def test_help_works_with_malformed_configuration(user_config, monkeypatch, capsy
         cli.main(["--help"])
 
     assert exc.value.code == 0
-    assert "Track GitHub commits" in capsys.readouterr().out
+    assert "Track commits, inspect releases" in capsys.readouterr().out
     assert user_config.read_text() == "github: [\n"
 
 

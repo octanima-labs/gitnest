@@ -128,7 +128,8 @@ def _print_resolution(resolution: AssetResolution, *, yaml_output: bool) -> None
         ui.out(f"Pattern: {report['pattern']}")
     for item in report["assets"]:
         reason = f" ({item['reason']})" if item["reason"] else ""
-        ui.out(f"  {item['status']:<9}  {item['name']}{reason}")
+        label = f" [{item['label']}]" if item.get("label") else ""
+        ui.out(f"  {item['status']:<9}  {item['name']}{label}{reason}")
     if report["preference"]:
         ui.out(f"Decided by preference: {report['preference']}")
     if report["variant"]:
@@ -744,7 +745,8 @@ def _parser() -> ArgumentParser:
     parser = ArgumentParser(
         prog="gtr",
         description=(
-            "Track GitHub commits, inspect releases, and download and manage app assets.\n\n"
+            "Track commits, inspect releases, and download and manage app assets from GitHub\n"
+            "and GitLab.\n\n"
             "Data (tag, release, track, list, --dry-run reports, and every --yaml document)\n"
             "goes to stdout. Status messages, progress bars, spinners, questions, warnings,\n"
             "and errors go to stderr; progress appears only when stderr is a terminal.\n"
@@ -760,7 +762,8 @@ def _parser() -> ArgumentParser:
             "Use gtr COMMAND --help for command details.\n"
             "For tag/release YAML output, place --yaml before the action:\n"
             "  gtr tag --yaml latest github/astral-sh/uv\n"
-            "Remote operations support github.com and GitHub Enterprise custom providers."
+            "Remote operations support github.com, gitlab.com, and custom GitHub Enterprise\n"
+            "and GitLab providers."
         ),
     )
     parser.add_argument("--yaml", action="store_true", help="print structured YAML output")
@@ -787,7 +790,7 @@ def _parser() -> ArgumentParser:
 
     lookup_epilog = (
         "TARGET is a release target such as github/astral-sh/uv (with /TAG for get) or a URL;\n"
-        "custom providers such as GitHub Enterprise instances work the same way.\n"
+        "custom GitHub Enterprise and GitLab providers work the same way.\n"
         "Projects in nested groups end with '-': gitlab/GROUP/SUB/REPO/-/TAG.\n"
         "Tags match exactly: v1.2.0 is not 1.2.0."
     )
@@ -881,8 +884,10 @@ def _parser() -> ArgumentParser:
             "Tags may contain '/': github/OWNER/REPO/cli/v1.2.0/.zip uses tag cli/v1.2.0.\n"
             "Projects in nested groups (gitlab, direct) end their path with '-', as in GitLab\n"
             "URLs: gitlab/GROUP/SUBGROUP/REPO/-/v1.0.0 names owner GROUP/SUBGROUP.\n"
-            "Without a matching release asset, .zip/.tar.gz extensions (not patterns) fall\n"
-            "back to the source archive. PROVIDER is github or a configured custom provider.\n"
+            "Without a matching release asset, source archive kinds (.zip, .tar.gz; on GitLab\n"
+            "also .tar and .tar.bz2) fall back to the source archive (patterns never do).\n"
+            "PROVIDER is github, gitlab, or a configured custom provider. GitLab release links\n"
+            "are selected by the file they deliver; --dry-run also shows their labels.\n"
             "direct (apps without a supported forge) has no downloads: download the file\n"
             "manually and use gtr install --untrusted --from direct/PUBLISHER/APP/VERSION PATH."
         ),
@@ -892,7 +897,7 @@ def _parser() -> ArgumentParser:
     download.add_argument(
         "target",
         metavar="TARGET",
-        help="PROVIDER/OWNER/REPO[/TAG][/SELECTOR] release target, or a GitHub URL",
+        help="PROVIDER/OWNER/REPO[/TAG][/SELECTOR] release target, or a GitHub or GitLab URL",
     )
     download.set_defaults(func=_download)
 
@@ -1072,8 +1077,9 @@ def _parser() -> ArgumentParser:
         "Configure APP_DIR (default ~/.gtr), BIN_DIR (launcher directory), github.token, and per-OS assets.<os>.preferred_extensions/"
         "preferred_variants here; malformed files can be repaired. A custom provider is a top-level entry NAME with "
         "url, provider (github, gitlab, or gitea), and optional api_url and token; provider: github is a GitHub "
-        "Enterprise instance with its API at url/api/v3. Each instance has its own token (github.token for "
-        "github.com, NAME.token for NAME), sent only to that instance's web and API hosts.",
+        "Enterprise instance with its API at url/api/v3, provider: gitlab a self-managed GitLab with its API at "
+        "url/api/v4. Each instance has its own token (github.token for "
+        "github.com, gitlab.token for gitlab.com, NAME.token for NAME), sent only to that instance's web and API hosts.",
         epilog="F2/F3 validates and saves; Ctrl-Q cancels without changes. An interactive terminal is required. "
         "Example: gtr config. --yaml reports the config path, not configuration values.",
     )

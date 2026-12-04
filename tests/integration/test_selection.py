@@ -223,7 +223,7 @@ def test_invalid_preferences_are_rejected() -> None:
         pytest.param([f"{F}/.zip", "--ext", ".zip"], "its selector already sets the asset kind", id="selector-and-ext"),
         pytest.param(["frida/frida"], "Did you mean github/frida/frida?", id="missing-provider"),
         pytest.param(["direct/frida/frida/1.0"], "gtr install --untrusted --from direct/frida/frida/TAG", id="direct"),
-        pytest.param(["gitlab/frida/frida/1.0"], "not implemented for provider", id="gitlab"),
+        pytest.param(["gitea/frida/frida/1.0"], "not implemented for provider", id="gitea"),
         pytest.param([f"{FRIDA}/does-not-exist"], "Not found on github", id="unknown-tag"),
     ],
 )

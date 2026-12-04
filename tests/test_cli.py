@@ -393,7 +393,7 @@ def test_tag_get_accepts_release_target(monkeypatch, capsys) -> None:
         (["tag", "get", "https://github.com/o/r/releases/download/v1/tool.zip"], "Lookups take no selector"),
         (["release", "get", "https://github.com/o/r/commit/abc"], "not a commit URL"),
         (["release", "list", "direct/acme/tool"], "direct apps are downloaded manually and have no forge to query"),
-        (["tag", "list", "gitlab/o/r"], "Tag lookup is not implemented for provider: gitlab"),
+        (["tag", "list", "gitea/o/r"], "Tag lookup is not implemented for provider: gitea"),
         (["release", "list", "https://gitlab.gnome.org/GNOME/gtk"], "No provider is configured for host gitlab.gnome.org"),
     ],
 )
@@ -567,7 +567,7 @@ def test_download_archive_url_downloads_source_archive(monkeypatch, tmp_path) ->
         (["--ext", ".zip", "github/apple/swift-protobuf/*musl*"], "its selector already sets the asset kind"),
         (["apple/swift-protobuf"], "Did you mean github/apple/swift-protobuf?"),
         (["github/apple/swift-protobuf/.zip/v1"], "PROVIDER/OWNER/REPO[/TAG][/SELECTOR]"),
-        (["gitlab/apple/swift-protobuf"], "Download is not implemented for provider: gitlab"),
+        (["gitea/apple/swift-protobuf"], "Download is not implemented for provider: gitea"),
     ],
 )
 def test_download_rejects_invalid_selection(argv, message, capsys) -> None:
@@ -622,7 +622,7 @@ def test_download_dry_run_yaml(monkeypatch, capsys) -> None:
     assert report["result"] == "selected"
     assert report["selected"] == "tool.tar.gz"
     assert report["platform"] == {"os": "linux", "arch": "x86_64", "libc": "gnu"}
-    assert report["assets"][1] == {"name": "tool-darwin-arm64.tar.gz", "status": "excluded", "reason": "built for macos"}
+    assert report["assets"][1] == {"name": "tool-darwin-arm64.tar.gz", "label": None, "status": "excluded", "reason": "built for macos"}
 
 
 @pytest.mark.parametrize("flag", ["--owner", "--url", "--repo"])
@@ -1987,7 +1987,7 @@ def test_install_from_nested_target_passes_the_nested_owner(monkeypatch, tmp_pat
         (["install", "direct/acme/tools/cli/-/1.0"], "gtr install --untrusted --from direct/acme/tools/cli/-/1.0 PATH"),
         (["download", "direct/acme/tools/cli/-/1.0"], "gtr install --untrusted --from direct/acme/tools/cli/-/TAG PATH"),
         (["download", "github/a/b/c/-/v1"], "Provider github does not support nested groups: a/b"),
-        (["download", "gitlab/a/b/c/-/v1"], "Download is not implemented for provider: gitlab"),
+        (["download", "gitea/a/b/c/-/v1"], "Provider gitea does not support nested groups: a/b"),
         (["install", "--untrusted", "--from", "github/a/b/c/-/v1", "x.zip"], "does not support nested groups"),
     ],
 )
@@ -2294,3 +2294,27 @@ def test_help_describes_nested_projects(command, expected, capsys) -> None:
         cli.main([*command, "--help"])
 
     assert expected in " ".join(capsys.readouterr().out.split())
+
+
+def test_dry_run_shows_gitlab_link_labels(monkeypatch, capsys) -> None:
+    from gtr.remotes import Gitlab
+
+    asset = AssetInfo(1, "gitlab-runner_x86_64.rpm", None, "https://gitlab.com/x", None, None, None, {}, "package: RPM x86_64")
+    release = ReleaseInfo(None, "v19.5.5", None, "https://gitlab.com/r", None, None, "stable", (asset,), {})
+
+    def resolve(self, *args, **kwargs) -> AssetResolution:
+        return AssetResolution(release=release, inputs=SelectionInputs(), asset=asset)
+
+    monkeypatch.setattr(Gitlab, "resolve_asset", resolve)
+
+    cli.main(["download", "--dry-run", "https://gitlab.com/gitlab-org/gitlab-runner/-/releases/v19.5.5/downloads/x.rpm"])
+
+    assert "gitlab-runner_x86_64.rpm [package: RPM x86_64]" in capsys.readouterr().out
+
+
+def test_help_mentions_gitlab(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["config", "--help"])
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert "gitlab.token for gitlab.com" in out and "url/api/v4" in out

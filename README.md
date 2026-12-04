@@ -1,7 +1,8 @@
 # GTR - Git Toolkit for Remotes
 
 A CLI and Python library to track commits, inspect releases, and download and manage app assets
-from github.com and GitHub Enterprise instances. GitLab and Gitea operations are not implemented yet.
+from github.com, gitlab.com, GitHub Enterprise, and self-managed GitLab instances.
+Gitea operations are not implemented yet.
 
 Functionalities:
 
@@ -16,7 +17,7 @@ Remotes:
 
 - [x] Github
 - [x] GitHub Enterprise (custom providers)
-- [ ] Gitlab
+- [x] Gitlab (gitlab.com and self-managed instances)
 - [ ] Gitea
 
 ## Installation
@@ -194,7 +195,7 @@ gtr download 'github/OWNER/REPO/v1.2.0/*musl*.tar.gz'   # asset-name pattern (qu
 gtr download github/OWNER/REPO/cli/v1.2.0/.zip          # tags may contain '/': tag cli/v1.2.0
 ```
 
-- `PROVIDER` is required: `github`, or the name of a custom provider in the configuration (custom providers with `provider: github` are GitHub Enterprise instances and work like `github`). `gitlab` and `gitea` targets parse but their downloads are not implemented yet. `direct` targets fail with the `gtr install --untrusted --from direct/...` command to use instead.
+- `PROVIDER` is required: `github`, or the name of a custom provider in the configuration (custom providers with `provider: github` are GitHub Enterprise instances and work like `github`; `gitlab` is gitlab.com, and custom providers with `provider: gitlab` are self-managed GitLab instances). `gitea` targets parse but their downloads are not implemented yet. `direct` targets fail with the `gtr install --untrusted --from direct/...` command to use instead.
 - Without `TAG`, the target means the latest release.
 - Projects in nested groups (GitLab subgroups, or `direct` apps grouped by publisher and product line) end their path with a `-` segment, as GitLab URLs do with `/-/`: `gitlab/GROUP/SUBGROUP/REPO/-/TAG/SELECTOR`. The last segment before `-` is the repository and the others form the owner (`GROUP/SUBGROUP`); `TAG` and `SELECTOR` follow `-` with the usual rules, and `gitlab/GROUP/SUBGROUP/REPO/-` alone means the latest release. Without `-`, the third segment is always the repository, so `gitlab/a/b/c/v1` means repository `b` with tag `c/v1`. Nested owners are accepted for `gitlab`, custom GitLab providers, and `direct`; `github` and `gitea` reject them. `-` works everywhere targets do, including `--from`, `tag`, `release`, and `track --repo`, and `github/OWNER/REPO/-/TAG` equals `github/OWNER/REPO/TAG`.
 - `SELECTOR` is the last segment when it starts with `.` (an extension, same as `--ext`) or contains `*`, `?`, or `[` (an asset-name pattern). Everything between the repository and the selector is the tag. Git tag names cannot start a path component with `.` or contain those characters, so this is never ambiguous.
@@ -202,7 +203,31 @@ gtr download github/OWNER/REPO/cli/v1.2.0/.zip          # tags may contain '/': 
 - Quote patterns, otherwise your shell may expand them (zsh fails with "no matches found").
 - A selector and `--ext` cannot be combined; `--asset-name`, `--os`, and `--arch` can.
 
-URLs are accepted by `download`, `install -D`, `tag`, `release`, and `track` (commit URLs). A URL resolves to `github` only on `github.com` (or `www.github.com`); a URL on any other host resolves to the custom provider whose `url` matches it (see [Custom providers](#custom-providers)), and otherwise fails with the configuration entry to add. GitHub and GitHub Enterprise URLs accept the canonical forms `/commit/SHA`, `/releases/tag/TAG`, `/releases/latest`, `/releases/download/TAG/FILE`, `/archive/refs/tags/TAG.ext`, and `/tree/TAG`. A release asset URL (`/releases/download/TAG/FILE`) downloads exactly that file; an archive URL downloads the source archive. Neither accepts selection options.
+URLs are accepted by `download`, `install -D`, `tag`, `release`, and `track` (commit URLs). A URL resolves to `github` or `gitlab` only on `github.com` or `gitlab.com` (with or without `www.`); a URL on any other host resolves to the custom provider whose `url` matches it (see [Custom providers](#custom-providers)), and otherwise fails with the configuration entry to add. GitHub and GitHub Enterprise URLs accept the canonical forms `/commit/SHA`, `/releases/tag/TAG`, `/releases/latest`, `/releases/download/TAG/FILE`, `/archive/refs/tags/TAG.ext`, and `/tree/TAG`. A release asset URL (`/releases/download/TAG/FILE`) downloads exactly that file; an archive URL downloads the source archive. Neither accepts selection options. GitLab URL forms are listed in [GitLab](#gitlab).
+
+#### GitLab
+
+`gitlab/GROUP/PROJECT[/TAG][/SELECTOR]` targets gitlab.com; projects in subgroups use the nested form (`gitlab/GROUP/SUBGROUP/PROJECT/-/TAG`). GitLab URLs may name nested groups before `/-/`, and gtr accepts these routes after it:
+
+- `releases` and `releases/permalink/latest`: the latest release.
+- `releases/TAG`, `tags/TAG`, and `tree/TAG`: release `TAG`.
+- `releases/TAG/downloads/FILEPATH` and `releases/permalink/latest/downloads/FILEPATH`: exactly that asset.
+- `archive/TAG/FILE`: the source archive.
+- `commit/SHA`: for `gtr track` only.
+
+```sh
+gtr install -D gitlab/gitlab-org/cli                                   # glab, latest release
+gtr download --dry-run https://gitlab.com/gitlab-org/cli/-/releases/v1.135.0
+gtr download 'gitlab/gitlab-org/gitlab-runner/v19.5.5/*x86_64.rpm'
+gtr release --yaml get gitlab/gitlab-org/cli/v1.135.0
+```
+
+- GitLab release assets are release links. gtr names each one after the file it delivers: the last part of its direct asset path, else the file name in its URL, else its label. Patterns, `--asset-name`, and platform selection use that name; the link label (for example `package: RPM x86_64`) is shown by `--dry-run` and in `release --yaml` output.
+- Links with a direct asset path, and source archives, download through the GitLab API, so private projects work with a token. Other links download from their own URL; links on other hosts (S3, project websites) never receive the token.
+- Source archives come in `.zip`, `.tar.gz`, `.tar.bz2`, and `.tar`, are saved under GitLab's name (`PROJECT-TAG.EXT`), and are the fallback for those kinds when a release has no matching asset.
+- "Latest" is the release GitLab reports as latest (newest release date). GitLab has no pre-release flag, so this may be a release candidate. Releases dated in the future are listed as `upcoming`.
+- GitLab reports no asset sizes: progress uses the server's length, and an existing download is reused without a size check.
+- Self-managed GitLab older than 15.4 lacks the latest-release API; use a target with a tag there. Private assets served only through `/-/package_files/ID/download` links need a browser session and cannot be downloaded with a token.
 
 #### Choosing the asset for your machine
 
@@ -399,10 +424,18 @@ records, so it must be a valid directory name without `.` (YAML keys with dots n
 (`https://example.com/forge`); URLs under it resolve to this provider, the longest
 matching path winning. Scheme, host, and port must match.
 
-Custom providers with `provider: github` are GitHub Enterprise instances: downloads,
-`install -D`, updates, `tag`, `release`, and `track` work like on github.com.
-GitLab and Gitea providers parse targets and URLs, but their operations are not
-implemented yet. `--untrusted --from` accepts every custom provider.
+Custom providers with `provider: github` are GitHub Enterprise instances, and custom
+providers with `provider: gitlab` are self-managed GitLab instances (API at
+`url/api/v4`): downloads, `install -D`, updates, `tag`, `release`, and `track` work like
+on github.com and gitlab.com. Gitea providers parse targets and URLs, but their
+operations are not implemented yet. `--untrusted --from` accepts every custom provider.
+
+```yaml
+gnome:
+  url: https://gitlab.gnome.org
+  provider: gitlab
+  token: null
+```
 
 A URL on a host without a provider fails with an entry to add, for example
 `gtr download https://gitlab.gnome.org/GNOME/gtk` suggests
@@ -413,7 +446,7 @@ A URL on a host without a provider fails with an entry to add, for example
 Each provider instance has its own token: `github.token` for github.com,
 `gitlab.token` for gitlab.com, `gitea.token` for gitea.com, and `NAME.token` for a
 custom provider `NAME`. gtr sends a token only to its own instance's web and API
-hosts (for github.com, `github.com` and `api.github.com`), never to other hosts or to
+hosts (for github.com, `github.com` and `api.github.com`; for gitlab.com, `gitlab.com`), never to other hosts or to
 the download hosts that release files redirect to.
 
 Release assets and source archives download through the provider API, so with a

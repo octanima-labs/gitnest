@@ -42,9 +42,17 @@ def test_custom_github_provider_queries_its_enterprise_api() -> None:
 
 
 def test_custom_provider_of_an_unimplemented_type_is_not_operable() -> None:
-    with conf({"corp": {"url": "https://git.example.org", "provider": "gitlab"}}):
+    with conf({"corp": {"url": "https://git.example.org", "provider": "gitea"}}):
         result = gtr("download", "--dry-run", "corp/team/app/v1", expect=1)
     assert "not implemented for provider: corp" in result.stderr
+
+
+def test_custom_gitlab_provider_queries_its_api() -> None:
+    with conf({"corp": {"url": "https://git.example.org/forge", "provider": "gitlab"}}):
+        result = gtr("download", "--dry-run", "corp/team/app/v1", expect=1)
+    # The instance does not exist; reaching for its API proves the provider is operable.
+    assert "git.example.org" in result.stderr
+    assert "/forge/api/v4/projects/team%2Fapp/releases/v1" in result.stderr
 
 
 def test_custom_provider_type_is_validated() -> None:

@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **BREAKING** `gtr track` takes `--repo PROVIDER/OWNER/REPO` for commit IDs instead of `--owner`/`--repo`; `--url` is gone (pass commit URLs as arguments).
 - **BREAKING** URLs resolve to `github`, `gitlab`, or `gitea` only on `github.com`, `gitlab.com`, or `gitea.com`. Other hosts need a custom provider entry; the error shows the entry to add.
 - **BREAKING** A custom provider's `provider` must be `github`, `gitlab`, or `gitea`.
+- `AssetInfo.size` and `ReleaseInfo.id` may be `None`, and `AssetInfo` has a `label`; dry-run reports include each asset's `label`.
 - `gtr uninstall NAME` matches any trailing part of `PROVIDER/OWNER/REPO` made of whole segments; owners can no longer contain `~`.
 - Tokens are sent per request and only to their instance's web and API hosts, never to download hosts.
 - Release assets and source archives download through the provider API; file names and recorded origins keep the browser URLs.
@@ -30,6 +31,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Per-instance tokens: `NAME.token` for a custom provider `NAME`.
 - Private repositories download with a token that grants access.
 - Custom provider URLs may include a path prefix.
+- GitLab: `gitlab` (gitlab.com) and custom providers with `provider: gitlab` (API at `url/api/v4` or `api_url`) support downloads, `install -D`, updates, `tag`, `release`, and `track`, with GitLab URLs (nested groups before `/-/`), release links selected by the file they deliver (labels shown in `--dry-run` and `release --yaml`), source archives in `.zip`, `.tar.gz`, `.tar.bz2`, and `.tar`, and private projects through the API with `gitlab.token` or `NAME.token`.
+- Release classification `upcoming` for GitLab releases dated in the future.
 - Nested projects in release targets: a `-` segment closes the project path (`gitlab/GROUP/SUBGROUP/REPO/-/TAG`, also in `--from`, lookups, and `track --repo`) for `gitlab`, custom GitLab providers, and `direct`. Nested owners are stored as `GROUP~SUBGROUP` directories and shown as `GROUP/SUBGROUP`.
 
 ## [0.1.0] - 2026-12-04

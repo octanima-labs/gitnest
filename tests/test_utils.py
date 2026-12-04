@@ -2289,7 +2289,7 @@ def test_install_from_url_update_selects_old_record_by_tag(monkeypatch, tmp_path
         ("github/apple/swift-protobuf/.zip", {"ext": ".tar.gz"}, "selector already sets the asset kind"),
         ("github/apple/swift-protobuf/*musl*", {"ext": ".tar.gz"}, "selector already sets the asset kind"),
         ("github/apple/swift-protobuf", {"tag": "v1"}, "only be used with update=True"),
-        ("gitlab/apple/swift-protobuf", {}, "not implemented for provider: gitlab"),
+        ("gitea/apple/swift-protobuf", {}, "not implemented for provider: gitea"),
     ],
 )
 def test_install_from_target_rejects_invalid_requests(monkeypatch, tmp_path, target, kwargs, message) -> None:

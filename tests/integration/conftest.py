@@ -1,4 +1,4 @@
-"""Integration suite: the installed ``gtr`` CLI against live GitHub releases.
+"""Integration suite: the installed ``gtr`` CLI against live GitHub and GitLab releases.
 
 Runs only inside the Docker image built by ``tests/integration/run.sh``; it writes to
 the real HOME (``~/.gtr``, ``~/.local/bin``, ``~/.config/gtr``) and runs ``sudo apt``.
@@ -42,6 +42,9 @@ NVIM_NEW = "v0.12.7"
 HATCH = "github/pypa/hatch"
 HATCHLING_OLD = "hatchling-v1.32.4"
 HATCHLING_NEW = "hatchling-v1.33.0"
+GLAB = "gitlab/gitlab-org/cli"
+GLAB_TAG = "v1.135.0"
+GLAB_TAG_SHA = "97b6c4d8327a8c49a4059d71a4a8fff8c78bec5f"
 
 
 @dataclass(frozen=True)

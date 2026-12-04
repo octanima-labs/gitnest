@@ -175,8 +175,8 @@ def test_require_release_support_names_unsupported_provider(monkeypatch) -> None
     github = remotes.remote_for("github", "o", "r")
 
     assert remotes.require_release_support(github, "Download") is github
-    with pytest.raises(ValueError, match="Download is not implemented for provider: gitlab"):
-        remotes.require_release_support(remotes.remote_for("gitlab", "o", "r"), "Download")
+    with pytest.raises(ValueError, match="Download is not implemented for provider: gitea"):
+        remotes.require_release_support(remotes.remote_for("gitea", "o", "r"), "Download")
 
 
 def test_bin_is_a_valid_custom_provider_name(monkeypatch) -> None:
@@ -1350,7 +1350,7 @@ def test_unknown_provider_type_names_the_entry(monkeypatch) -> None:
 
 
 def test_unimplemented_custom_type_stays_a_plain_remote(monkeypatch) -> None:
-    monkeypatch.setattr(remotes, "CONF", _conf(**{"corp.url": "https://x.test", "corp.provider": "gitlab"}))
+    monkeypatch.setattr(remotes, "CONF", _conf(**{"corp.url": "https://x.test", "corp.provider": "gitea"}))
 
     remote = remotes.remote_for("corp", "o", "r")
 
@@ -1455,11 +1455,11 @@ def test_enterprise_urls_use_the_github_grammar(monkeypatch, url: str, kind: str
 def test_unimplemented_types_parse_urls_as_repositories(monkeypatch) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf())
 
-    target = Remote.parse_url_target("https://gitlab.com/o/r/-/releases/v1")
+    target = Remote.parse_url_target("https://gitea.com/o/r/releases/tag/v1")
 
-    assert (target.remote.name, target.kind) == ("gitlab", "repo")
-    with pytest.raises(ValueError, match="Commit tracking is not implemented for provider: gitlab"):
-        Remote.parse_commit_url("https://gitlab.com/o/r/-/commit/abc")
+    assert (target.remote.name, target.kind) == ("gitea", "repo")
+    with pytest.raises(ValueError, match="Commit tracking is not implemented for provider: gitea"):
+        Remote.parse_commit_url("https://gitea.com/o/r/commit/abc")
 
 
 @responses.activate
@@ -1688,3 +1688,255 @@ def test_nested_direct_hint_uses_the_nested_form(monkeypatch) -> None:
 
     with pytest.raises(ValueError, match="--from direct/acme/tools/cli/-/TAG PATH"):
         remotes.require_release_support(target.remote, "Download")
+
+
+# --- GitLab ---------------------------------------------------------------------
+
+GL_WEB = "https://gitlab.com/gitlab-org/cli"
+GL_API = "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli"
+GL_TAG = "v1.135.0"
+
+
+def _gl_link(link_id: int, name: str, *, path: str | None = None, url: str | None = None, tag: str = GL_TAG) -> dict:
+    target = url or f"https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/packages/generic/glab/1.135.0/{name}"
+    direct = f"{GL_WEB}/-/releases/{tag}/downloads/{path}" if path else target
+    return {"id": link_id, "name": name, "url": target, "direct_asset_url": direct, "link_type": "other"}
+
+
+def _gl_release(tag: str = GL_TAG, links: list[dict] | None = None, *, upcoming: bool = False) -> dict:
+    return {
+        "name": f"Release {tag}",
+        "tag_name": tag,
+        "created_at": "2026-12-03T04:30:49.347Z",
+        "released_at": "2026-12-03T04:30:49.347Z",
+        "upcoming_release": upcoming,
+        "assets": {
+            "count": 4,
+            "sources": [
+                {"format": fmt, "url": f"{GL_WEB}/-/archive/{tag}/cli-{tag}.{fmt}"} for fmt in ("zip", "tar.gz", "tar.bz2", "tar")
+            ],
+            "links": links if links is not None else [
+                _gl_link(1, "glab_1.135.0_linux_amd64.tar.gz", path="glab_1.135.0_linux_amd64.tar.gz"),
+                _gl_link(2, "glab_1.135.0_darwin_arm64.tar.gz", path="glab_1.135.0_darwin_arm64.tar.gz"),
+                _gl_link(3, "glab_1.135.0_windows_amd64.zip", path="glab_1.135.0_windows_amd64.zip"),
+                _gl_link(4, "checksums.txt", path="checksums.txt"),
+            ],
+        },
+        "_links": {"self": f"{GL_WEB}/-/releases/{tag}"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("url", "owner", "repo", "expected"),
+    [
+        (GL_WEB, "gitlab-org", "cli", {"kind": "repo"}),
+        (f"{GL_WEB}/-/releases", "gitlab-org", "cli", {"kind": "release", "latest": True}),
+        (f"{GL_WEB}/-/releases/permalink/latest", "gitlab-org", "cli", {"kind": "release", "latest": True}),
+        (f"{GL_WEB}/-/releases/{GL_TAG}", "gitlab-org", "cli", {"kind": "release", "tag": GL_TAG}),
+        (f"{GL_WEB}/-/releases/cli%2Fv1", "gitlab-org", "cli", {"kind": "release", "tag": "cli/v1"}),
+        (
+            f"{GL_WEB}/-/releases/{GL_TAG}/downloads/bin/glab.tar.gz",
+            "gitlab-org", "cli", {"kind": "asset", "tag": GL_TAG, "filename": "glab.tar.gz", "ext": ".tar.gz"},
+        ),
+        (
+            f"{GL_WEB}/-/releases/permalink/latest/downloads/glab.zip",
+            "gitlab-org", "cli", {"kind": "asset", "tag": None, "latest": True, "filename": "glab.zip"},
+        ),
+        (f"{GL_WEB}/-/tags/{GL_TAG}", "gitlab-org", "cli", {"kind": "tag", "tag": GL_TAG}),
+        (f"{GL_WEB}/-/tree/cli/v1", "gitlab-org", "cli", {"kind": "tag", "tag": "cli/v1"}),
+        (f"{GL_WEB}/-/archive/{GL_TAG}/cli-{GL_TAG}.tar.gz", "gitlab-org", "cli", {"kind": "archive", "tag": GL_TAG, "ext": ".tar.gz"}),
+        (f"{GL_WEB}/-/commit/abc123", "gitlab-org", "cli", {"kind": "commit", "commit_id": "abc123"}),
+        (
+            "https://gitlab.com/gitlab-org/security-products/analyzers/semgrep/-/releases/v5.0.0",
+            "gitlab-org/security-products/analyzers", "semgrep", {"kind": "release", "tag": "v5.0.0"},
+        ),
+        ("https://gitlab.com/a/b/c", "a/b", "c", {"kind": "repo"}),
+        (f"{GL_WEB}/-/merge_requests/1", "gitlab-org", "cli", {"kind": "repo"}),
+    ],
+)
+def test_gitlab_url_forms(monkeypatch, url: str, owner: str, repo: str, expected: dict) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+
+    target = Remote.parse_url_target(url)
+
+    assert isinstance(target.remote, remotes.Gitlab)
+    assert target.remote._repo_path() == (owner, repo)
+    for key, value in expected.items():
+        assert getattr(target, key) == value, key
+
+
+def test_gitlab_custom_instance_under_a_path_prefix(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(**{"corp.url": "https://example.com/gitlab", "corp.provider": "gitlab"}))
+
+    target = Remote.parse_url_target("https://example.com/gitlab/a/b/c/-/releases/v1")
+
+    assert isinstance(target.remote, remotes.Gitlab)
+    assert (target.remote.name, target.remote._repo_path(), target.tag) == ("corp", ("a/b", "c"), "v1")
+    assert target.remote._project_api() == "https://example.com/gitlab/api/v4/projects/a%2Fb%2Fc"
+
+
+def test_gitlab_release_links_become_assets_named_after_files() -> None:
+    runner = _gl_link(
+        10, "package: RPM x86_64", path="packages/rpm/gitlab-runner_x86_64.rpm",
+        url="https://gitlab-runner-downloads.s3.amazonaws.com/v19.5.5/rpm/gitlab-runner_x86_64.rpm",
+    )
+    fdroid = {
+        "id": 11, "name": "org.fdroid.fdroid_1023052.apk", "link_type": "package",
+        "url": "https://gitlab.com/fdroid/fdroidclient/-/package_files/286373490/download",
+        "direct_asset_url": "https://gitlab.com/fdroid/fdroidclient/-/package_files/286373490/download",
+    }
+    inkscape = {
+        "id": 12, "name": "source tarball", "link_type": "other",
+        "url": "https://inkscape.org/gallery/item/53679/inkscape-1.4.tar.xz",
+        "direct_asset_url": "https://inkscape.org/gallery/item/53679/inkscape-1.4.tar.xz",
+    }
+
+    assets = [remotes.Gitlab._link_asset(link, "v1") for link in (runner, fdroid, inkscape)]
+
+    assert [(a.name, a.label) for a in assets] == [
+        ("gitlab-runner_x86_64.rpm", "package: RPM x86_64"),
+        ("org.fdroid.fdroid_1023052.apk", None),
+        ("inkscape-1.4.tar.xz", "source tarball"),
+    ]
+    assert assets[0].size is None
+    assert assets[0].download_url == f"{GL_WEB}/-/releases/{GL_TAG}/downloads/packages/rpm/gitlab-runner_x86_64.rpm"
+    assert assets[0].raw["direct_asset_path"] == "packages/rpm/gitlab-runner_x86_64.rpm"
+
+
+@responses.activate
+def test_gitlab_releases_map_and_classify(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    responses.get(f"{GL_API}/releases", json=[_gl_release("v2.0.0", upcoming=True), _gl_release()])
+
+    upcoming, stable = remotes.remote_for("gitlab", "gitlab-org", "cli").list_releases()  # type: ignore[attr-defined]
+
+    assert (upcoming.classification, stable.classification) == ("upcoming", "stable")
+    assert (stable.id, stable.tag_name, stable.url) == (None, GL_TAG, f"{GL_WEB}/-/releases/{GL_TAG}")
+    assert stable.published_at == "2026-12-03T04:30:49.347Z"
+    assert responses.calls[0].request.url == f"{GL_API}/releases?per_page=100"
+
+
+@responses.activate
+def test_gitlab_latest_download_goes_through_the_api_with_the_token(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path, **{"gitlab.token": "glpat"}))
+    responses.get(f"{GL_API}/releases/permalink/latest", status=302, headers={"Location": f"{GL_API}/releases/{GL_TAG}"})
+    responses.get(f"{GL_API}/releases/{GL_TAG}", json=_gl_release())
+    responses.get(f"{GL_API}/releases/{GL_TAG}/downloads/glab_1.135.0_linux_amd64.tar.gz", body=b"glab")
+
+    result = Remote.parse_target("gitlab/gitlab-org/cli").remote.download_asset()  # type: ignore[attr-defined]
+
+    assert result.path == tmp_path.joinpath("gitlab", "gitlab-org", "cli", GL_TAG, "glab_1.135.0_linux_amd64.tar.gz")
+    assert result.path.read_bytes() == b"glab"
+    assert result.source_url == f"{GL_WEB}/-/releases/{GL_TAG}/downloads/glab_1.135.0_linux_amd64.tar.gz"
+    assert all(call.request.headers["Authorization"] == "Bearer glpat" for call in responses.calls)
+
+
+@responses.activate
+def test_gitlab_links_on_other_hosts_get_no_token(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path, **{"gitlab.token": "glpat"}))
+    link = {
+        "id": 5, "name": "Linux build", "link_type": "other",
+        "url": "https://downloads.example.org/app-linux-x86_64.tar.gz",
+        "direct_asset_url": "https://downloads.example.org/app-linux-x86_64.tar.gz",
+    }
+    responses.get(f"{GL_API}/releases/{GL_TAG}", json=_gl_release(links=[link]))
+    responses.get("https://downloads.example.org/app-linux-x86_64.tar.gz", body=b"app")
+
+    result = remotes.remote_for("gitlab", "gitlab-org", "cli").download_asset(GL_TAG)  # type: ignore[attr-defined]
+
+    assert result.filename == "app-linux-x86_64.tar.gz"
+    api, asset = (call.request for call in responses.calls)
+    assert api.headers["Authorization"] == "Bearer glpat"
+    assert "Authorization" not in asset.headers
+
+
+@pytest.mark.parametrize(("ext", "source_archive"), [(".zip", False), (".tar", True), (".tar.bz2", True)])
+@responses.activate
+def test_gitlab_source_archives(monkeypatch, tmp_path, ext: str, source_archive: bool) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    linux_only = [_gl_link(1, "glab_1.135.0_linux_amd64.tar.gz", path="glab_1.135.0_linux_amd64.tar.gz")]
+    responses.get(f"{GL_API}/releases/{GL_TAG}", json=_gl_release(links=linux_only))
+    responses.get(f"{GL_API}/repository/archive{ext}?sha={GL_TAG}", body=b"src")
+
+    gitlab = remotes.remote_for("gitlab", "gitlab-org", "cli")
+    result = gitlab.download_asset(GL_TAG, ext, source_archive=source_archive)  # type: ignore[attr-defined]
+
+    assert result.source == "archive"
+    assert result.path == tmp_path.joinpath("gitlab", "gitlab-org", "cli", GL_TAG, f"cli-{GL_TAG}{ext}")
+    assert result.source_url == f"{GL_WEB}/-/archive/{GL_TAG}/cli-{GL_TAG}{ext}"
+
+
+@responses.activate
+def test_gitlab_nested_project_layout_and_api_path(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    api = "https://gitlab.com/api/v4/projects/a%2Fb%2Fc"
+    release = _gl_release(links=[])
+    release["assets"]["sources"] = []
+    responses.get(f"{api}/releases/v1", json=release | {"tag_name": "v1"})
+    responses.get(f"{api}/repository/archive.zip?sha=v1", body=b"src")
+
+    result = Remote.parse_target("gitlab/a/b/c/-/v1/.zip").remote.download_asset("v1", ".zip")  # type: ignore[attr-defined]
+
+    assert result.path == tmp_path.joinpath("gitlab", "a~b", "c", "v1", "c-v1.zip")
+    assert result.source_url == "https://gitlab.com/a/b/c/-/archive/v1/c-v1.zip"
+
+
+@responses.activate
+def test_gitlab_pattern_and_dry_run_use_file_names_and_show_labels(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    links = [
+        _gl_link(1, "package: RPM x86_64", path="packages/rpm/gitlab-runner_x86_64.rpm"),
+        _gl_link(2, "package: RPM aarch64", path="packages/rpm/gitlab-runner_aarch64.rpm"),
+        _gl_link(3, "binary: Linux amd64", path="binaries/gitlab-runner-linux-amd64.tar.gz"),
+    ]
+    responses.get(f"{GL_API}/releases/{GL_TAG}", json=_gl_release(links=links))
+
+    gitlab = remotes.remote_for("gitlab", "gitlab-org", "cli")
+    report = gitlab.resolve_asset(GL_TAG, pattern="*x86_64.rpm", install_packages=False).report()  # type: ignore[attr-defined]
+
+    labels = {item["name"]: item["label"] for item in report["assets"]}
+    assert labels["gitlab-runner_x86_64.rpm"] == "package: RPM x86_64"
+    assert labels["gitlab-runner-linux-amd64.tar.gz"] == "binary: Linux amd64"
+    statuses = {item["name"]: item["status"] for item in report["assets"]}
+    assert statuses["gitlab-runner-linux-amd64.tar.gz"] == "excluded"
+
+
+@responses.activate
+def test_gitlab_tags_and_commits(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    tag = {"name": GL_TAG, "target": "t", "commit": {"id": "abc", "web_url": f"{GL_WEB}/-/commit/abc"}}
+    responses.get(f"{GL_API}/repository/tags?per_page=100", json=[tag])
+    responses.get(f"{GL_API}/repository/tags/cli%2Fv1", json=tag | {"name": "cli/v1"})
+    responses.get(
+        f"{GL_API}/repository/commits/abc",
+        json={"id": "abc", "message": "Fix", "authored_date": "2026-12-01T00:00:00Z"},
+    )
+    gitlab = remotes.remote_for("gitlab", "gitlab-org", "cli")
+
+    assert gitlab.get_latest_tag().sha == "abc"
+    assert gitlab.get_tag("cli/v1").name == "cli/v1"
+    [commit] = Remote.track_commit_url(f"{GL_WEB}/-/commit/abc")
+    assert (commit.sha, commit.message, commit.date) == ("abc", "Fix", "2026-12-01T00:00:00Z")
+
+
+@responses.activate
+def test_gitlab_project_without_releases(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    responses.get(f"{GL_API}/releases/permalink/latest", status=404, json={"message": "404 Not found"})
+
+    with pytest.raises(ValueError, match="no published releases") as excinfo:
+        remotes.remote_for("gitlab", "gitlab-org", "cli").resolve_asset()  # type: ignore[attr-defined]
+    assert "gitlab/gitlab-org/cli/TAG" in str(excinfo.value)
+
+
+def test_gitlab_error_explanations(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+
+    missing = remotes.explain_http_error(_http_error(f"{GL_API}/releases/v9", 404))
+    limited = remotes.explain_http_error(_http_error(f"{GL_API}/releases", 429, {"RateLimit-Remaining": "0"}))
+    rejected = remotes.explain_http_error(_http_error(f"{GL_API}/releases", 401))
+
+    assert missing is not None and missing.startswith(f"Not found on gitlab: {GL_API}/releases/v9")
+    assert "Private projects need gitlab.token" in missing
+    assert limited is not None and "gitlab API rate limit exceeded" in limited and "gitlab.token" in limited
+    assert rejected is not None and "Check gitlab.token" in rejected
