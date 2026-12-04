@@ -33,7 +33,37 @@ def test_help_works_with_a_malformed_config() -> None:
         write_conf()
 
 
-def test_custom_provider_is_listed_but_not_operable() -> None:
+def test_custom_github_provider_queries_its_enterprise_api() -> None:
     with conf({"corp": {"url": "https://git.example.org", "provider": "github"}}):
         result = gtr("download", "--dry-run", "corp/team/app/v1", expect=1)
-    assert "not implemented for provider" in result.stderr
+    # The instance does not exist; reaching for its API proves the provider is operable.
+    assert "git.example.org" in result.stderr
+    assert "/api/v3/repos/team/app/releases/tags/v1" in result.stderr
+
+
+def test_custom_provider_of_an_unimplemented_type_is_not_operable() -> None:
+    with conf({"corp": {"url": "https://git.example.org", "provider": "gitea"}}):
+        result = gtr("download", "--dry-run", "corp/team/app/v1", expect=1)
+    assert "not implemented for provider: corp" in result.stderr
+
+
+def test_custom_gitlab_provider_queries_its_api() -> None:
+    with conf({"corp": {"url": "https://git.example.org/forge", "provider": "gitlab"}}):
+        result = gtr("download", "--dry-run", "corp/team/app/v1", expect=1)
+    # The instance does not exist; reaching for its API proves the provider is operable.
+    assert "git.example.org" in result.stderr
+    assert "/forge/api/v4/projects/team%2Fapp/releases/v1" in result.stderr
+
+
+def test_custom_provider_type_is_validated() -> None:
+    with conf({"corp": {"url": "https://git.example.org", "provider": "bitbucket"}}):
+        result = gtr("download", "--dry-run", "corp/team/app/v1", expect=1)
+    assert "'corp'" in result.stderr
+    assert "github, gitlab, gitea" in result.stderr
+
+
+def test_unknown_host_shows_the_provider_entry_to_add() -> None:
+    result = gtr("download", "--dry-run", "https://gitlab.gnome.org/GNOME/gtk", expect=1)
+    assert "No provider is configured for host gitlab.gnome.org" in result.stderr
+    assert "url: https://gitlab.gnome.org" in result.stderr
+    assert "provider: gitlab" in result.stderr

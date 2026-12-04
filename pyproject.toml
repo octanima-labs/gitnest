@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gtr"
-version = "0.1.0"
+version = "0.2.0"
 description = "Grab the release. Give it a home."
 readme = "README.md"
 license = "MIT"
@@ -23,7 +23,7 @@ classifiers = [
   "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
-  "2ning",
+  "2ning>=1.0,<2",
   "packaging",
   "pipx",
   "PyYAML",

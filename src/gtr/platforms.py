@@ -321,14 +321,21 @@ class Platform:
         return f"{self.os}/{self.arch}{suffix}"
 
 
+CHANNEL_STABLE = "stable"
+"""Release channel of installs that follow the newest stable release."""
+CHANNEL_PRERELEASE = "prerelease"
+"""Release channel of installs that follow pre-releases too (``--pre``)."""
+
+
 @dataclass(frozen=True)
 class SelectionInputs:
     """Inputs used to choose a downloaded asset, as stored in install records.
 
     ``os``, ``arch``, and ``libc`` are the resolved target platform, ``ext``,
     ``filters``, and ``pattern`` (a release target's asset-name pattern) are the
-    user's narrowing options, and ``source_url`` is the URL or target the user
-    installed from.
+    user's narrowing options, ``source_url`` is the URL or target the user
+    installed from, and ``channel`` is :data:`CHANNEL_STABLE` or
+    :data:`CHANNEL_PRERELEASE` (``None`` in records written before channels, read as stable).
     """
 
     os: str | None = None
@@ -338,6 +345,7 @@ class SelectionInputs:
     filters: tuple[str, ...] = ()
     source_url: str | None = None
     pattern: str | None = None
+    channel: str | None = None
 
     def as_record(self) -> dict[str, Any]:
         """Return a YAML-safe mapping for install metadata."""
@@ -349,6 +357,7 @@ class SelectionInputs:
             "filters": list(self.filters),
             "pattern": self.pattern,
             "source_url": self.source_url,
+            "channel": self.channel,
         }
 
     @classmethod
@@ -372,6 +381,7 @@ class SelectionInputs:
             filters=tuple(str(item) for item in filters),
             source_url=text("source_url"),
             pattern=text("pattern"),
+            channel=text("channel"),
         )
 
 

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import io
 import subprocess
+import zipfile
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -15,12 +18,22 @@ from gtr.remotes import AssetInfo, AssetResolution, CommitInfo, DownloadInfo, Gi
 from gtr.utils import DownloadInstallInfo, EnsurePathInfo, InstallInfo, UninstallInfo, UpdateInfo
 from gtr.utils import AppListInfo, ListItemInfo, OwnerListInfo, ProviderListInfo, RepoListInfo, TagListInfo
 
+# Level prefixes of status messages on stderr (tuning's default symbols).
+INFO = "[*]"
+SUCCESS = "[+]"
+WARNING = "[-]"
+ERROR = "[!]"
+
 
 class _Conf:
-    _entries: tuple[object, ...] = ()
+    """Configuration stand-in; ``entries`` adds keys such as custom provider ``corp.url``."""
+
+    def __init__(self, entries: dict[str, object] | None = None) -> None:
+        self._values: dict[str, object] = {"APP_DIR": "~/Apps", **(entries or {})}
+        self._entries = tuple(SimpleNamespace(key=key) for key in self._values)
 
     def get(self, key: str) -> object:
-        return "~/Apps" if key == "APP_DIR" else None
+        return self._values.get(key)
 
 
 @pytest.fixture(autouse=True)
@@ -39,7 +52,7 @@ def test_repository_url_reports_commit_url_guidance_without_traceback(monkeypatc
     url = "https://github.com/octanima-labs/edital"
 
     result = subprocess.run(
-        [sys.executable, "-m", "gtr", "track", "--url", url],
+        [sys.executable, "-m", "gtr", "track", url],
         capture_output=True,
         text=True,
         check=False,
@@ -47,7 +60,7 @@ def test_repository_url_reports_commit_url_guidance_without_traceback(monkeypatc
 
     assert result.returncode == 1
     assert result.stdout == ""
-    assert result.stderr.startswith(f"gtr: error: Invalid commit URL: {url}")
+    assert result.stderr.startswith(f"{ERROR} Invalid commit URL: {url}")
     assert "/commit/SHA" in result.stderr
     assert "Traceback" not in result.stderr
     assert "ValueError" not in result.stderr
@@ -80,7 +93,7 @@ def test_command_failures_use_stderr_and_nonzero_exit(monkeypatch, capsys, error
     assert exc.value.code == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err.startswith("gtr: error: ")
+    assert captured.err.startswith(f"{ERROR} ")
     assert message in captured.err
     assert "Traceback" not in captured.err
 
@@ -99,13 +112,16 @@ def _http_error(status: int, headers: dict[str, str] | None = None) -> requests.
         (
             _http_error(404),
             (
-                "Not found on GitHub: https://api.github.com/repos/frida/frida/releases/tags/nope. Check the owner, "
+                "Not found on github: https://api.github.com/repos/frida/frida/releases/tags/nope. Check the owner, "
                 "repository, tag, or commit; tags match exactly"
             ),
         ),
-        (_http_error(403, {"X-RateLimit-Remaining": "0"}), "GitHub API rate limit exceeded (403 Client Error)"),
-        (_http_error(401), "GitHub rejected the configured token (401 Client Error)"),
-        (_http_error(403), "gtr: error: 403 Client Error\n"),
+        (
+            _http_error(403, {"X-RateLimit-Remaining": "0"}),
+            "github API rate limit exceeded (403 Client Error). Set github.token with gtr config",
+        ),
+        (_http_error(401), "github rejected the configured token (401 Client Error). Check github.token"),
+        (_http_error(403), f"{ERROR} 403 Client Error\n"),
     ],
 )
 def test_github_http_errors_explain_the_likely_cause(monkeypatch, capsys, error, expected) -> None:
@@ -147,7 +163,7 @@ def test_keyboard_interrupt_exits_without_traceback(monkeypatch, capsys) -> None
     assert exc.value.code == 130
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == "gtr: interrupted\n"
+    assert captured.err == f"{ERROR} Interrupted\n"
 
 
 def _release() -> ReleaseInfo:
@@ -182,11 +198,11 @@ def _release() -> ReleaseInfo:
         (["tag"], "Place --yaml before"),
         (["tag", "list"], "commit IDs"),
         (["tag", "latest"], "not a semantic-version maximum"),
-        (["tag", "get"], "tag-bearing --url"),
+        (["tag", "get"], "github/astral-sh/uv/0.5.0"),
         (["release"], "Place --yaml before"),
         (["release", "list"], "classification"),
         (["release", "latest"], "not the latest repository tag"),
-        (["release", "get"], "tag-bearing --url"),
+        (["release", "get"], "github/astral-sh/uv/0.5.0"),
         (["download"], "Release asset URLs download that exact file"),
         (["install"], "no automatic rollback"),
         (["uninstall"], "whole repo/tag directory"),
@@ -228,7 +244,7 @@ def test_track_with_owner_repo_prints_human_and_writes_csv(monkeypatch, capsys, 
     output = tmp_path / "commits.csv"
     monkeypatch.setattr(Github, "track_commit", track_commit)
 
-    cli.main(["track", "--owner", "apple", "--repo", "swift-protobuf", "--output", str(output), "abc123"])
+    cli.main(["track", "--repo", "github/apple/swift-protobuf", "--output", str(output), "abc123"])
 
     assert capsys.readouterr().out.endswith("(abc123) Add feature (2026-07-04T00:00:00Z)\n")
     assert output.read_text() == "sha,message,date\nabc123,Add feature,2026-07-04T00:00:00Z\n"
@@ -246,23 +262,79 @@ def test_track_accepts_commit_urls(monkeypatch, capsys) -> None:
     assert "Tracked https://github.com/apple/swift-protobuf/commit/abc123" in capsys.readouterr().out
 
 
-def test_track_accepts_url_flag(monkeypatch, capsys) -> None:
+def test_enterprise_http_errors_name_the_instance(monkeypatch, capsys) -> None:
     monkeypatch.setattr(
-        cli.Remote,
-        "track_commit_url",
-        staticmethod(lambda url: [CommitInfo("abc123", f"Tracked {url}", "2026-07-04T00:00:00Z")]),
+        "gtr.remotes.CONF", _Conf(entries={"corp.url": "https://ghe.example.test", "corp.provider": "github"})
     )
+    response = requests.Response()
+    response.status_code = 403
+    response.url = "https://ghe.example.test/api/v3/repos/o/r/releases"
+    response.headers["X-RateLimit-Remaining"] = "0"
 
-    cli.main(["track", "--url", "https://github.com/apple/swift-protobuf/commit/abc123"])
+    def fail(self: Github) -> list[ReleaseInfo]:
+        raise requests.HTTPError("403 Client Error", response=response)
 
-    assert "Tracked https://github.com/apple/swift-protobuf/commit/abc123" in capsys.readouterr().out
+    monkeypatch.setattr(Github, "list_releases", fail)
+
+    with pytest.raises(SystemExit):
+        cli.main(["release", "list", "corp/o/r"])
+
+    err = capsys.readouterr().err
+    assert "corp API rate limit exceeded (403 Client Error). Set corp.token with gtr config" in err
 
 
-def test_track_requires_owner_and_repo_together(capsys) -> None:
+def test_config_help_describes_custom_providers(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["config", "--help"])
+
+    out = " ".join(capsys.readouterr().out.split())
+    for text in ("api_url", "NAME.token", "GitHub Enterprise", "url/api/v3", "web and API hosts"):
+        assert text in out
+
+
+def test_track_enterprise_commit_ids(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        "gtr.remotes.CONF", _Conf(entries={"corp.url": "https://ghe.example.test", "corp.provider": "github"})
+    )
+    called: dict[str, object] = {}
+
+    def track_commit(self: Github, *commit_ids: str) -> list[CommitInfo]:
+        called.update(name=self.name, api=self.api_url, ids=commit_ids)
+        return [CommitInfo("abc123", "Add feature", "2026-07-04T00:00:00Z")]
+
+    monkeypatch.setattr(Github, "track_commit", track_commit)
+
+    cli.main(["track", "--repo", "corp/o/r", "abc123"])
+
+    assert called == {"name": "corp", "api": "https://ghe.example.test/api/v3", "ids": ("abc123",)}
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["track", "HEAD"], "Commit IDs need --repo PROVIDER/OWNER/REPO: HEAD"),
+        (["track"], "commit IDs with --repo PROVIDER/OWNER/REPO"),
+        (["track", "--repo", "github/apple/swift-protobuf"], "At least one commit ID is required with --repo"),
+        (["track", "--repo", "github/astral-sh/uv/0.5.0", "HEAD"], "--repo takes PROVIDER/OWNER/REPO"),
+        (
+            ["track", "--repo", "github/o/r", "https://github.com/o/r/commit/abc"],
+            "--repo cannot be used with commit URLs",
+        ),
+        (["track", "--repo", "direct/acme/tool", "HEAD"], "no forge to query"),
+    ],
+)
+def test_track_argument_errors(argv, message, capsys) -> None:
     with pytest.raises(SystemExit) as exc:
-        cli.main(["track", "--owner", "apple", "abc123"])
+        cli.main(argv)
     assert exc.value.code == 1
-    assert "--owner and --repo" in capsys.readouterr().err
+    assert message in " ".join(capsys.readouterr().err.split())
+
+
+@pytest.mark.parametrize("argv", [["track", "--owner", "o", "--repo", "r", "HEAD"], ["track", "--url", "x"]])
+def test_track_old_flags_are_gone(argv, capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+    assert exc.value.code == 2
 
 
 def test_tag_latest_yaml_output(monkeypatch, capsys) -> None:
@@ -272,7 +344,7 @@ def test_tag_latest_yaml_output(monkeypatch, capsys) -> None:
         lambda self: TagInfo("v1.0.0", "abc123", "https://example.test/commit", {"ignored": True}),
     )
 
-    cli.main(["tag", "--yaml", "latest", "--owner", "apple", "--repo", "swift-protobuf"])
+    cli.main(["tag", "--yaml", "latest", "github/apple/swift-protobuf"])
 
     assert yaml.safe_load(capsys.readouterr().out) == [
         {"name": "v1.0.0", "sha": "abc123", "url": "https://example.test/commit"}
@@ -289,31 +361,76 @@ def test_tag_get_accepts_url(monkeypatch, capsys) -> None:
 
     monkeypatch.setattr(Github, "get_tag", get_tag)
 
-    cli.main(["tag", "get", "--url", "https://github.com/apple/swift-protobuf/tree/v1.0.0"])
+    cli.main(["tag", "get", "https://github.com/apple/swift-protobuf/tree/v1.0.0"])
 
     assert called == {"url": "https://github.com/apple/swift-protobuf", "tag": "v1.0.0"}
     assert capsys.readouterr().out == "v1.0.0 abc123\n"
 
 
-def test_tag_get_rejects_url_and_tag(capsys) -> None:
+def test_tag_get_accepts_release_target(monkeypatch, capsys) -> None:
+    called: dict[str, object] = {}
+
+    def get_tag(self: Github, tag: str | None) -> TagInfo:
+        called.update(url=self.url, tag=tag)
+        return TagInfo(tag or "", "abc123", "https://example.test/commit", {})
+
+    monkeypatch.setattr(Github, "get_tag", get_tag)
+
+    cli.main(["tag", "get", "github/apple/swift-protobuf/cli/v1.0.0"])
+
+    assert called == {"url": "https://github.com/apple/swift-protobuf", "tag": "cli/v1.0.0"}
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["release", "get", "github/astral-sh/uv"], "release get needs a tag: PROVIDER/OWNER/REPO/TAG"),
+        (["tag", "get", "https://github.com/astral-sh/uv"], "tag get needs a tag"),
+        (["tag", "list", "github/astral-sh/uv/0.5.0"], "gtr tag get github/astral-sh/uv/0.5.0"),
+        (["release", "latest", "github/astral-sh/uv/0.5.0"], "gtr release get github/astral-sh/uv/0.5.0"),
+        (["release", "latest", "github/astral-sh/uv/.zip"], "Lookups take no selector"),
+        (["release", "list", "github/astral-sh/uv/*"], "Lookups take no selector"),
+        (["tag", "get", "https://github.com/o/r/releases/download/v1/tool.zip"], "Lookups take no selector"),
+        (["release", "get", "https://github.com/o/r/commit/abc"], "not a commit URL"),
+        (["release", "list", "direct/acme/tool"], "direct apps are downloaded manually and have no forge to query"),
+        (["tag", "list", "gitea/o/r"], "Tag lookup is not implemented for provider: gitea"),
+        (["release", "list", "https://gitlab.gnome.org/GNOME/gtk"], "No provider is configured for host gitlab.gnome.org"),
+    ],
+)
+def test_lookup_target_errors(argv, message, monkeypatch, capsys) -> None:
+    def no_network(*args: object, **kwargs: object) -> None:
+        pytest.fail("network access")
+
+    monkeypatch.setattr(requests.Session, "request", no_network)
+
     with pytest.raises(SystemExit) as exc:
-        cli.main(
-            [
-                "tag",
-                "get",
-                "--url",
-                "https://github.com/apple/swift-protobuf/tree/v1.0.0",
-                "v1.0.1",
-            ]
-        )
+        cli.main(argv)
     assert exc.value.code == 1
-    assert "--url cannot be used with TAG" in capsys.readouterr().err
+    assert message in " ".join(capsys.readouterr().err.split())
+
+
+def test_release_list_enterprise_target(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        "gtr.remotes.CONF", _Conf(entries={"corp.url": "https://ghe.example.test", "corp.provider": "github"})
+    )
+    seen: list[str | None] = []
+
+    def list_releases(self: Github) -> list[ReleaseInfo]:
+        seen.append(self.name)
+        return [_release()]
+
+    monkeypatch.setattr(Github, "list_releases", list_releases)
+
+    cli.main(["release", "list", "corp/OWNER/REPO"])
+
+    assert seen == ["corp"]
+    assert capsys.readouterr().out == "v1.0.0 stable Version 1\n"
 
 
 def test_release_list_prints_human(monkeypatch, capsys) -> None:
     monkeypatch.setattr(Github, "list_releases", lambda self: [_release()])
 
-    cli.main(["release", "list", "--owner", "apple", "--repo", "swift-protobuf"])
+    cli.main(["release", "list", "github/apple/swift-protobuf"])
 
     assert capsys.readouterr().out == "v1.0.0 stable Version 1\n"
 
@@ -328,7 +445,7 @@ def test_release_get_accepts_url(monkeypatch, capsys) -> None:
 
     monkeypatch.setattr(Github, "get_release", get_release)
 
-    cli.main(["release", "get", "--url", "https://github.com/apple/swift-protobuf/releases/tag/v1.0.0"])
+    cli.main(["release", "get", "https://github.com/apple/swift-protobuf/releases/tag/v1.0.0"])
 
     assert called == {"url": "https://github.com/apple/swift-protobuf", "tag": "v1.0.0"}
     assert capsys.readouterr().out == "v1.0.0 stable Version 1\n"
@@ -350,7 +467,8 @@ def test_download_command_prints_destination(monkeypatch, capsys, tmp_path) -> N
 
     cli.main(["download", "--ext", ".tar.gz", "github/apple/swift-protobuf"])
 
-    assert capsys.readouterr().out == f"Downloaded tool.tar.gz to {tmp_path / 'tool.tar.gz'}\n"
+    # The library reports the download when it happens (see test_remotes); stdout carries no status.
+    assert capsys.readouterr().out == ""
 
 
 def _capture_download(monkeypatch, tmp_path, called: dict[str, object], selection=None) -> None:
@@ -390,7 +508,7 @@ def test_download_asset_url_selects_exact_file(monkeypatch, capsys, tmp_path) ->
     assert called["ext"] is None
     assert called["filename"] == "tool.tar.gz"
     assert called["platform"] is None
-    assert capsys.readouterr().out == f"Downloaded tool.tar.gz to {tmp_path / 'tool.tar.gz'}\n"
+    assert capsys.readouterr().out == ""
 
 
 def test_download_release_url_without_ext_uses_platform_selection(monkeypatch, capsys, tmp_path) -> None:
@@ -414,10 +532,7 @@ def test_download_release_url_without_ext_uses_platform_selection(monkeypatch, c
     assert called["platform"] == Platform("linux", "x86_64", "gnu")
     assert called["filters"] == ("musl", "^debug")
     assert called["filename"] is None
-    assert capsys.readouterr().out == (
-        "Selected tool.tar.gz for linux/x86_64 (gnu)\n"
-        f"Downloaded tool.tar.gz to {tmp_path / 'tool.tar.gz'}\n"
-    )
+    assert capsys.readouterr().out == ""
 
 
 def test_download_platform_overrides(monkeypatch, tmp_path) -> None:
@@ -452,7 +567,7 @@ def test_download_archive_url_downloads_source_archive(monkeypatch, tmp_path) ->
         (["--ext", ".zip", "github/apple/swift-protobuf/*musl*"], "its selector already sets the asset kind"),
         (["apple/swift-protobuf"], "Did you mean github/apple/swift-protobuf?"),
         (["github/apple/swift-protobuf/.zip/v1"], "PROVIDER/OWNER/REPO[/TAG][/SELECTOR]"),
-        (["gitlab/apple/swift-protobuf"], "Download is not implemented for provider: gitlab"),
+        (["gitea/apple/swift-protobuf"], "Download is not implemented for provider: gitea"),
     ],
 )
 def test_download_rejects_invalid_selection(argv, message, capsys) -> None:
@@ -507,25 +622,14 @@ def test_download_dry_run_yaml(monkeypatch, capsys) -> None:
     assert report["result"] == "selected"
     assert report["selected"] == "tool.tar.gz"
     assert report["platform"] == {"os": "linux", "arch": "x86_64", "libc": "gnu"}
-    assert report["assets"][1] == {"name": "tool-darwin-arm64.tar.gz", "status": "excluded", "reason": "built for macos"}
+    assert report["assets"][1] == {"name": "tool-darwin-arm64.tar.gz", "label": None, "status": "excluded", "reason": "built for macos"}
 
 
-def test_url_rejects_owner_repo_overlap(capsys) -> None:
+@pytest.mark.parametrize("flag", ["--owner", "--url", "--repo"])
+def test_lookup_old_flags_are_gone(flag, capsys) -> None:
     with pytest.raises(SystemExit) as exc:
-        cli.main(
-            [
-                "release",
-                "latest",
-                "--url",
-                "https://github.com/apple/swift-protobuf/releases/latest",
-                "--owner",
-                "apple",
-                "--repo",
-                "swift-protobuf",
-            ]
-        )
-    assert exc.value.code == 1
-    assert "--url cannot be used with --owner or --repo" in capsys.readouterr().err
+        cli.main(["release", "latest", flag, "x", "github/apple/swift-protobuf"])
+    assert exc.value.code == 2
 
 
 def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None:
@@ -598,9 +702,9 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         "new_tag": None,
         "install_id": None,
     }
-    assert capsys.readouterr().out == (
-        f"Installed tool.zip as archive into {tmp_path / 'apps'} source_removed=False\n"
-    )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"{SUCCESS} Installed tool.zip as archive into {tmp_path / 'apps'}\n"
 
 
 def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None:
@@ -1093,9 +1197,9 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
         "new_tag": None,
         "install_id": "old-id",
     }
-    assert capsys.readouterr().out == (
-        "Updated github/apple/swift-protobuf v1.0.0 -> v2.0.0 old_id=old-id new_kind=archive\n"
-    )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(f"{SUCCESS} Updated github/apple/swift-protobuf v1.0.0 -> v2.0.0 as archive into ")
 
 
 def test_install_update_command_requires_new_tag_for_untrusted(capsys) -> None:
@@ -1162,10 +1266,9 @@ def test_uninstall_command_passes_selectors(monkeypatch, capsys, tmp_path) -> No
         "tag": "v1.0.0",
         "install_id": "record-1",
     }
-    assert capsys.readouterr().out == (
-        "Uninstalled github/apple/swift-protobuf v1.0.0 id=record-1 "
-        "removed_paths=1 kept_paths=0\n"
-    )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"{SUCCESS} Uninstalled github/apple/swift-protobuf v1.0.0 (id record-1)\n"
 
 
 def test_uninstall_command_prints_yaml(monkeypatch, capsys, tmp_path) -> None:
@@ -1336,7 +1439,9 @@ def test_ensurepath_command_prints_human_output(monkeypatch, capsys, tmp_path) -
 
     cli.main(["ensurepath"])
 
-    assert capsys.readouterr().out == f"Added {info.target_path} to PATH via {info.modified_path}\n"
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"{SUCCESS} Added {info.target_path} to PATH via {info.modified_path}\n" in captured.err
 
 
 def test_ensurepath_command_prints_yaml_output(monkeypatch, capsys, tmp_path) -> None:
@@ -1377,7 +1482,7 @@ def test_config_command_opens_editor_and_prints_path(monkeypatch, capsys, tmp_pa
     cli.main(["config"])
 
     assert called == {"opened": True}
-    assert capsys.readouterr().out == f"Configuration editor closed: {config_path}\n"
+    assert capsys.readouterr().err == f"{INFO} Configuration editor closed: {config_path}\n"
 
 
 def test_config_command_prints_yaml_metadata(monkeypatch, capsys, tmp_path) -> None:
@@ -1466,11 +1571,10 @@ def test_install_download_calls_install_from_url(monkeypatch, capsys, tmp_path) 
     assert called["no_links"] is True
     assert called["update"] is False
     path = tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0" / "tool.tar.gz"
-    assert capsys.readouterr().out == (
-        "Selected tool.tar.gz for linux/x86_64 (gnu)\n"
-        f"Downloaded tool.tar.gz to {path}\n"
-        f"Installed tool.tar.gz as archive into {path.parent} source_removed=True\n"
-    )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    # Selection and download are logged by the (mocked) library; the CLI adds the result.
+    assert captured.err == f"{SUCCESS} Installed tool.tar.gz as archive into {path.parent}\n"
 
 
 def test_install_download_reports_reuse_and_update(monkeypatch, capsys, tmp_path) -> None:
@@ -1486,9 +1590,9 @@ def test_install_download_reports_reuse_and_update(monkeypatch, capsys, tmp_path
 
     assert called["update"] is True
     assert called["install_id"] == "old"
-    out = capsys.readouterr().out
-    assert "Reusing downloaded tool.tar.gz at" in out
-    assert "Updated github/apple/swift-protobuf v0.9.0 -> v1.0.0 old_id=old new_kind=archive" in out
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"{SUCCESS} Updated github/apple/swift-protobuf v0.9.0 -> v1.0.0 as archive into" in captured.err
 
 
 def test_install_download_yaml_has_download_and_install_keys(monkeypatch, capsys, tmp_path) -> None:
@@ -1611,11 +1715,10 @@ def test_install_download_prints_package_handoff(monkeypatch, capsys, tmp_path) 
     cli.main(["install", "-D", "--ext", ".deb", "https://github.com/apple/swift-protobuf"])
 
     path = info.download.path
-    assert capsys.readouterr().out == (
-        f"Downloaded {path.name} to {path}\n"
-        "gtr does not install system packages. Run:\n"
-        f"  sudo apt install {path} && gtr install --confirm {path}\n"
-    )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(f"{WARNING} gtr does not install system packages. Run:")
+    assert f"sudo apt install {path} && gtr install --confirm {path}" in captured.err
 
 
 def test_install_download_handoff_yaml(monkeypatch, capsys, tmp_path) -> None:
@@ -1673,9 +1776,7 @@ def test_install_confirm_prints_result(monkeypatch, capsys, tmp_path) -> None:
         "path": "app_1.2.0_amd64.deb", "keep_source": True, "untrusted": False,
         "provider": None, "owner": None, "repo": None, "tag": None, "origin": None,
     }
-    assert capsys.readouterr().out == (
-        f"Confirmed apt package app 1.2.0 into {tmp_path / 'dest'} source_removed=True\n"
-    )
+    assert capsys.readouterr().err == f"{SUCCESS} Confirmed apt package app 1.2.0 into {tmp_path / 'dest'}\n"
 
 
 @pytest.mark.parametrize(
@@ -1706,7 +1807,10 @@ def test_uninstall_system_package_prints_handoff_and_exits_0(monkeypatch, capsys
 
     cli.main(["uninstall", "apple/swift-protobuf"])
 
-    assert capsys.readouterr().out == f"gtr does not remove system packages. Run:\n  {command}\n"
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(f"{WARNING} gtr does not remove system packages. Run:")
+    assert command in captured.err
 
 
 def test_uninstall_confirm_passes_flag(monkeypatch, tmp_path) -> None:
@@ -1858,6 +1962,43 @@ def test_install_command_passes_origin(argv, expected, monkeypatch, tmp_path) ->
     assert {key: called[key] for key in expected} == expected
 
 
+def test_install_from_nested_target_passes_the_nested_owner(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_install(path: str, **kwargs: object) -> InstallInfo:
+        called.update(kwargs)
+        return InstallInfo(source_path=Path(path), destination=tmp_path, extracted_paths=(), kind="appimage")
+
+    monkeypatch.setattr(cli, "install", fake_install)
+
+    cli.main(["install", "--untrusted", "--from", "direct/acme/tools/cli/-/1.0", "cli.AppImage"])
+
+    assert {key: called[key] for key in ("provider", "owner", "repo", "tag")} == {
+        "provider": "direct",
+        "owner": "acme/tools",
+        "repo": "cli",
+        "tag": "1.0",
+    }
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["install", "direct/acme/tools/cli/-/1.0"], "gtr install --untrusted --from direct/acme/tools/cli/-/1.0 PATH"),
+        (["download", "direct/acme/tools/cli/-/1.0"], "gtr install --untrusted --from direct/acme/tools/cli/-/TAG PATH"),
+        (["download", "github/a/b/c/-/v1"], "Provider github does not support nested groups: a/b"),
+        (["download", "gitea/a/b/c/-/v1"], "Provider gitea does not support nested groups: a/b"),
+        (["install", "--untrusted", "--from", "github/a/b/c/-/v1", "x.zip"], "does not support nested groups"),
+    ],
+)
+def test_nested_targets_on_the_cli(argv, expected, capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+
+    assert exc.value.code == 1
+    assert expected in " ".join(capsys.readouterr().err.split())
+
+
 def test_install_confirm_passes_origin(monkeypatch, tmp_path) -> None:
     called: dict[str, object] = {}
 
@@ -1989,3 +2130,253 @@ def test_install_help_shows_from(capsys) -> None:
     assert "gtr install -D github/OWNER/REPO" in out
     for removed in ("--owner", "--repo", "--new-tag"):
         assert removed not in out
+
+
+class _TTY(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+class _AppDirConf:
+    def __init__(self, app_dir: Path) -> None:
+        self.app_dir = app_dir
+
+    def get(self, key):
+        return self.app_dir if key == "APP_DIR" else None
+
+
+def _local_zip(monkeypatch, tmp_path: Path) -> Path:
+    from gtr import utils
+
+    monkeypatch.setattr(utils, "CONF", _AppDirConf(tmp_path / "apps"))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    archive = tmp_path / "apps" / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "tool.zip"
+    archive.parent.mkdir(parents=True)
+    with zipfile.ZipFile(archive, "w") as zip_file:
+        zip_file.writestr("tool/bin/tool", "#!/bin/sh\nexit 0\n")
+    return archive
+
+
+def test_yaml_stdout_stays_parseable_when_a_question_is_asked(monkeypatch, capsys, tmp_path) -> None:
+    archive = _local_zip(monkeypatch, tmp_path)
+    monkeypatch.setattr("sys.stdin", _TTY("1\nrun\n"))
+
+    cli.main(["install", "--yaml", str(archive)])
+
+    captured = capsys.readouterr()
+    payload = yaml.safe_load(captured.out)
+    assert payload["link_paths"] == [str(tmp_path / "bin" / "run")]
+    assert "Select executables for launchers" in captured.err
+    assert "Launcher name for bin/tool [swift-protobuf]:" in captured.err
+
+
+def test_install_reports_launchers_and_shortcuts(monkeypatch, capsys, tmp_path) -> None:
+    archive = _local_zip(monkeypatch, tmp_path)
+    monkeypatch.setattr("sys.stdin", _TTY("1\n\n"))
+
+    cli.main(["install", str(archive)])
+
+    captured = capsys.readouterr()
+    executable = archive.parent / "bin" / "tool"
+    shortcut = tmp_path / "home" / ".local" / "share" / "applications" / "gtr-swift-protobuf.desktop"
+    assert captured.out == ""
+    assert f"{SUCCESS} Installed tool.zip as archive into {archive.parent}" in captured.err
+    assert f"{INFO} Launcher {tmp_path / 'bin' / 'swift-protobuf'} -> {executable}" in captured.err
+    assert f"{INFO} Shortcut {shortcut}" in captured.err
+
+
+def test_install_shows_result_notes(monkeypatch, capsys, tmp_path) -> None:
+    info = InstallInfo(
+        source_path=tmp_path / "app.AppImage", destination=tmp_path, extracted_paths=(), kind="appimage",
+        notes=("AppImage marked executable.",),
+    )
+    monkeypatch.setattr(cli, "install", lambda *args, **kwargs: info)
+
+    cli.main(["install", str(tmp_path / "app.AppImage")])
+
+    assert f"{INFO} AppImage marked executable." in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [["-q", "install"], ["install", "--quiet"]])
+def test_quiet_hides_status_but_keeps_handoff(monkeypatch, capsys, tmp_path, argv) -> None:
+    monkeypatch.setattr(cli, "install_from_url", lambda url, **kwargs: _download_install_info(tmp_path))
+    cli.main([*argv, "-D", "https://github.com/apple/swift-protobuf"])
+    assert capsys.readouterr() == ("", "")
+
+    monkeypatch.setattr(cli, "install_from_url", lambda url, **kwargs: _handoff_info(tmp_path))
+    cli.main([*argv, "-D", "https://github.com/apple/swift-protobuf"])
+    assert "gtr does not install system packages" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [["-v", "install"], ["install", "--verbose"]])
+def test_verbose_shows_debug_detail(monkeypatch, capsys, tmp_path, argv) -> None:
+    monkeypatch.setattr(cli, "install_from_url", lambda url, **kwargs: _download_install_info(tmp_path))
+
+    cli.main([*argv, "-D", "https://github.com/apple/swift-protobuf"])
+
+    path = tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0" / "tool.tar.gz"
+    assert f"Removed source {path}" in capsys.readouterr().err
+
+
+def test_verbose_shows_requested_urls(monkeypatch, capsys) -> None:
+    def fake_get(self, url, **kwargs):
+        raise requests.ConnectionError("offline")
+
+    monkeypatch.setattr(requests.Session, "get", fake_get)
+
+    with pytest.raises(SystemExit):
+        cli.main(["release", "latest", "github/apple/swift-protobuf", "-v"])
+
+    assert "GET https://api.github.com/repos/apple/swift-protobuf/releases/latest" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [["-q", "-v", "list"], ["-q", "list", "-v"], ["list", "--quiet", "--verbose"]])
+def test_quiet_and_verbose_together_is_a_usage_error(argv, capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "not allowed with argument" in err or "cannot be used together" in err
+
+
+def test_error_notes_follow_the_error_on_stderr(monkeypatch, capsys, tmp_path) -> None:
+    def fail(url, **kwargs):
+        error = ValueError("Install target already exists")
+        error.add_note(f"Downloaded file kept at {tmp_path / 'tool.zip'}")
+        error.add_note("Retry with: gtr install PATH")
+        raise error
+
+    monkeypatch.setattr(cli, "install_from_url", fail)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["install", "-D", "github/apple/swift-protobuf"])
+
+    captured = capsys.readouterr()
+    assert exc.value.code == 1
+    assert captured.out == ""
+    lines = captured.err.splitlines()
+    assert lines[0].rstrip() == f"{ERROR} Install target already exists"
+    assert lines[1].strip() == f"Downloaded file kept at {tmp_path / 'tool.zip'}"
+    assert lines[2].strip() == "Retry with: gtr install PATH"
+
+
+def test_help_describes_output_streams_and_verbosity(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+
+    out = capsys.readouterr().out
+    assert "-q, --quiet" in out
+    assert "-v, --verbose" in out
+    assert "go to stderr" in out
+
+
+def test_install_help_describes_launcher_name_question(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["install", "--help"])
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert "then each launcher name" in out
+    assert "-q, --quiet" in out
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (["download"], "gitlab/GROUP/SUBGROUP/REPO/-/v1.0.0"),
+        (["install"], "direct/GROUP/SUB/APP/-/TAG"),
+        (["release"], "gitlab/GROUP/SUB/REPO/-/TAG"),
+        (["uninstall"], "SUBGROUP/REPO"),
+    ],
+)
+def test_help_describes_nested_projects(command, expected, capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main([*command, "--help"])
+
+    assert expected in " ".join(capsys.readouterr().out.split())
+
+
+def test_dry_run_shows_gitlab_link_labels(monkeypatch, capsys) -> None:
+    from gtr.remotes import Gitlab
+
+    asset = AssetInfo(1, "gitlab-runner_x86_64.rpm", None, "https://gitlab.com/x", None, None, None, {}, "package: RPM x86_64")
+    release = ReleaseInfo(None, "v19.5.5", None, "https://gitlab.com/r", None, None, "stable", (asset,), {})
+
+    def resolve(self, *args, **kwargs) -> AssetResolution:
+        return AssetResolution(release=release, inputs=SelectionInputs(), asset=asset)
+
+    monkeypatch.setattr(Gitlab, "resolve_asset", resolve)
+
+    cli.main(["download", "--dry-run", "https://gitlab.com/gitlab-org/gitlab-runner/-/releases/v19.5.5/downloads/x.rpm"])
+
+    assert "gitlab-runner_x86_64.rpm [package: RPM x86_64]" in capsys.readouterr().out
+
+
+def test_help_mentions_gitlab(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["config", "--help"])
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert "gitlab.token for gitlab.com" in out and "url/api/v4" in out
+
+
+def test_download_and_install_pass_pre(monkeypatch, tmp_path) -> None:
+    seen: list[object] = []
+
+    def resolve(self, *args, **kwargs):
+        seen.append(kwargs["prerelease"])
+        return AssetResolution(release=_release(), inputs=SelectionInputs(channel="prerelease"), asset=_release().assets[0])
+
+    def fake_resolve_install_url(url, **kwargs):
+        seen.append(kwargs["prerelease"])
+        return AssetResolution(release=_release(), inputs=SelectionInputs(channel="prerelease"), asset=_release().assets[0])
+
+    monkeypatch.setattr(Github, "resolve_asset", resolve)
+    monkeypatch.setattr(cli, "resolve_install_url", fake_resolve_install_url)
+
+    cli.main(["download", "--dry-run", "--pre", "github/apple/swift-protobuf"])
+    cli.main(["install", "-D", "--dry-run", "--pre", "github/apple/swift-protobuf"])
+    cli.main(["download", "--dry-run", "github/apple/swift-protobuf"])
+
+    assert seen == [True, True, False]
+
+
+def test_dry_run_prints_the_channel(monkeypatch, capsys) -> None:
+    release = _release()
+    resolution = AssetResolution(release=release, inputs=SelectionInputs(channel="prerelease"), asset=release.assets[0])
+    monkeypatch.setattr(Github, "resolve_asset", lambda self, *args, **kwargs: resolution)
+
+    cli.main(["download", "--dry-run", "--pre", "github/apple/swift-protobuf"])
+
+    assert "Channel: prerelease" in capsys.readouterr().out
+
+
+def test_install_pre_requires_download(capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["install", "--pre", "./app.zip"])
+    assert exc.value.code == 1
+    assert "--pre requires -D/--download" in capsys.readouterr().err
+
+
+def test_release_latest_pre(monkeypatch, capsys) -> None:
+    seen: list[bool] = []
+
+    def release_for(self, tag, prerelease=False):
+        seen.append(prerelease)
+        return _release()
+
+    monkeypatch.setattr(Github, "_release_for", release_for)
+
+    cli.main(["release", "latest", "--pre", "github/apple/swift-protobuf"])
+    cli.main(["release", "latest", "github/apple/swift-protobuf"])
+
+    assert seen == [True, False]
+    assert capsys.readouterr().out.count("v1.0.0 stable") == 2
+
+
+def test_help_describes_channels(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["install", "--help"])
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert "--pre" in out and "uninstall" in out and "without --pre" in out

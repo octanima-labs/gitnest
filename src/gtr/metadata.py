@@ -185,8 +185,10 @@ def installed_records(data: dict[str, Any]) -> list[InstallRecord]:
 def resolve_repo_key(data: dict[str, Any], name: str) -> str:
     """Return the ``provider/owner/repo`` key that ``name`` identifies.
 
-    ``name`` is a full ``provider/owner/repo`` key, an ``owner/repo`` suffix, or a
-    repository name; the short forms must identify a single repository.
+    ``name`` is a full ``provider/owner/repo`` key or any trailing part of one made of
+    whole ``/``-separated segments (``owner/repo``, ``subgroup/repo``, or the repository
+    name, also for nested owners such as ``group/subgroup``); short forms must identify a
+    single repository.
 
     :raises ValueError: when nothing matches or several repositories match.
     """
@@ -196,12 +198,8 @@ def resolve_repo_key(data: dict[str, Any], name: str) -> str:
     if name in repos:
         return name
     keys = [repo_key for repo_key, repo_data in repos.items() if isinstance(repo_key, str) and isinstance(repo_data, dict)]
-    if name.count("/") >= 2:
-        matches: list[str] = []
-    elif "/" in name:
-        matches = [repo_key for repo_key in keys if repo_key.split("/", maxsplit=1)[-1] == name]
-    else:
-        matches = [repo_key for repo_key in keys if repo_key.rsplit("/", maxsplit=1)[-1] == name]
+    wanted = name.split("/")
+    matches = [repo_key for repo_key in keys if repo_key.split("/")[-len(wanted) :] == wanted]
     if not matches:
         raise ValueError(f"No installed repo matches: {name}")
     if len(matches) > 1:

@@ -43,7 +43,7 @@ class TestLinksLifecycle:
 
     def test_second_record_with_another_launcher(self) -> None:
         result = gtr("install", "-D", "-l", "fd-musl:fd", "--asset-name", "musl", f"{FD}/{self.musl}")
-        assert "Reusing downloaded" in result.stdout
+        assert "Reusing downloaded" in result.stderr
         assert version(BIN_DIR / "fd-musl") == "fd 10.5.0"
         assert sorted(record["tag"] for record in records(FD)) == [self.musl, self.old]
 

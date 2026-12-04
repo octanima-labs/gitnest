@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shlex
@@ -11,7 +12,7 @@ from pathlib import Path, PurePosixPath
 from shutil import move, rmtree
 import subprocess
 import sys
-from typing import Any
+from typing import IO, Any
 
 from packaging.utils import InvalidWheelFilename, parse_wheel_filename
 
@@ -30,6 +31,7 @@ from .metadata import (
     save_metadata,
 )
 from .platforms import (
+    CHANNEL_PRERELEASE,
     AssetSelectionError,
     Platform,
     SelectionInputs,
@@ -41,15 +43,21 @@ from .remotes import (
     AssetInfo,
     AssetResolution,
     DownloadInfo,
-    Github,
+    PARTIAL_SUFFIX,
+    ReleaseRemote,
     Remote,
+    check_owner,
+    format_target,
+    owner_from_dir,
     path_segment,
     providers,
     release_dir,
     require_release_support,
     tag_dir_name,
 )
-from . import platforms, syspkg
+from . import platforms, syspkg, ui
+
+log = logging.getLogger(__name__)
 
 INSTALL_ARCHIVE = "archive"
 INSTALL_WINDOWS_EXECUTABLE = "windows_executable"
@@ -62,6 +70,7 @@ INSTALL_SYSTEM_PACKAGE = "system_package"
 INSTALLER_NAME_MARKERS = ("setup", "installer", "install")
 WINDOWS_EXECUTABLE_SUFFIXES = {".exe", ".bat", ".cmd", ".ps1"}
 PIPX_EXTENSIONS = [".tar", ".tgz", ".tar.gz", ".zip", ".whl"]
+EXTRACT_CHUNK_SIZE = 1024 * 1024
 STDERR_FD = 2  # the process-level stderr; sys.stderr may be a wrapper without a file descriptor
 ZIP_UNIX_SYSTEM = 3  # ZipInfo.create_system for Unix: the high 16 bits of external_attr hold st_mode
 
@@ -167,7 +176,7 @@ class HandoffInfo:
 
 @dataclass(frozen=True)
 class _UrlPlan:
-    github: Github
+    remote: ReleaseRemote
     tag: str | None
     filename: str | None
     source_archive: bool
@@ -177,6 +186,7 @@ class _UrlPlan:
     old_record: InstallRecord | None
     locked_kind: str | None = None
     pattern: str | None = None
+    prerelease: bool = False
 
 
 @dataclass(frozen=True)
@@ -282,8 +292,10 @@ def _untrusted_context(
 ) -> _InstallContext:
     if provider is None or owner is None or repo is None or tag is None:
         raise ValueError("provider, owner, repo, and tag are required for untrusted installs")
-    if provider not in providers():
-        raise ValueError(f"Unknown provider: {provider}. Known providers: {', '.join(sorted(providers()))}")
+    registry = providers()
+    if provider not in registry:
+        raise ValueError(f"Unknown provider: {provider}. Known providers: {', '.join(sorted(registry))}")
+    check_owner(registry[provider], owner)
     return _InstallContext(
         destination=release_dir(_app_dir(), provider, owner, repo, tag),
         provider=provider,
@@ -319,7 +331,7 @@ def _install_context(
     return _InstallContext(
         destination=resolved_source.parent,
         provider=provider_part,
-        owner=owner_part,
+        owner=owner_from_dir(owner_part),
         repo=repo_part,
         tag=tag_part,
     )
@@ -361,6 +373,7 @@ def _delete_source(path: Path, *, keep_source: bool) -> bool:
     if keep_source:
         return False
     path.unlink()
+    log.debug("Removed source %s", path)
     return True
 
 
@@ -598,10 +611,7 @@ def _select_uninstall_record(records: Sequence[InstallRecord]) -> InstallRecord:
     if not sys.stdin.isatty():
         raise _selection_error(records)
 
-    print("Select install record to uninstall:")
-    for index, record in enumerate(records, 1):
-        print(f"{index}. {_record_choice(record)}")
-    selection = input("Selection: ").strip()
+    selection = ui.choose("Select install record to uninstall:", [_record_choice(record) for record in records])
     try:
         selected = int(selection)
     except ValueError as exc:
@@ -618,7 +628,9 @@ def _remove_file_or_link(path: Path) -> tuple[Path | None, Path | None]:
         else:
             path.unlink()
     except FileNotFoundError:
+        log.debug("Already missing: %s", path)
         return None, path
+    log.debug("Removed %s", path)
     return path, None
 
 
@@ -640,9 +652,10 @@ def _pipx_uninstall(pipx_name: str) -> tuple[int, int, str | None]:
     Any other failure raises, so the caller keeps the install record and files.
     """
     try:
-        process_id, exit_code, output = _run_process_output(
-            [sys.executable, "-m", "pipx", "uninstall", pipx_name]
-        )
+        with ui.spinner(f"Running pipx uninstall {pipx_name}"):
+            process_id, exit_code, output = _run_process_output(
+                [sys.executable, "-m", "pipx", "uninstall", pipx_name]
+            )
     except OSError as exc:
         raise RuntimeError(f"pipx uninstall could not be started for {pipx_name}: {exc}") from exc
     output = output.strip()
@@ -741,6 +754,8 @@ def _tag_content_counts(tag_path: Path) -> dict[str, int]:
     except FileNotFoundError:
         return counts
     for child in children:
+        if child.name.endswith(PARTIAL_SUFFIX) and child.is_file():
+            continue  # an interrupted download, never a usable item
         kind = _list_item_kind(child)
         counts[kind] = counts.get(kind, 0) + 1
     return counts
@@ -795,7 +810,7 @@ def _scan_downloads(groups: _ListGroups, app_dir: Path) -> None:
                     _add_list_item(
                         groups,
                         provider=provider,
-                        owner=owner_path.name,
+                        owner=owner_from_dir(owner_path.name),
                         repo=repo_path.name,
                         tag=tag_path.name,
                         tag_path=tag_path,
@@ -1109,20 +1124,50 @@ def _select_links(
     if no_links or not candidates or not sys.stdin.isatty():
         return ()
 
-    print(f"Select executables for launchers in {_bin_dir()} and user-menu shortcuts:")
-    for index, candidate in enumerate(candidates, start=1):
-        print(f"{index}. {candidate.relative_to(destination)}")
-    selection = input("Selection: ").strip()
+    selection = ui.choose(
+        f"Select executables for launchers in {_bin_dir()} and user-menu shortcuts (Enter for none):",
+        [str(candidate.relative_to(destination)) for candidate in candidates],
+    )
     if not selection:
         return ()
     selected = _parse_selection(selection, candidates)
-    names = _launcher_names(repo, selected)
+    names: list[str] = []
+    for proposal, target in zip(_launcher_names(repo, selected), selected, strict=True):
+        names.append(
+            ui.ask(
+                f"Launcher name for {target.relative_to(destination)}",
+                proposal,
+                validate=lambda name: _launcher_name_problem(name, names),
+            )
+        )
     return tuple(zip(names, selected, strict=True))
+
+
+def _launcher_name_problem(name: str, chosen: Sequence[str]) -> str | None:
+    """Return why ``name`` cannot name a new launcher, or ``None`` when it can."""
+    try:
+        _path_segment(name, "launcher name")
+    except ValueError:
+        return f"{name!r} is not a valid launcher name: use one file name without path separators."
+    if name in chosen:
+        return f"Launcher name {name} is already chosen for another executable."
+    for path in _launcher_targets((name,)):
+        if _path_taken(path):
+            return f"Launcher name {name} is taken: {path} already exists."
+    return None
 
 
 def _make_executable(path: Path) -> None:
     if sys.platform != "win32":
         path.chmod(path.stat().st_mode | 0o111)
+
+
+def _copy_stream(source: IO[bytes], target: Path, advance: Callable[[int], None]) -> None:
+    """Write ``source`` to the new file ``target`` in chunks, reporting each chunk to ``advance``."""
+    with target.open("xb") as file:
+        while chunk := source.read(EXTRACT_CHUNK_SIZE):
+            file.write(chunk)
+            advance(len(chunk))
 
 
 def _copy_exec_bits(path: Path, member_mode: int) -> None:
@@ -1313,7 +1358,9 @@ def _create_launchers(
             executable_paths.append(target)
             link_paths.append(_create_bin_link(launcher_name, target))
             shortcut_paths.append(_create_shortcut(launcher_name, target))
+            log.debug("Created launcher %s and shortcut %s for %s", link_paths[-1], shortcut_paths[-1], target)
     except BaseException:
+        log.debug("Removing launchers created before the failure")
         _remove_paths((*link_paths, *shortcut_paths))
         raise
     return tuple(executable_paths), tuple(link_paths), tuple(shortcut_paths)
@@ -1502,7 +1549,7 @@ def _local_package_error(
         return ValueError(f"gtr does not install system packages, and {exc}.")
     context: str | None = None
     if untrusted:
-        context = f"{provider or 'PROVIDER'}/{owner or 'OWNER'}/{repo or 'REPO'}/{tag or 'TAG'}"
+        context = format_target(provider or "PROVIDER", owner or "OWNER", repo or "REPO", tag or "TAG")
     else:
         try:
             _install_context(path)
@@ -1635,7 +1682,8 @@ def uninstall(
     if keep_source:
         kept_paths.append(record.destination)
     elif remove_destination:
-        removed, missing = _remove_paths((record.destination,))
+        with ui.spinner(f"Removing {record.destination}"):
+            removed, missing = _remove_paths((record.destination,))
         removed_paths.extend(removed)
         missing_paths.extend(missing)
     else:
@@ -1979,9 +2027,10 @@ def _plan_url_install(
     install_id: str | None,
     interactive: bool,
     tag: str | None = None,
+    prerelease: bool = False,
 ) -> _UrlPlan:
     target = Remote.parse_target(url)
-    github = require_release_support(target.remote, "Install from URL")
+    remote = require_release_support(target.remote, "Install from URL")
     if target.kind == "commit":
         raise ValueError(
             f"Commit URLs cannot be installed: {url}. Use a repository, release, tag, or release asset URL."
@@ -2004,14 +2053,15 @@ def _plan_url_install(
     locked_kind: str | None = None
     user_kind = ext or (pattern_extension(pattern) if pattern else None)
     if update:
-        owner, repo = github._repo_path()
+        owner, repo = remote._repo_path()
         data = load_metadata(_metadata_file())
-        repo_key = make_repo_key(github.name or "github", owner, repo)
+        repo_key = make_repo_key(remote.name or "github", owner, repo)
         old_record = _select_update_record(data, repo_key, install_id, interactive=interactive, tag=tag)
         old_kind = str(old_record.data.get("kind"))
         if old_kind != INSTALL_SYSTEM_PACKAGE:  # system packages update by download and handoff
             _check_update_kind(old_kind)  # before resolving and downloading anything
         recorded = SelectionInputs.from_record(old_record.data.get("selection"))
+        prerelease = prerelease or (recorded is not None and recorded.channel == CHANNEL_PRERELEASE)
         requested = _selection_requested(target_os, arch, ext, filters) or pattern is not None
         if not requested and recorded is not None and recorded.os:
             target_os, arch, libc, ext, filters = recorded.os, recorded.arch, recorded.libc, recorded.ext, recorded.filters
@@ -2023,7 +2073,7 @@ def _plan_url_install(
                 ext = locked_kind
 
     return _UrlPlan(
-        github=github,
+        remote=remote,
         tag=target.tag,
         filename=target.filename if target.kind == "asset" else None,
         source_archive=target.kind == "archive",
@@ -2033,11 +2083,12 @@ def _plan_url_install(
         old_record=old_record,
         locked_kind=locked_kind,
         pattern=pattern,
+        prerelease=prerelease,
     )
 
 
 def _resolve_plan(plan: _UrlPlan) -> AssetResolution:
-    return plan.github.resolve_asset(
+    return plan.remote.resolve_asset(
         plan.tag,
         plan.ext,
         platform=plan.platform,
@@ -2046,6 +2097,7 @@ def _resolve_plan(plan: _UrlPlan) -> AssetResolution:
         source_archive=plan.source_archive,
         install_packages=True,
         pattern=plan.pattern,
+        prerelease=plan.prerelease,
     )
 
 
@@ -2059,13 +2111,15 @@ def resolve_install_url(
     update: bool = False,
     install_id: str | None = None,
     tag: str | None = None,
+    prerelease: bool = False,
 ) -> AssetResolution:
     """Resolve what :func:`install_from_url` would download, without side effects.
 
-    Used for dry runs. Accepts the same ``url`` forms as :func:`install_from_url`.
-    With ``update=True`` the recorded selection inputs of the old install are
-    applied as they would be for a real update; ``tag`` and ``install_id`` select
-    the old record, and an ambiguous old record raises instead of prompting.
+    Used for dry runs. Accepts the same ``url`` forms and ``prerelease`` as
+    :func:`install_from_url`. With ``update=True`` the recorded selection inputs and
+    channel of the old install are applied as they would be for a real update; ``tag``
+    and ``install_id`` select the old record, and an ambiguous old record raises
+    instead of prompting.
     """
     plan = _plan_url_install(
         url,
@@ -2077,6 +2131,7 @@ def resolve_install_url(
         install_id=install_id,
         interactive=False,
         tag=tag,
+        prerelease=prerelease,
     )
     return _resolve_plan(plan)
 
@@ -2099,6 +2154,7 @@ def install_from_url(
     choose: Callable[[Sequence[AssetInfo]], AssetInfo] | None = None,
     tag: str | None = None,
     ignore_platform: bool = False,
+    prerelease: bool = False,
 ) -> DownloadInstallInfo:
     """Download a GitHub release asset into the trusted layout, then install or update it.
 
@@ -2119,6 +2175,10 @@ def install_from_url(
     :param install_id: old install record ID for updates.
     :param choose: callback that picks one asset when several fit; ties raise without it.
     :param tag: old install record tag for updates.
+    :param prerelease: without a tag in ``url``, include pre-releases when choosing the
+        latest release. The record stores the channel (``stable`` or ``prerelease``);
+        updates keep the recorded channel and ``prerelease=True`` switches it to
+        ``prerelease``. Only a new install without ``prerelease`` returns it to stable.
 
     The install record's ``origin`` is the URL of the downloaded (or reused) asset or
     source archive, not ``url``.
@@ -2141,6 +2201,7 @@ def install_from_url(
         install_id=install_id,
         interactive=sys.stdin.isatty(),
         tag=tag,
+        prerelease=prerelease,
     )
     resolution = _resolve_plan(plan)
     if plan.old_record is not None:
@@ -2168,7 +2229,7 @@ def install_from_url(
             syspkg.manager_for(exact_kind)
 
     try:
-        download = plan.github.download_asset(
+        download = plan.remote.download_asset(
             plan.tag,
             plan.ext,
             platform=plan.platform,
@@ -2180,6 +2241,7 @@ def install_from_url(
             release=resolution.release,
             install_packages=True,
             pattern=plan.pattern,
+            prerelease=plan.prerelease,
         )
     except AssetSelectionError as exc:
         if plan.locked_kind is not None:
@@ -2227,6 +2289,7 @@ def install_from_url(
 
 def _rollback_extracted(destination: Path, extracted: Sequence[Path], *, destination_existed: bool) -> None:
     """Remove files and directories an archive install created, so the install can be retried."""
+    log.debug("Removing %d extracted paths from %s after a failed install", len(extracted), destination)
     directories: set[Path] = set()
     for path in reversed(extracted):
         parent = path.parent
@@ -2294,20 +2357,24 @@ def install_tar(
         destination_existed = destination.exists()
         destination.mkdir(parents=True, exist_ok=True)
         extracted: list[Path] = []
-        for member in tar_members:
-            target = targets.get(member.name)
-            if target is None:
-                continue
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=False)
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                file_obj = archive.extractfile(member)
-                if file_obj is None:
-                    raise ValueError(f"Could not extract archive member: {member.name}")
-                target.write_bytes(file_obj.read())
-                _copy_exec_bits(target, member.mode)
-            extracted.append(target)
+        total = sum(member.size for member in tar_members if member.isfile() and member.name in targets)
+        with ui.progress_bytes(f"Extracting {path.name}", total) as advance:
+            for member in tar_members:
+                target = targets.get(member.name)
+                if target is None:
+                    continue
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=False)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    file_obj = archive.extractfile(member)
+                    if file_obj is None:
+                        raise ValueError(f"Could not extract archive member: {member.name}")
+                    with file_obj:
+                        _copy_stream(file_obj, target, advance)
+                    _copy_exec_bits(target, member.mode)
+                extracted.append(target)
+    log.debug("Extracted %d entries from %s into %s", len(extracted), path, destination)
 
     executable_paths, link_paths, shortcut_paths = _create_archive_launchers(
         context, extracted, destination_existed=destination_existed, links=links, no_links=no_links
@@ -2355,18 +2422,22 @@ def install_zip(
         destination_existed = destination.exists()
         destination.mkdir(parents=True, exist_ok=True)
         extracted: list[Path] = []
-        for member in zip_members:
-            target = targets.get(member.filename)
-            if target is None:
-                continue
-            if member.is_dir():
-                target.mkdir(parents=True, exist_ok=False)
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(archive.read(member))
-                if member.create_system == ZIP_UNIX_SYSTEM:
-                    _copy_exec_bits(target, member.external_attr >> 16)
-            extracted.append(target)
+        total = sum(member.file_size for member in zip_members if not member.is_dir() and member.filename in targets)
+        with ui.progress_bytes(f"Extracting {path.name}", total) as advance:
+            for member in zip_members:
+                target = targets.get(member.filename)
+                if target is None:
+                    continue
+                if member.is_dir():
+                    target.mkdir(parents=True, exist_ok=False)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.open(member) as file_obj:
+                        _copy_stream(file_obj, target, advance)
+                    if member.create_system == ZIP_UNIX_SYSTEM:
+                        _copy_exec_bits(target, member.external_attr >> 16)
+                extracted.append(target)
+    log.debug("Extracted %d entries from %s into %s", len(extracted), path, destination)
 
     executable_paths, link_paths, shortcut_paths = _create_archive_launchers(
         context, extracted, destination_existed=destination_existed, links=links, no_links=no_links
@@ -2402,6 +2473,7 @@ def install_wheel(
     venv_root = Path(str(venv)).expanduser().absolute()
     command = [str(python), "-m", "pip", "install", str(source_path)]
 
+    log.info("Running: %s", shlex.join(command))
     try:
         process_id, exit_code = _run_process(command)
     except OSError as exc:
@@ -2485,7 +2557,10 @@ def install_pipx(
         extracted_paths = extracted.extracted_paths
 
     try:
-        process_id, exit_code, output = _run_process_output(_pipx_command(install_source, suffix))
+        command = _pipx_command(install_source, suffix)
+        log.debug("Running: %s", shlex.join(command))
+        with ui.spinner(f"Running pipx install {Path(install_source).name}"):
+            process_id, exit_code, output = _run_process_output(command)
     except OSError as exc:
         return InstallInfo(
             source_path=source_path,
@@ -2583,6 +2658,7 @@ def install_windows(
         command = [str(source_path)]
 
     installed_before = _snapshot_installed_programs()
+    log.info("Running: %s", shlex.join(command))
     try:
         process_id, exit_code = _run_installer(command)
     except OSError as exc:

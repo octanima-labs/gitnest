@@ -15,6 +15,7 @@ from rich.console import Console, Group
 from rich.markup import escape
 from rich.panel import Panel
 
+from . import ui
 from .config import CONF
 from .platforms import SELECTION_HINT, Platform, resolve_platform
 from .remotes import (
@@ -23,11 +24,12 @@ from .remotes import (
     AssetResolution,
     CommitInfo,
     DownloadInfo,
-    Github,
     ReleaseInfo,
+    ReleaseRemote,
     Remote,
-    RemoteURLTarget,
     TagInfo,
+    explain_http_error,
+    format_target,
     require_release_support,
 )
 from .utils import (
@@ -46,6 +48,8 @@ from .utils import (
     resolve_install_url,
     uninstall,
 )
+
+log = ui.cli_logger()
 
 
 @dataclass(frozen=True)
@@ -66,7 +70,7 @@ def _model(value: Any) -> Any:
 
 
 def _print_yaml(value: Any) -> None:
-    print(yaml.safe_dump(_model(value), sort_keys=False).rstrip())
+    ui.out(yaml.safe_dump(_model(value), sort_keys=False).rstrip())
 
 
 def _print_commits(commits: Sequence[CommitInfo], *, yaml_output: bool) -> None:
@@ -74,7 +78,7 @@ def _print_commits(commits: Sequence[CommitInfo], *, yaml_output: bool) -> None:
         _print_yaml(commits)
         return
     for commit in commits:
-        print(commit)
+        ui.out(str(commit))
 
 
 def _print_tags(tags: Sequence[TagInfo], *, yaml_output: bool) -> None:
@@ -82,7 +86,7 @@ def _print_tags(tags: Sequence[TagInfo], *, yaml_output: bool) -> None:
         _print_yaml(tags)
         return
     for tag in tags:
-        print(f"{tag.name} {tag.sha}")
+        ui.out(f"{tag.name} {tag.sha}")
 
 
 def _print_releases(releases: Sequence[ReleaseInfo], *, yaml_output: bool) -> None:
@@ -90,22 +94,13 @@ def _print_releases(releases: Sequence[ReleaseInfo], *, yaml_output: bool) -> No
         _print_yaml(releases)
         return
     for release in releases:
-        print(f"{release.tag_name} {release.classification} {release.name or ''}".rstrip())
-
-
-def _print_selected(download: DownloadInfo) -> None:
-    selection = download.selection
-    if download.asset is not None and selection is not None and selection.os and selection.arch:
-        target = Platform(os=selection.os, arch=selection.arch, libc=selection.libc)
-        print(f"Selected {download.filename} for {target}")
+        ui.out(f"{release.tag_name} {release.classification} {release.name or ''}".rstrip())
 
 
 def _print_download(download: DownloadInfo, *, yaml_output: bool) -> None:
+    # The selection and the download are reported by the library when they happen.
     if yaml_output:
         _print_yaml(download)
-        return
-    _print_selected(download)
-    print(f"Downloaded {download.filename} to {download.path}")
 
 
 def _download_summary(download: DownloadInfo) -> dict[str, Any]:
@@ -128,31 +123,34 @@ def _print_resolution(resolution: AssetResolution, *, yaml_output: bool) -> None
         return
     platform = report["platform"]
     target = f" for {Platform(**platform)}" if platform is not None else ""
-    print(f"Release {report['release']}{target}")
+    ui.out(f"Release {report['release']}{target}")
+    if report.get("channel"):
+        ui.out(f"Channel: {report['channel']}")
     if report["pattern"]:
-        print(f"Pattern: {report['pattern']}")
+        ui.out(f"Pattern: {report['pattern']}")
     for item in report["assets"]:
         reason = f" ({item['reason']})" if item["reason"] else ""
-        print(f"  {item['status']:<9}  {item['name']}{reason}")
+        label = f" [{item['label']}]" if item.get("label") else ""
+        ui.out(f"  {item['status']:<9}  {item['name']}{label}{reason}")
     if report["preference"]:
-        print(f"Decided by preference: {report['preference']}")
+        ui.out(f"Decided by preference: {report['preference']}")
     if report["variant"]:
-        print(f"Tie broken by variant: {report['variant']}")
+        ui.out(f"Tie broken by variant: {report['variant']}")
     if report["ignored_preferences"] and platform is not None:
-        print(f"Ignored on {platform['os']}: {', '.join(report['ignored_preferences'])}")
+        ui.out(f"Ignored on {platform['os']}: {', '.join(report['ignored_preferences'])}")
     for note in report["preference_notes"]:
-        print(f"Preference {note}")
+        ui.out(f"Preference {note}")
     result = report["result"]
     if result == "selected":
-        print(f"Result: selected {report['selected']}")
+        ui.out(f"Result: selected {report['selected']}")
     elif result == "exact":
-        print(f"Result: exact asset {report['selected']}")
+        ui.out(f"Result: exact asset {report['selected']}")
     elif result == "source_archive":
-        print(f"Result: source archive {report['source_url']}")
+        ui.out(f"Result: source archive {report['source_url']}")
     elif result == "ambiguous":
-        print(f"Result: ambiguous between {', '.join(report['candidates'])}. {SELECTION_HINT}")
+        ui.out(f"Result: ambiguous between {', '.join(report['candidates'])}. {SELECTION_HINT}")
     else:
-        print(f"Result: no matching asset. {SELECTION_HINT}")
+        ui.out(f"Result: no matching asset. {SELECTION_HINT}")
 
 
 def _print_download_install(info: DownloadInstallInfo, *, yaml_output: bool) -> None:
@@ -166,14 +164,9 @@ def _print_download_install(info: DownloadInstallInfo, *, yaml_output: bool) -> 
             payload["install"] = info.install
         _print_yaml(payload)
         return
-    download = info.download
-    _print_selected(download)
-    if download.reused:
-        print(f"Reusing downloaded {download.filename} at {download.path}")
-    else:
-        print(f"Downloaded {download.filename} to {download.path}")
+    # The selection and the download are reported by the library when they happen.
     if info.handoff is not None:
-        print(f"gtr does not install system packages. Run:\n  {info.handoff.command}")
+        log.warning("gtr does not install system packages. Run:\n  %s", info.handoff.command)
     elif info.update is not None:
         _print_update(info.update, yaml_output=False)
     elif info.install is not None:
@@ -181,10 +174,7 @@ def _print_download_install(info: DownloadInstallInfo, *, yaml_output: bool) -> 
 
 
 def _prompt_asset(candidates: Sequence[AssetInfo]) -> AssetInfo:
-    print("Several release assets fit. Select one:")
-    for index, candidate in enumerate(candidates, 1):
-        print(f"{index}. {candidate.name}")
-    selection = input("Selection: ").strip()
+    selection = ui.choose("Several release assets fit. Select one:", [candidate.name for candidate in candidates])
     try:
         selected = int(selection)
     except ValueError as exc:
@@ -235,30 +225,57 @@ def _selection_options(args: Namespace, *, include_dry_run: bool = False) -> lis
     ]
     if include_dry_run:
         options.append(("--dry-run", args.dry_run))
+        options.append(("--pre", args.pre))
     return [name for name, value in options if value]
+
+
+def _log_notes(notes: Sequence[str]) -> None:
+    for note in notes:
+        log.info("%s", note)
+
+
+def _log_install_details(info: InstallInfo) -> None:
+    """Report the launchers and shortcuts an install created, then its notes."""
+    if len(info.link_paths) == len(info.executable_paths):
+        for link, executable in zip(info.link_paths, info.executable_paths, strict=True):
+            log.info("Launcher %s -> %s", link, executable)
+    else:
+        for link in info.link_paths:
+            log.info("Launcher %s", link)
+    for shortcut in info.shortcut_paths:
+        log.info("Shortcut %s", shortcut)
+    if info.source_removed:
+        log.debug("Removed source %s", info.source_path)
+    if info.exit_code is not None:
+        log.debug("Process %s exited with code %s", info.process_id, info.exit_code)
+    _log_notes(info.notes)
 
 
 def _print_install(info: InstallInfo, *, yaml_output: bool) -> None:
     if yaml_output:
         _print_yaml(info)
         return
-    process = ""
-    if info.exit_code is not None:
-        process = f" exit_code={info.exit_code}"
-    print(
-        f"Installed {info.source_path.name} as {info.kind} into {info.destination} "
-        f"source_removed={info.source_removed}{process}"
-    )
+    log.log(ui.SUCCESS, "Installed %s as %s into %s", info.source_path.name, info.kind, info.destination)
+    _log_install_details(info)
 
 
 def _print_update(info: UpdateInfo, *, yaml_output: bool) -> None:
     if yaml_output:
         _print_yaml(info)
         return
-    print(
-        f"Updated {info.provider}/{info.owner}/{info.repo} {info.old_tag} -> {info.new_tag} "
-        f"old_id={info.old_install_id} new_kind={info.install.kind}"
+    log.log(
+        ui.SUCCESS,
+        "Updated %s/%s/%s %s -> %s as %s into %s",
+        info.provider,
+        info.owner,
+        info.repo,
+        info.old_tag,
+        info.new_tag,
+        info.install.kind,
+        info.install.destination,
     )
+    _log_install_details(info.install)
+    _log_notes((*info.uninstall.notes, *info.notes))
 
 
 def _print_uninstall(info: UninstallInfo, *, yaml_output: bool) -> None:
@@ -266,13 +283,22 @@ def _print_uninstall(info: UninstallInfo, *, yaml_output: bool) -> None:
         _print_yaml(info)
         return
     if info.handoff_command is not None:
-        print(f"gtr does not remove system packages. Run:\n  {info.handoff_command}")
+        log.warning("gtr does not remove system packages. Run:\n  %s", info.handoff_command)
         return
-    pipx = f" pipx_exit_code={info.pipx_exit_code}" if info.pipx_exit_code is not None else ""
-    print(
-        f"Uninstalled {info.provider}/{info.owner}/{info.repo} {info.tag} id={info.install_id} "
-        f"removed_paths={len(info.removed_paths)} kept_paths={len(info.kept_paths)}{pipx}"
+    log.log(
+        ui.SUCCESS,
+        "Uninstalled %s/%s/%s %s (id %s)",
+        info.provider,
+        info.owner,
+        info.repo,
+        info.tag,
+        info.install_id,
     )
+    for path in info.removed_paths:
+        log.debug("Removed %s", path)
+    if info.pipx_exit_code is not None:
+        log.debug("pipx uninstall exited with code %s", info.pipx_exit_code)
+    _log_notes(info.notes)
 
 
 def _origin_label(origin: str) -> str:
@@ -328,9 +354,10 @@ def _print_ensure_path(info: EnsurePathInfo, *, yaml_output: bool) -> None:
         return
     if info.changed:
         target = info.modified_path or info.registry_key or info.method
-        print(f"Added {info.target_path} to PATH via {target}")
-    else:
-        print(f"PATH already includes {info.target_path} via {info.method}")
+        log.log(ui.SUCCESS, "Added %s to PATH via %s", info.target_path, target)
+    elif not info.notes:
+        log.info("PATH already includes %s via %s", info.target_path, info.method)
+    _log_notes(info.notes)
 
 
 def _print_config_edit(info: ConfigEditInfo, *, yaml_output: bool) -> None:
@@ -338,9 +365,9 @@ def _print_config_edit(info: ConfigEditInfo, *, yaml_output: bool) -> None:
         _print_yaml(info)
         return
     if info.path is None:
-        print("Configuration editor closed")
+        log.info("Configuration editor closed")
     else:
-        print(f"Configuration editor closed: {info.path}")
+        log.info("Configuration editor closed: %s", info.path)
 
 
 def _write_commit_csv(path: Path, commits: Sequence[CommitInfo]) -> None:
@@ -351,50 +378,40 @@ def _write_commit_csv(path: Path, commits: Sequence[CommitInfo]) -> None:
             writer.writerow({"sha": commit.sha, "message": commit.message, "date": commit.date})
 
 
-def _url_target(args: Namespace, command: str) -> RemoteURLTarget | None:
-    url = getattr(args, "url", None)
-    if url is None:
-        return None
-    if getattr(args, "owner", None) is not None or getattr(args, "repo", None) is not None:
-        raise ValueError("--url cannot be used with --owner or --repo")
-    target = Remote.parse_url_target(url)
-    require_release_support(target.remote, command)
-    return target
-
-
-def _github(args: Namespace, command: str) -> tuple[Github, RemoteURLTarget | None]:
-    target = _url_target(args, command)
-    if target is not None:
-        return require_release_support(target.remote, command), target
-    if args.owner is None or args.repo is None:
-        raise ValueError("--owner and --repo are required unless --url is provided")
-    return Github(owner=args.owner, repo=args.repo), None
-
-
-def _target_tag(target: RemoteURLTarget | None, explicit: str | None, *, name: str = "TAG") -> str:
-    if target is not None:
-        if explicit is not None:
-            raise ValueError(f"--url cannot be used with {name}")
-        if target.tag is None:
-            raise ValueError(f"--url must include a tag for {name}")
-        return target.tag
-    if explicit is None:
-        raise ValueError(f"{name} is required unless --url includes a tag")
-    return explicit
+def _lookup_target(args: Namespace, command: str, *, tagged: bool) -> tuple[ReleaseRemote, str | None]:
+    """Return the remote and tag of a tag/release lookup ``TARGET``; ``tagged`` is true for ``get``."""
+    text = args.target
+    target = Remote.parse_target(text)
+    remote = require_release_support(target.remote, command)
+    if target.kind == "commit":
+        raise ValueError(f"{command} takes a repository, tag, or release, not a commit URL: {text}")
+    if target.kind in {"asset", "archive"} or target.ext is not None or target.pattern is not None or text.endswith("/*"):
+        raise ValueError(f"Lookups take no selector or file: {text}. Use PROVIDER/OWNER/REPO[/TAG].")
+    action = getattr(args, "tag_command", None) or getattr(args, "release_command", None)
+    group = "tag" if getattr(args, "tag_command", None) else "release"
+    if tagged and target.tag is None:
+        raise ValueError(f"{group} get needs a tag: PROVIDER/OWNER/REPO/TAG, got {text}")
+    if not tagged and target.tag is not None:
+        raise ValueError(f"{group} {action} takes no tag. To look up one tag, run: gtr {group} get {text}")
+    return remote, target.tag
 
 
 def _track(args: Namespace) -> None:
-    if args.url is not None:
-        if args.owner is not None or args.repo is not None or args.commits:
-            raise ValueError("--url cannot be used with --owner, --repo, or commits")
-        commits = Remote.track_commit_url(args.url)
+    if args.repo is not None:
+        if any(_is_url(value) for value in args.commits):
+            raise ValueError("--repo cannot be used with commit URLs; pass commit IDs with --repo")
+        if not args.commits:
+            raise ValueError("At least one commit ID is required with --repo")
+        target = Remote.parse_release_target(args.repo)
+        if target.tag is not None or target.ext is not None or target.pattern is not None or args.repo.endswith("/*"):
+            raise ValueError(f"--repo takes PROVIDER/OWNER/REPO, got {args.repo}")
+        commits = require_release_support(target.remote, "Commit tracking").track_commit(*args.commits)
     elif not args.commits:
-        raise ValueError("At least one commit ID or URL is required")
-    elif (args.owner is None) != (args.repo is None):
-        raise ValueError("--owner and --repo must be provided together")
-    elif args.owner and args.repo:
-        commits = Github(owner=args.owner, repo=args.repo).track_commit(*args.commits)
+        raise ValueError("At least one commit URL, or commit IDs with --repo PROVIDER/OWNER/REPO, is required")
     else:
+        ids = [value for value in args.commits if not _is_url(value)]
+        if ids:
+            raise ValueError(f"Commit IDs need --repo PROVIDER/OWNER/REPO: {', '.join(ids)}")
         commits = []
         for url in args.commits:
             commits.extend(Remote.track_commit_url(url))
@@ -405,25 +422,23 @@ def _track(args: Namespace) -> None:
 
 
 def _tag(args: Namespace) -> None:
-    github, target = _github(args, "Tag lookup")
+    remote, tag = _lookup_target(args, "Tag lookup", tagged=args.tag_command == "get")
     if args.tag_command == "list":
-        _print_tags(github.list_tags(), yaml_output=args.yaml)
+        _print_tags(remote.list_tags(), yaml_output=args.yaml)
     elif args.tag_command == "latest":
-        _print_tags([github.get_latest_tag()], yaml_output=args.yaml)
+        _print_tags([remote.get_latest_tag()], yaml_output=args.yaml)
     elif args.tag_command == "get":
-        tag = _target_tag(target, args.tag)
-        _print_tags([github.get_tag(tag)], yaml_output=args.yaml)
+        _print_tags([remote.get_tag(tag)], yaml_output=args.yaml)
 
 
 def _release(args: Namespace) -> None:
-    github, target = _github(args, "Release lookup")
+    remote, tag = _lookup_target(args, "Release lookup", tagged=args.release_command == "get")
     if args.release_command == "list":
-        _print_releases(github.list_releases(), yaml_output=args.yaml)
+        _print_releases(remote.list_releases(), yaml_output=args.yaml)
     elif args.release_command == "latest":
-        _print_releases([github.get_latest_release()], yaml_output=args.yaml)
-    elif args.release_command == "get":
-        tag = _target_tag(target, args.tag)
-        _print_releases([github.get_release(tag)], yaml_output=args.yaml)
+        _print_releases([remote._release_for(None, prerelease=args.pre)], yaml_output=args.yaml)
+    elif args.release_command == "get" and tag is not None:
+        _print_releases([remote.get_release(tag)], yaml_output=args.yaml)
 
 
 def _download(args: Namespace) -> None:
@@ -462,6 +477,7 @@ def _download(args: Namespace) -> None:
             filename=filename,
             source_archive=source_archive,
             pattern=pattern,
+            prerelease=args.pre,
         )
         _print_resolution(resolution, yaml_output=args.yaml)
         return
@@ -474,6 +490,7 @@ def _download(args: Namespace) -> None:
         source_archive=source_archive,
         choose=_asset_chooser(),
         pattern=pattern,
+        prerelease=args.pre,
     )
     _print_download(download, yaml_output=args.yaml)
 
@@ -524,6 +541,7 @@ def _install_download(args: Namespace) -> None:
             update=args.update,
             install_id=args.id,
             tag=args.tag,
+            prerelease=args.pre,
         )
         _print_resolution(resolution, yaml_output=args.yaml)
         return
@@ -544,6 +562,7 @@ def _install_download(args: Namespace) -> None:
         install_id=args.id,
         choose=_asset_chooser(),
         tag=args.tag,
+        prerelease=args.pre,
     )
     _print_download_install(info, yaml_output=args.yaml)
 
@@ -582,10 +601,15 @@ def _install_confirm(args: Namespace) -> None:
     if args.yaml:
         _print_yaml(info)
         return
-    print(
-        f"Confirmed {info.package_manager} package {info.package_name} {info.package_version} "
-        f"into {info.destination} source_removed={info.source_removed}"
+    log.log(
+        ui.SUCCESS,
+        "Confirmed %s package %s %s into %s",
+        info.package_manager,
+        info.package_name,
+        info.package_version,
+        info.destination,
     )
+    _log_notes(info.notes)
 
 
 def _install(args: Namespace) -> None:
@@ -604,7 +628,7 @@ def _install(args: Namespace) -> None:
         target = Remote.parse_release_target(args.path)
         if target.remote.name == DIRECT:
             direct_owner, direct_repo = target.remote._repo_path()
-            context = f"direct/{direct_owner}/{direct_repo}/{target.tag or 'TAG'}"
+            context = format_target(DIRECT, direct_owner, direct_repo, target.tag or "TAG")
             raise ValueError(
                 f"PATH is a release target: {args.path}. Direct apps are downloaded manually; install the "
                 f"downloaded file with: gtr install --untrusted --from {context} PATH"
@@ -692,10 +716,12 @@ def _config(args: Namespace) -> None:
     )
 
 
-def _add_repo_args(parser: ArgumentParser) -> None:
-    parser.add_argument("--owner", help="GitHub owner; required with --repo unless --url is used")
-    parser.add_argument("--repo", help="GitHub repository name; required with --owner unless --url is used")
-    parser.add_argument("--url", help="GitHub URL supplying repository and optional tag; replaces explicit selectors")
+def _add_lookup_target(parser: ArgumentParser, *, tagged: bool) -> None:
+    if tagged:
+        help_text = "release target PROVIDER/OWNER/REPO/TAG, or a URL naming a tag or release"
+    else:
+        help_text = "release target PROVIDER/OWNER/REPO, or a repository URL"
+    parser.add_argument("target", metavar="TARGET", help=help_text)
 
 
 def _add_selection_args(parser: ArgumentParser, *, scope: str) -> None:
@@ -720,95 +746,132 @@ def _add_selection_args(parser: ArgumentParser, *, scope: str) -> None:
         action="store_true",
         help=f"show the platform, every asset, and the selection without downloading{scope}",
     )
+    parser.add_argument(
+        "--pre",
+        action="store_true",
+        help=f"without a tag, include pre-releases when choosing the latest release (default: newest stable; "
+        f"GitLab tags such as -rc1, b2, .dev3 count as pre-releases){scope}",
+    )
 
 
 def _parser() -> ArgumentParser:
     parser = ArgumentParser(
         prog="gtr",
-        description="Track GitHub commits, inspect releases, and download and manage app assets.",
+        description=(
+            "Track commits, inspect releases, and download and manage app assets from GitHub\n"
+            "and GitLab.\n\n"
+            "Data (tag, release, track, list, --dry-run reports, and every --yaml document)\n"
+            "goes to stdout. Status messages, progress bars, spinners, questions, warnings,\n"
+            "and errors go to stderr; progress appears only when stderr is a terminal.\n"
+            "-q/--quiet and -v/--verbose work before or after the command name."
+        ),
         formatter_class=RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
             "  gtr install -D github/astral-sh/uv\n"
-            "  gtr release latest --owner astral-sh --repo uv\n"
+            "  gtr release latest github/astral-sh/uv\n"
             "  gtr list --installed\n"
             "  gtr download --help\n\n"
             "Use gtr COMMAND --help for command details.\n"
             "For tag/release YAML output, place --yaml before the action:\n"
-            "  gtr tag --yaml latest --owner astral-sh --repo uv\n"
-            "Remote operations currently support GitHub only."
+            "  gtr tag --yaml latest github/astral-sh/uv\n"
+            "Remote operations support github.com, gitlab.com, and custom GitHub Enterprise\n"
+            "and GitLab providers."
         ),
     )
     parser.add_argument("--yaml", action="store_true", help="print structured YAML output")
+    _add_verbosity_args(parser, default=False)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     track = subparsers.add_parser(
         "track", help="Show commit summaries and optionally export CSV",
-        description="Show commit IDs, messages, and dates from commit URLs or repository-scoped IDs.",
-        epilog="Example: gtr track --owner astral-sh --repo uv HEAD. "
-        "Use --url alone, or positional URLs without --owner/--repo.",
+        description="Show commit IDs, messages, and dates from commit URLs, or from commit IDs\n"
+        "in the repository given with --repo PROVIDER/OWNER/REPO.",
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog="Examples:\n"
+        "  gtr track --repo github/astral-sh/uv HEAD\n"
+        "  gtr track https://github.com/astral-sh/uv/commit/SHA",
     )
     track.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
-    track.add_argument("--owner", help="GitHub repository owner; provide together with --repo")
-    track.add_argument("--repo", help="GitHub repository name; provide together with --owner")
-    track.add_argument("--url", help="one commit URL; replaces positional commits and --owner/--repo")
+    track.add_argument(
+        "--repo", metavar="PROVIDER/OWNER/REPO",
+        help="repository of the commit IDs, e.g. github/astral-sh/uv; not with commit URLs",
+    )
     track.add_argument("--output", metavar="PATH", help="write CSV (sha, message, date), overwriting PATH; still print results")
-    track.add_argument("commits", nargs="*", metavar="COMMIT", help="commit URLs, or IDs with --owner and --repo")
+    track.add_argument("commits", nargs="*", metavar="COMMIT", help="commit URLs, or commit IDs with --repo")
     track.set_defaults(func=_track)
 
+    lookup_epilog = (
+        "TARGET is a release target such as github/astral-sh/uv (with /TAG for get) or a URL;\n"
+        "custom GitHub Enterprise and GitLab providers work the same way.\n"
+        "Projects in nested groups end with '-': gitlab/GROUP/SUB/REPO/-/TAG.\n"
+        "Tags match exactly: v1.2.0 is not 1.2.0."
+    )
     tag = subparsers.add_parser(
         "tag", help="List or inspect repository tags",
-        description="Inspect GitHub tags. Place --yaml before list, latest, or get.",
-        epilog="Example: gtr tag latest --owner astral-sh --repo uv",
+        description="Inspect repository tags. Place --yaml before list, latest, or get.",
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog="Examples:\n"
+        "  gtr tag latest github/astral-sh/uv\n"
+        "  gtr tag --yaml get github/astral-sh/uv/0.5.0\n\n" + lookup_epilog,
     )
     tag.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     tag_subparsers = tag.add_subparsers(dest="tag_command", required=True)
     tag_list = tag_subparsers.add_parser(
-        "list", help="List tags returned by GitHub",
-        description="List repository tags and commit IDs returned by GitHub.",
+        "list", help="List repository tags",
+        description="List repository tags and commit IDs returned by the provider.",
     )
-    _add_repo_args(tag_list)
+    _add_lookup_target(tag_list, tagged=False)
     tag_list.set_defaults(func=_tag)
     tag_latest = tag_subparsers.add_parser(
-        "latest", help="Show the first tag returned by GitHub",
-        description="Show the first tag in GitHub's listing, not a semantic-version maximum.",
+        "latest", help="Show the first tag returned by the provider",
+        description="Show the first tag in the provider's listing, not a semantic-version maximum.",
     )
-    _add_repo_args(tag_latest)
+    _add_lookup_target(tag_latest, tagged=False)
     tag_latest.set_defaults(func=_tag)
     tag_get = tag_subparsers.add_parser(
         "get", help="Look up an exact tag",
-        description="Look up an exact tag name, including any v prefix. Supply TAG or a tag-bearing --url.",
+        description="Look up an exact tag name, including any v prefix.\nTARGET is PROVIDER/OWNER/REPO/TAG or a URL naming the tag.",
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog="Examples:\n  gtr tag get github/astral-sh/uv/0.5.0\n  gtr tag --yaml get github/astral-sh/uv/0.5.0",
     )
-    _add_repo_args(tag_get)
-    tag_get.add_argument("tag", nargs="?", metavar="TAG", help="exact tag name; omit when --url includes the tag")
+    _add_lookup_target(tag_get, tagged=True)
     tag_get.set_defaults(func=_tag)
 
     release = subparsers.add_parser(
         "release", help="List or inspect releases",
-        description="Inspect GitHub releases with draft/prerelease/stable classification. "
+        description="Inspect releases with draft/prerelease/stable classification. "
         "Place --yaml before list, latest, or get.",
-        epilog="Example: gtr release latest --owner astral-sh --repo uv",
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog="Examples:\n"
+        "  gtr release latest github/astral-sh/uv\n"
+        "  gtr release --yaml get github/astral-sh/uv/0.5.0\n\n" + lookup_epilog,
     )
     release.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     release_subparsers = release.add_subparsers(dest="release_command", required=True)
     release_list = release_subparsers.add_parser(
-        "list", help="List releases returned by GitHub",
-        description="List releases returned by GitHub, with tag, classification, and name.",
+        "list", help="List repository releases",
+        description="List releases returned by the provider, with tag, classification, and name.",
     )
-    _add_repo_args(release_list)
+    _add_lookup_target(release_list, tagged=False)
     release_list.set_defaults(func=_release)
     release_latest = release_subparsers.add_parser(
-        "latest", help="Show GitHub's latest release",
-        description="Show GitHub's latest release, not the latest repository tag.",
+        "latest", help="Show the provider's latest release",
+        description="Show the newest stable release (with --pre, the newest release including pre-releases), "
+        "not the latest repository tag.",
     )
-    _add_repo_args(release_latest)
+    _add_lookup_target(release_latest, tagged=False)
+    release_latest.add_argument(
+        "--pre", action="store_true", help="include pre-releases (default: the newest stable release)"
+    )
     release_latest.set_defaults(func=_release)
     release_get = release_subparsers.add_parser(
         "get", help="Look up a release by exact tag",
-        description="Look up a release by exact tag. Supply TAG or a tag-bearing --url.",
+        description="Look up a release by exact tag.\nTARGET is PROVIDER/OWNER/REPO/TAG or a URL naming the tag.",
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog="Examples:\n  gtr release get github/astral-sh/uv/0.5.0\n  gtr release --yaml get github/astral-sh/uv/0.5.0",
     )
-    _add_repo_args(release_get)
-    release_get.add_argument("tag", nargs="?", metavar="TAG", help="exact release tag; omit when --url includes the tag")
+    _add_lookup_target(release_get, tagged=True)
     release_get.set_defaults(func=_release)
 
     download = subparsers.add_parser(
@@ -816,8 +879,9 @@ def _parser() -> ArgumentParser:
         description=(
             "Download into APP_DIR/PROVIDER/OWNER/REPO/TAG/FILENAME. TARGET is a release\n"
             "target PROVIDER/OWNER/REPO[/TAG][/SELECTOR] or a URL. Without TAG, gtr uses\n"
-            "the latest release. SELECTOR is an extension such as .tar.gz (like --ext) or\n"
-            "a quoted asset-name pattern such as '*musl*.tar.gz' (* ? [...], any case).\n\n"
+            "the newest stable release (--pre includes pre-releases). SELECTOR is an\n"
+            "extension such as .tar.gz (like --ext) or a quoted asset-name pattern such as\n"
+            "'*musl*.tar.gz' (* ? [...], any case).\n\n"
             "gtr picks the release asset for this machine (OS, architecture, Linux libc);\n"
             "--ext, --os, --arch, --asset-name, and a pattern narrow or override that choice.\n"
             "Patterns never pick an asset for another platform; use --os/--arch for that.\n"
@@ -836,8 +900,15 @@ def _parser() -> ArgumentParser:
             "  gtr download --os macos --arch arm64 github/OWNER/REPO\n"
             "  gtr download --dry-run https://github.com/OWNER/REPO/releases/tag/v1.0.0\n\n"
             "Tags may contain '/': github/OWNER/REPO/cli/v1.2.0/.zip uses tag cli/v1.2.0.\n"
-            "Without a matching release asset, .zip/.tar.gz extensions (not patterns) fall\n"
-            "back to the source archive. PROVIDER is github or a configured custom provider.\n"
+            "Without TAG, gtr uses the newest stable release; --pre includes pre-releases\n"
+            "(GitHub's flag; on GitLab, tags such as -rc1, b2, or .dev3 and future releases).\n"
+            "A tag in TARGET always wins, pre-release or not. gtr tag latest has no channel.\n"
+            "Projects in nested groups (gitlab, direct) end their path with '-', as in GitLab\n"
+            "URLs: gitlab/GROUP/SUBGROUP/REPO/-/v1.0.0 names owner GROUP/SUBGROUP.\n"
+            "Without a matching release asset, source archive kinds (.zip, .tar.gz; on GitLab\n"
+            "also .tar and .tar.bz2) fall back to the source archive (patterns never do).\n"
+            "PROVIDER is github, gitlab, or a configured custom provider. GitLab release links\n"
+            "are selected by the file they deliver; --dry-run also shows their labels.\n"
             "direct (apps without a supported forge) has no downloads: download the file\n"
             "manually and use gtr install --untrusted --from direct/PUBLISHER/APP/VERSION PATH."
         ),
@@ -847,7 +918,7 @@ def _parser() -> ArgumentParser:
     download.add_argument(
         "target",
         metavar="TARGET",
-        help="PROVIDER/OWNER/REPO[/TAG][/SELECTOR] release target, or a GitHub URL",
+        help="PROVIDER/OWNER/REPO[/TAG][/SELECTOR] release target, or a GitHub or GitLab URL",
     )
     download.set_defaults(func=_download)
 
@@ -862,6 +933,9 @@ def _parser() -> ArgumentParser:
             "With -D, PATH is a release target PROVIDER/OWNER/REPO[/TAG][/SELECTOR] or a URL:\n"
             "gtr downloads the asset for this machine into APP_DIR first, then installs it\n"
             "(see gtr download --help for targets).\n"
+            "Without a tag, -D uses the newest stable release; --pre includes pre-releases and\n"
+            "records the prerelease channel, which --update -D keeps (--pre also switches a\n"
+            "stable record). To return to stable, uninstall and install again without --pre.\n"
             "Archives are extracted; installer-like Windows files execute. Successful installs\n"
             "normally remove disposable sources unless --keep-source is set.\n"
             "Files whose names mark another OS, architecture, or libc (e.g. --os/--arch picks,\n"
@@ -898,8 +972,11 @@ def _parser() -> ArgumentParser:
             "install's selection options and pattern unless new ones are given, and keeps the\n"
             "installed asset kind (e.g. AppImage) over configured preferences unless --ext or\n"
             "a selector sets the kind. Quote patterns so the shell passes them unchanged.\n\n"
-            "Without link flags, new installs prompt for executables only on interactive stdin;\n"
-            "non-interactive installs skip links. Explicit links also create user-menu shortcuts.\n"
+            "Without link flags, new installs ask (on interactive stdin only) which executables\n"
+            "get launchers, then each launcher name; Enter accepts the proposed name (the\n"
+            "repository name, or REPO-STEM for several). Taken or invalid names are asked\n"
+            "again. Non-interactive installs skip links. Every launcher also gets a user-menu\n"
+            "shortcut of the same name; the result lists both.\n"
             "Launchers go to the launcher directory (see gtr ensurepath --help). If a launcher\n"
             "name is taken, the install fails before creating any launcher: pick another\n"
             "name with --link NAME:PATH or use --no-links.\n"
@@ -926,7 +1003,8 @@ def _parser() -> ArgumentParser:
         "--from",
         dest="from_target",
         metavar="PROVIDER/OWNER/REPO/TAG",
-        help="release that an --untrusted source belongs to; with --update, TAG is the new tag",
+        help="release that an --untrusted source belongs to; with --update, TAG is the new tag; "
+        "nested owners end the project with '-': direct/GROUP/SUB/APP/-/TAG",
     )
     install_parser.add_argument(
         "--origin",
@@ -989,7 +1067,8 @@ def _parser() -> ArgumentParser:
     uninstall_parser.add_argument(
         "name",
         metavar="NAME",
-        help="PROVIDER/OWNER/REPO, or OWNER/REPO or a repository name that identifies one repository",
+        help="PROVIDER/OWNER/REPO, or any trailing part of whole segments (OWNER/REPO, SUBGROUP/REPO, "
+        "or the repository name) that identifies one repository",
     )
     uninstall_parser.set_defaults(func=_uninstall)
 
@@ -1020,7 +1099,11 @@ def _parser() -> ArgumentParser:
         description="Open the user configuration file (on Linux, ~/.config/gtr/conf.yaml) in Confease's "
         "embedded terminal editor. A missing file opens with the built-in defaults as comments. "
         "Configure APP_DIR (default ~/.gtr), BIN_DIR (launcher directory), github.token, and per-OS assets.<os>.preferred_extensions/"
-        "preferred_variants here; malformed files can be repaired.",
+        "preferred_variants here; malformed files can be repaired. A custom provider is a top-level entry NAME with "
+        "url, provider (github, gitlab, or gitea), and optional api_url and token; provider: github is a GitHub "
+        "Enterprise instance with its API at url/api/v3, provider: gitlab a self-managed GitLab with its API at "
+        "url/api/v4. Each instance has its own token (github.token for "
+        "github.com, gitlab.token for gitlab.com, NAME.token for NAME), sent only to that instance's web and API hosts.",
         epilog="F2/F3 validates and saves; Ctrl-Q cancels without changes. An interactive terminal is required. "
         "Example: gtr config. --yaml reports the config path, not configuration values.",
     )
@@ -1031,47 +1114,73 @@ def _parser() -> ArgumentParser:
     return parser
 
 
+def _add_verbosity_args(parser: ArgumentParser, *, default: Any) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        default=default,
+        help="show only warnings, errors, and questions on stderr; no progress indicators",
+    )
+    group.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=default,
+        help="also show debug detail on stderr, such as requested URLs and written or removed files",
+    )
+
+
 def _set_command_parsers(parser: ArgumentParser) -> None:
-    """Record each command's own parser so unknown arguments are reported with its usage."""
+    """Record each command's own parser so unknown arguments are reported with its usage.
+
+    Every command parser also accepts -q/--quiet and -v/--verbose, so they work after the command name.
+    """
     for action in parser._subparsers._group_actions if parser._subparsers else ():
         for command_parser in getattr(action, "choices", {}).values():
             command_parser.set_defaults(command_parser=command_parser)
+            _add_verbosity_args(command_parser, default=SUPPRESS)
             _set_command_parsers(command_parser)
 
 
 def _error_message(error: Exception) -> str:
-    """Return the CLI text for ``error``; GitHub HTTP errors get the likely cause."""
+    """Return the CLI text for ``error``; HTTP errors from a provider instance get the likely cause."""
     message = str(error) or type(error).__name__
-    response = error.response if isinstance(error, requests.HTTPError) else None
-    if response is None:
-        return message
-    status = response.status_code
-    if status in {403, 429} and response.headers.get("X-RateLimit-Remaining") == "0":
-        return f"GitHub API rate limit exceeded ({message}). Set github.token with gtr config to raise the limit."
-    if status == 401:
-        return f"GitHub rejected the configured token ({message}). Check github.token with gtr config."
-    if status == 404:
-        return (
-            f"Not found on GitHub: {response.url or message}. Check the owner, repository, tag, or commit; "
-            "tags match exactly (v1.2.0 is not 1.2.0), and gtr tag list shows the existing ones."
-        )
+    if isinstance(error, requests.HTTPError):
+        return explain_http_error(error) or message
     return message
 
 
+def _verbosity(args: Namespace, parser: ArgumentParser) -> int:
+    """Return the ui verbosity; -q and -v may come before and after the command name, but not both."""
+    if args.quiet and args.verbose:
+        getattr(args, "command_parser", parser).error("-q/--quiet and -v/--verbose cannot be used together")
+    if args.quiet:
+        return ui.QUIET
+    return ui.VERBOSE if args.verbose else ui.NORMAL
+
+
 def main(argv: Sequence[str] | None = None) -> None:
+    """Run the gtr CLI: status on stderr, data on stdout, exit 1 on errors, 2 on usage, 130 on Ctrl-C."""
     parser = _parser()
+    ui.configure(ui.NORMAL)
     try:
         args, extras = parser.parse_known_args(argv)
         if extras:
             getattr(args, "command_parser", parser).error(f"unrecognized arguments: {' '.join(extras)}")
+        ui.configure(_verbosity(args, parser))
         args.func(args)
     except KeyboardInterrupt:
-        parser.exit(130, "gtr: interrupted\n")
-    except Exception as error:  # noqa: BLE001
+        log.error("Interrupted")
+        raise SystemExit(130) from None
+    except Exception as error:
         # The CLI owns presentation; library callers still receive the original exceptions.
         message = _error_message(error)
         notes = getattr(error, "__notes__", ())
-        parser.exit(1, "\n".join((f"gtr: error: {message}", *notes)) + "\n")
+        log.error("%s", "\n".join((message, *notes)))
+        log.debug("Traceback of the error above", exc_info=error)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

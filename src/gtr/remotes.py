@@ -1,16 +1,23 @@
 from __future__ import annotations
 
+import logging
+import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import quote, unquote, urlsplit
 
 import requests
+from requests.auth import AuthBase
 
+from . import ui
 from .config import CONF
 from .config import app_dir as config_app_dir
 from .platforms import (
+    CHANNEL_PRERELEASE,
+    CHANNEL_STABLE,
     COMPOUND_ASSET_EXTENSIONS,
     AssetPreferences,
     Platform,
@@ -27,6 +34,8 @@ from .platforms import (
 from .preferences import load_preferences
 from .sessions import get_provider_session
 
+log = logging.getLogger(__name__)
+
 GITHUB = "github"
 GITLAB = "gitlab"
 GITEA = "gitea"
@@ -34,18 +43,39 @@ DIRECT = "direct"
 """Built-in provider for apps without a supported forge; it has no release operations."""
 
 PROVIDERS: list[str] = [GITHUB, GITLAB, GITEA, DIRECT]
+PROVIDER_TYPES = (GITHUB, GITLAB, GITEA)
+"""Accepted ``provider`` values of custom provider entries."""
 BUILTIN_PROVIDER_URLS = {
     GITHUB: "https://github.com",
     GITLAB: "https://gitlab.com",
     GITEA: "https://gitea.com",
 }
+BUILTIN_API_URLS = {
+    GITHUB: "https://api.github.com",
+    GITLAB: "https://gitlab.com/api/v4",
+    GITEA: "https://gitea.com/api/v1",
+}
+DEFAULT_API_PATHS = {GITHUB: "/api/v3", GITLAB: "/api/v4", GITEA: "/api/v1"}
+"""API location of a custom provider without ``api_url``, relative to its ``url``."""
 TARGET_FORM = "PROVIDER/OWNER/REPO[/TAG][/SELECTOR]"
+NESTED_TARGET_FORM = "PROVIDER/GROUP/.../REPO/-[/TAG][/SELECTOR]"
+NESTED_SEPARATOR = "-"
+"""Target segment that closes a nested project path, as ``/-/`` does in GitLab URLs."""
+NESTED_OWNER_TYPES = frozenset({GITLAB, DIRECT})
+"""Provider types whose owners may span several segments (nested groups)."""
+OWNER_DIR_SEPARATOR = "~"
+"""Joins nested owner segments in directory names; invalid in forge path names."""
 PATTERN_CHARS = frozenset("*?[")
 RELEASE_DRAFT = "draft"
 RELEASE_PRERELEASE = "prerelease"
 RELEASE_STABLE = "stable"
+RELEASE_UPCOMING = "upcoming"
+"""A GitLab release whose release date is in the future."""
 DOWNLOAD_SOURCE_ASSET = "asset"
 DOWNLOAD_SOURCE_ARCHIVE = "archive"
+DOWNLOAD_CHUNK_SIZE = 1024 * 1024
+PARTIAL_SUFFIX = ".part"
+"""Suffix of a download in progress; the file is renamed to its final name once complete."""
 ARCHIVE_EXTENSIONS = {".zip", ".tar.gz", ".tgz"}
 COMPOUND_EXTENSIONS = COMPOUND_ASSET_EXTENSIONS
 RESERVED_CONFIG_KEYS = {"APP_DIR", "BIN_DIR", "assets", GITHUB, GITLAB, GITEA, DIRECT}
@@ -89,14 +119,18 @@ class RemoteURLTarget:
 
 @dataclass(frozen=True)
 class ProviderInfo:
-    """A provider gtr knows: ``name`` names directories and records, ``type`` its API.
+    """A provider instance gtr knows: ``name`` names directories and records, ``type`` its API.
 
-    ``base_url`` is ``None`` for :data:`DIRECT`, which no URL resolves to.
+    ``base_url`` is the instance's web URL and ``api_url`` its API root; both are
+    ``None`` for :data:`DIRECT`, which no URL resolves to. ``token_key`` is the
+    configuration key holding the instance's token (``github.token``, ``NAME.token``).
     """
 
     name: str
     type: str
     base_url: str | None
+    api_url: str | None = None
+    token_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -109,19 +143,32 @@ class TagInfo:
 
 @dataclass(frozen=True)
 class AssetInfo:
+    """A release file. ``name`` is the file name used for selection and saving.
+
+    ``size`` is ``None`` when the provider does not report it (GitLab). ``label`` is the
+    provider's display label (a GitLab link name) when it differs from ``name``.
+    ``download_url`` is the browser URL, recorded as the install origin.
+    """
+
     id: int
     name: str
-    size: int
+    size: int | None
     download_url: str
     content_type: str | None
     created_at: str | None
     updated_at: str | None
     raw: Mapping[str, Any]
+    label: str | None = None
 
 
 @dataclass(frozen=True)
 class ReleaseInfo:
-    id: int
+    """A release. ``id`` is ``None`` for providers without release ids (GitLab).
+
+    ``classification`` is ``draft``, ``prerelease``, ``stable``, or ``upcoming``.
+    """
+
+    id: int | None
     tag_name: str
     name: str | None
     url: str
@@ -188,6 +235,7 @@ class AssetResolution:
         elif self.source_url is None and self.selection is not None and self.selection.selected is not None:
             selected = self.selection.selected.name
 
+        labels = {item.name: item.label for item in self.release.assets}
         assets: list[dict[str, Any]] = []
         if self.selection is not None:
             for decision in self.selection.decisions:
@@ -197,14 +245,16 @@ class AssetResolution:
                     status = "candidate"
                 else:
                     status = "excluded"
-                assets.append({"name": decision.name, "status": status, "reason": decision.reason})
+                assets.append(
+                    {"name": decision.name, "label": labels.get(decision.name), "status": status, "reason": decision.reason}
+                )
         else:
             for item in self.release.assets:
                 if item.name == selected:
-                    assets.append({"name": item.name, "status": "selected", "reason": None})
+                    assets.append({"name": item.name, "label": item.label, "status": "selected", "reason": None})
                 else:
                     reason = "URL names another asset" if self.asset is not None else "source archive requested"
-                    assets.append({"name": item.name, "status": "excluded", "reason": reason})
+                    assets.append({"name": item.name, "label": item.label, "status": "excluded", "reason": reason})
 
         candidates = (
             [item.name for item in self.selection.candidates]
@@ -213,6 +263,7 @@ class AssetResolution:
         )
         return {
             "release": self.release.tag_name,
+            "channel": self.inputs.channel,
             "platform": None
             if platform is None
             else {"os": platform.os, "arch": platform.arch, "libc": platform.libc},
@@ -231,6 +282,33 @@ class AssetResolution:
         }
 
 
+_PRERELEASE_TAG = re.compile(
+    r"\d[-._]?(?:alpha|beta|rc|pre|preview|dev|nightly|snapshot|canary)(?:[-._]?\d+)*(?=$|[.\-+])"
+    r"|\d(?:a|b|c|rc)\d+(?=$|[.\-+])",
+    re.IGNORECASE,
+)
+
+
+def is_prerelease_tag(tag: str) -> bool:
+    """Return whether ``tag`` has a pre-release version suffix.
+
+    A version number followed (directly or after ``-``, ``.``, or ``_``) by ``alpha``,
+    ``beta``, ``rc``, ``pre``, ``preview``, ``dev``, ``nightly``, ``snapshot``, or
+    ``canary`` (optionally numbered), or directly by ``a``/``b``/``c``/``rc`` and a number
+    (PEP 440), at the end of the tag or before ``.``, ``-``, or ``+``. Used for GitLab,
+    which has no pre-release flag: ``v2.0.0-rc1``, ``1.2.0b2``, ``1.2.0.dev3``.
+    """
+    return _PRERELEASE_TAG.search(tag) is not None
+
+
+class NoReleaseError(ValueError):
+    """No release fits the requested channel; ``only_prereleases`` when pre-releases exist."""
+
+    def __init__(self, message: str, *, only_prereleases: bool = False) -> None:
+        super().__init__(message)
+        self.only_prereleases = only_prereleases
+
+
 def _conf_roots() -> set[str]:
     CONF.get("APP_DIR")
     return {entry.key.split(".", maxsplit=1)[0] for entry in getattr(CONF, "_entries", ())}
@@ -245,33 +323,70 @@ def _validate_provider_name(name: str) -> str:
     return name
 
 
+def _builtin_info(name: str) -> ProviderInfo:
+    return ProviderInfo(
+        name=name,
+        type=name,
+        base_url=BUILTIN_PROVIDER_URLS[name],
+        api_url=BUILTIN_API_URLS[name],
+        token_key=f"{name}.token",
+    )
+
+
+def _custom_info(name: str, url: str, provider: str) -> ProviderInfo:
+    if provider not in PROVIDER_TYPES:
+        raise ValueError(
+            f"Invalid provider type in configuration entry {name!r}: {provider!r}. "
+            f"Use one of: {', '.join(PROVIDER_TYPES)}."
+        )
+    base_url = url.rstrip("/")
+    api_url = CONF.get(f"{name}.api_url")
+    return ProviderInfo(
+        name=name,
+        type=provider,
+        base_url=base_url,
+        api_url=api_url.rstrip("/") if isinstance(api_url, str) and api_url else base_url + DEFAULT_API_PATHS[provider],
+        token_key=f"{name}.token",
+    )
+
+
 def providers() -> dict[str, ProviderInfo]:
-    """Return the known providers by name: the built-ins plus configured custom providers.
+    """Return the known provider instances by name: the built-ins plus configured custom providers.
 
     The built-ins are ``github``, ``gitlab``, ``gitea``, and ``direct`` (apps without a
     supported forge, installed from manually downloaded files). A custom provider is a
-    top-level configuration entry with ``url`` and ``provider`` keys; its entry name
-    becomes the provider name. Entries named after a built-in never define a custom
-    provider.
+    top-level configuration entry with ``url`` and ``provider`` keys, plus optional
+    ``api_url`` (default ``url`` + ``/api/v3`` for ``github``, ``/api/v4`` for ``gitlab``,
+    ``/api/v1`` for ``gitea``) and ``token``; its entry name becomes the provider name.
+    Entries named after a built-in never define a custom provider.
 
-    :raises ValueError: when a custom provider name cannot be used as a directory name.
+    :raises ValueError: when a custom provider name cannot be used as a directory name,
+        or its ``provider`` is not one of :data:`PROVIDER_TYPES`.
     """
-    registry = {name: ProviderInfo(name=name, type=name, base_url=url) for name, url in BUILTIN_PROVIDER_URLS.items()}
+    registry = {name: _builtin_info(name) for name in BUILTIN_PROVIDER_URLS}
     registry[DIRECT] = ProviderInfo(name=DIRECT, type=DIRECT, base_url=None)
     for root in sorted(_conf_roots() - RESERVED_CONFIG_KEYS):
         url = CONF.get(f"{root}.url")
         provider = CONF.get(f"{root}.provider")
         if isinstance(url, str) and isinstance(provider, str):
             name = _validate_provider_name(root)
-            registry[name] = ProviderInfo(name=name, type=provider, base_url=url.rstrip("/"))
+            registry[name] = _custom_info(name, url, provider)
     return registry
 
 
-def remote_for(provider: str, owner: str, repo: str) -> Remote:
-    """Return the remote for ``owner/repo`` on the provider named ``provider``.
+def _remote_for_info(info: ProviderInfo, owner: str | None, repo: str | None) -> Remote:
+    remote_class = _REMOTE_CLASSES.get(info.type)
+    if remote_class is None or info.base_url is None:
+        return Remote(base_url=info.base_url, provider=info.type, owner=owner, repo=repo, name=info.name)
+    return remote_class(info=info, owner=owner, repo=repo)
 
-    Only the built-in ``github`` provider returns a :class:`Github` remote; other
-    providers return a :class:`Remote` whose operations are not implemented yet.
+
+def remote_for(provider: str, owner: str, repo: str) -> Remote:
+    """Return the remote for ``owner/repo`` on the provider instance named ``provider``.
+
+    Providers whose type gtr implements (built-in or custom) return a
+    :class:`ReleaseRemote`, such as :class:`Github` for ``github`` and GitHub Enterprise
+    instances; other providers return a :class:`Remote` without release operations.
 
     :raises ValueError: when ``provider`` is not a known provider name.
     """
@@ -279,28 +394,28 @@ def remote_for(provider: str, owner: str, repo: str) -> Remote:
     info = registry.get(provider)
     if info is None:
         raise ValueError(f"Unknown provider: {provider}. Known providers: {', '.join(sorted(registry))}")
-    if info.name == GITHUB:
-        return Github(owner=owner, repo=repo)
-    return Remote(base_url=info.base_url, provider=info.type, owner=owner, repo=repo, name=info.name)
+    return _remote_for_info(info, owner, repo)
 
 
-def require_release_support(remote: Remote, command: str) -> Github:
+def require_release_support(remote: Remote, command: str) -> ReleaseRemote:
     """Return ``remote`` when gtr supports its release operations, else raise ``ValueError``.
 
-    Call it before any network access. For :data:`DIRECT` the error explains how to
-    install a manually downloaded file; for other providers it names the provider.
+    Call it before any network access. For :data:`DIRECT` the error explains that direct
+    apps have no forge and how to install a manually downloaded file; for other providers
+    it names the provider.
 
     :param command: what the user asked for, such as ``Download``, used in the message.
     """
-    if isinstance(remote, Github):
+    if isinstance(remote, ReleaseRemote):
         return remote
     if remote.name == DIRECT:
         context = "direct/OWNER/REPO/TAG"
         if remote._owner and remote._repo:
-            context = f"direct/{remote._owner}/{remote._repo}/TAG"
+            context = format_target(DIRECT, remote._owner, remote._repo, "TAG")
         raise ValueError(
-            f"{command} is not available for the direct provider: direct apps are downloaded manually. "
-            f"Install the downloaded file with: gtr install --untrusted --from {context} PATH"
+            f"{command} is not available for the direct provider: direct apps are downloaded manually "
+            f"and have no forge to query. Install the downloaded file with: "
+            f"gtr install --untrusted --from {context} PATH"
         )
     raise ValueError(f"{command} is not implemented for provider: {remote.name}")
 
@@ -317,26 +432,144 @@ def tag_dir_name(tag: str) -> str:
     return path_segment(tag.replace("/", "-"), "tag")
 
 
+def _owner_segments(owner: str) -> list[str]:
+    segments = owner.split("/")
+    for segment in segments:
+        path_segment(segment, "owner")
+        if OWNER_DIR_SEPARATOR in segment:
+            raise ValueError(f"Invalid owner segment {segment!r}: owners cannot contain {OWNER_DIR_SEPARATOR!r}")
+    return segments
+
+
+def owner_dir_name(owner: str) -> str:
+    """Return the directory name of ``owner``: nested owners (``group/sub``) become ``group~sub``.
+
+    :raises ValueError: for empty, ``.``/``..``, or ``~``-containing segments.
+    """
+    return OWNER_DIR_SEPARATOR.join(_owner_segments(owner))
+
+
+def owner_from_dir(name: str) -> str:
+    """Return the owner stored in directory ``name``: ``group~sub`` becomes ``group/sub``."""
+    return name.replace(OWNER_DIR_SEPARATOR, "/")
+
+
+def check_owner(info: ProviderInfo, owner: str) -> str:
+    """Return ``owner`` when provider ``info`` accepts it, else raise ``ValueError``.
+
+    Every segment must be a valid directory name without ``~``. Owners with several
+    segments (nested groups) are accepted for :data:`NESTED_OWNER_TYPES` only.
+    """
+    if len(_owner_segments(owner)) > 1 and info.type not in NESTED_OWNER_TYPES:
+        raise ValueError(f"Provider {info.name} does not support nested groups: {owner}")
+    return owner
+
+
+def format_target(provider: str, owner: str, repo: str, tag: str | None = None) -> str:
+    """Return the release target ``PROVIDER/OWNER/REPO[/TAG]``, with ``/-`` after nested projects."""
+    parts = [provider, owner, repo]
+    if "/" in owner:
+        parts.append(NESTED_SEPARATOR)
+    if tag is not None:
+        parts.append(tag)
+    return "/".join(parts)
+
+
 def release_dir(app_dir: Path, provider: str, owner: str, repo: str, tag: str) -> Path:
-    """Return ``app_dir/provider/owner/repo/tag-dir``, validating every segment."""
+    """Return ``app_dir/provider/owner-dir/repo/tag-dir``, validating every segment.
+
+    Nested owners use :func:`owner_dir_name`, so every release stays at the same depth.
+    """
     return app_dir.joinpath(
         path_segment(provider, "provider"),
-        path_segment(owner, "owner"),
+        owner_dir_name(owner),
         path_segment(repo, "repo"),
         tag_dir_name(tag),
     )
 
 
-def _custom_provider_for_url(base_url: str) -> ProviderInfo | None:
-    for info in providers().values():
+def _url_parts(url: str) -> list[str]:
+    return [unquote(part) for part in urlsplit(url).path.split("/") if part]
+
+
+def _prefix_match(url: str, base: str, *, any_scheme: bool = False) -> list[str] | None:
+    """Return the path parts of ``url`` after ``base`` when ``url`` lives under ``base``."""
+    split, base_split = urlsplit(url), urlsplit(base)
+    if not any_scheme and split.scheme != base_split.scheme:
+        return None
+    if (split.hostname or "").lower() != (base_split.hostname or "").lower() or split.port != base_split.port:
+        return None
+    parts, prefix = _url_parts(url), _url_parts(base)
+    if parts[: len(prefix)] != prefix:
+        return None
+    return parts[len(prefix) :]
+
+
+def _builtin_bases(info: ProviderInfo, *, api: bool) -> list[str]:
+    assert info.base_url is not None
+    split = urlsplit(info.base_url)
+    bases = [info.base_url, f"{split.scheme}://www.{split.netloc}"]
+    if api and info.api_url is not None:
+        bases.append(info.api_url)
+    return bases
+
+
+def provider_for_url(url: str, *, api: bool = False) -> tuple[ProviderInfo, list[str]] | None:
+    """Return the provider instance serving ``url`` and the URL path parts after its root.
+
+    Custom providers match when the scheme, host, and port equal those of their ``url`` and
+    the path starts with its path; the longest path wins. Built-in providers match only
+    their own host (``github.com``, ``gitlab.com``, ``gitea.com``, with or without
+    ``www.``). With ``api=True``, API roots (``api_url``) match too.
+    Returns ``None`` for other hosts.
+    """
+    if not Remote.is_url(url):
+        return None
+    registry = providers()
+    best: tuple[ProviderInfo, list[str]] | None = None
+    for info in registry.values():
         if info.name in BUILTIN_PROVIDER_URLS or info.base_url is None:
             continue
-        if info.base_url.startswith(base_url):
-            return info
+        candidates = [info.base_url] + ([info.api_url] if api and info.api_url else [])
+        for base in candidates:
+            rest = _prefix_match(url, base)
+            if rest is not None and (best is None or len(rest) < len(best[1])):
+                best = (info, rest)
+    if best is not None:
+        return best
+    for name in BUILTIN_PROVIDER_URLS:
+        info = registry[name]
+        for base in _builtin_bases(info, api=api):
+            rest = _prefix_match(url, base, any_scheme=True)
+            if rest is not None:
+                return info, rest
     return None
 
 
+def _unknown_host_error(url: str) -> ValueError:
+    split = urlsplit(url)
+    host = (split.hostname or split.netloc).lower()
+    labels = [label for label in host.split(".") if label]
+    name = labels[-2] if len(labels) >= 2 else (labels[0] if labels else "")
+    if not re.fullmatch(r"[a-z][a-z0-9_-]*", name) or name in RESERVED_CONFIG_KEYS:
+        name = "my-forge"
+    guessed = next((kind for kind in PROVIDER_TYPES if kind in host), None)
+    provider = guessed or f"TYPE    # one of {', '.join(PROVIDER_TYPES)}"
+    return ValueError(
+        f"No provider is configured for host {host}. Add a custom provider with gtr config, for example:\n"
+        f"{name}:\n  url: {split.scheme}://{split.netloc}\n  provider: {provider}"
+    )
+
+
 class Remote:
+    """A repository on a provider instance, and the parsers for URLs and release targets.
+
+    Plain ``Remote`` objects name repositories on providers whose release operations gtr
+    does not implement (``direct``, ``gitlab``, ``gitea``); :class:`ReleaseRemote`
+    subclasses add them. Build remotes with :func:`remote_for`, :meth:`parse_url`,
+    :meth:`parse_url_target`, or :meth:`parse_target`.
+    """
+
     def __init__(
         self,
         base_url: str | None = None,
@@ -358,37 +591,61 @@ class Remote:
         return bool(split.scheme and split.netloc)
 
     @staticmethod
-    def parse_url(url: str) -> Remote | None:
-        split = urlsplit(url)
-        path_parts = split.path.strip("/").split("/")
-        if not split.scheme or not split.netloc or len(path_parts) < 2:
+    def _resolve_url(url: str) -> tuple[Remote, list[str]] | None:
+        """Return the remote a URL names and the path parts after ``OWNER/REPO``.
+
+        :returns: ``None`` when ``url`` is not a URL or names no repository.
+        :raises ValueError: when no provider instance serves the URL's host.
+        """
+        if not Remote.is_url(url):
             return None
+        match = provider_for_url(url)
+        if match is None:
+            raise _unknown_host_error(url)
+        info, parts = match
+        split = _REMOTE_CLASSES.get(info.type, Remote)._split_url_path(parts)
+        if split is None:
+            return None
+        owner, repo, tail = split
+        return _remote_for_info(info, owner, repo), tail
 
-        base_url = f"{split.scheme}://{split.netloc}"
-        owner, repo = path_parts[0:2]
+    @classmethod
+    def _split_url_path(cls, parts: list[str]) -> tuple[str, str, list[str]] | None:
+        """Split a URL path after the instance root into owner, repository, and route parts.
 
-        custom = _custom_provider_for_url(base_url)
-        if custom is not None:
-            return Remote(base_url=base_url, provider=custom.type, owner=owner, repo=repo, name=custom.name)
-        if "github" in split.netloc:
-            return Github(base_url=base_url, owner=owner, repo=repo)
-        if "gitlab" in split.netloc:
-            return Remote(base_url=base_url, provider=GITLAB, owner=owner, repo=repo)
-        if "gitea" in split.netloc:
-            return Remote(base_url=base_url, provider=GITEA, owner=owner, repo=repo)
-        return None
+        Returns ``None`` when the path names no repository. The default reads ``OWNER/REPO``.
+        """
+        if len(parts) < 2:
+            return None
+        return parts[0], parts[1], parts[2:]
+
+    @staticmethod
+    def parse_url(url: str) -> Remote | None:
+        """Return the remote for the repository a URL names, or ``None`` when it names none.
+
+        See :func:`provider_for_url` for how hosts map to provider instances.
+
+        :raises ValueError: when no provider instance serves the URL's host; the message
+            shows the custom provider entry to configure.
+        """
+        resolved = Remote._resolve_url(url)
+        return None if resolved is None else resolved[0]
 
     @staticmethod
     def parse_commit_url(url: str) -> CommitTarget:
+        """Return the remote and commit ID of a ``.../commit/SHA`` URL.
+
+        :raises ValueError: for other URLs and for providers without commit tracking.
+        """
         target = Remote.parse_url_target(url)
+        if not isinstance(target.remote, ReleaseRemote):
+            raise ValueError(f"Commit tracking is not implemented for provider: {target.remote.name}")
         if target.kind != "commit" or target.commit_id is None:
             raise ValueError(
                 f"Invalid commit URL: {url}. Expected a URL ending in /commit/SHA, "
                 "not a repository or release URL. "
-                "Use gtr track --owner OWNER --repo REPO SHA if you have a commit ID."
+                "Use gtr track --repo PROVIDER/OWNER/REPO SHA if you have a commit ID."
             )
-        if not isinstance(target.remote, Github):
-            raise ValueError(f"Commit tracking is not implemented for provider: {target.remote.provider}")
         return CommitTarget(remote=target.remote, commit_id=target.commit_id)
 
     @staticmethod
@@ -420,46 +677,24 @@ class Remote:
 
     @staticmethod
     def parse_url_target(url: str) -> RemoteURLTarget:
-        remote = Remote.parse_url(url)
-        if remote is None:
+        """Parse a repository, release, tag, asset, archive, or commit URL.
+
+        The host selects the provider instance; the path after ``OWNER/REPO`` is read
+        with the URL grammar of the instance's provider type.
+
+        :raises ValueError: for non-URLs, unknown hosts, and URLs naming no repository.
+        """
+        if not Remote.is_url(url):
             raise ValueError(f"Unknown provider for URL: {url}")
-
-        path_parts = Remote._path_parts(url)
-        if len(path_parts) < 2:
+        resolved = Remote._resolve_url(url)
+        if resolved is None:
             raise ValueError(f"Invalid repository URL: {url}")
-        repo_tail = path_parts[2:]
-        if not repo_tail:
-            return RemoteURLTarget(remote=remote, kind="repo")
+        remote, repo_tail = resolved
+        return type(remote)._parse_url_tail(remote, repo_tail)
 
-        if repo_tail[0] == "commit" and len(repo_tail) >= 2 and repo_tail[1]:
-            return RemoteURLTarget(remote=remote, kind="commit", commit_id=repo_tail[1])
-
-        if repo_tail[0] == "tree" and len(repo_tail) >= 2 and repo_tail[1]:
-            return RemoteURLTarget(remote=remote, kind="tag", tag="/".join(repo_tail[1:]))
-
-        if repo_tail[0:2] == ["releases", "latest"]:
-            return RemoteURLTarget(remote=remote, kind="release", latest=True)
-
-        if repo_tail[0:2] == ["releases", "tag"] and len(repo_tail) >= 3:
-            return RemoteURLTarget(remote=remote, kind="release", tag="/".join(repo_tail[2:]))
-
-        if repo_tail[0:2] == ["releases", "download"] and len(repo_tail) >= 4:
-            tag = repo_tail[2]
-            filename = repo_tail[-1]
-            return RemoteURLTarget(
-                remote=remote,
-                kind="asset",
-                tag=tag,
-                filename=filename,
-                ext=Remote._ext_from_filename(filename),
-            )
-
-        if repo_tail[0:3] == ["archive", "refs", "tags"] and len(repo_tail) >= 4:
-            archive = Remote._split_archive_tag(repo_tail[3:])
-            if archive is not None:
-                tag, ext = archive
-                return RemoteURLTarget(remote=remote, kind="archive", tag=tag, ext=ext)
-
+    @classmethod
+    def _parse_url_tail(cls, remote: Remote, repo_tail: list[str]) -> RemoteURLTarget:
+        """Read the URL path after ``OWNER/REPO``; providers without a grammar name the repository."""
         return RemoteURLTarget(remote=remote, kind="repo")
 
     @staticmethod
@@ -474,6 +709,8 @@ class Remote:
         the tag, joined with ``/``; without them the target is the latest release.
         These rules are unambiguous because Git tag components cannot start with ``.``
         or contain those characters.
+        Projects in nested groups end their path with a ``-`` segment
+        (``gitlab/GROUP/SUB/REPO/-/TAG``); see :meth:`parse_release_target`.
 
         :returns: a ``release`` target with ``tag``, ``latest``, ``ext``, and ``pattern``.
         :raises ValueError: for unknown providers and malformed targets.
@@ -486,7 +723,10 @@ class Remote:
     def parse_release_target(text: str) -> RemoteURLTarget:
         """Parse a ``PROVIDER/OWNER/REPO[/TAG][/SELECTOR]`` release target.
 
-        See :meth:`parse_target` for the rules.
+        A segment equal to ``-`` closes a nested project path, as in GitLab URLs:
+        ``PROVIDER/GROUP/SUB/REPO/-[/TAG][/SELECTOR]`` names owner ``GROUP/SUB``. Nested
+        owners are accepted for :data:`NESTED_OWNER_TYPES` only. See :meth:`parse_target`
+        for the tag and selector rules.
         """
         segments = text.split("/")
         registry = providers()
@@ -495,15 +735,29 @@ class Remote:
                 f"Unknown provider in target {text!r}: {segments[0]}. Targets have the form {TARGET_FORM}. "
                 f"Known providers: {', '.join(sorted(registry))}. Did you mean github/{text}?"
             )
-        invalid = ValueError(f"Invalid release target {text!r}. Expected {TARGET_FORM}, e.g. github/OWNER/REPO/v1.0.0")
+        invalid = ValueError(
+            f"Invalid release target {text!r}. Expected {TARGET_FORM}, e.g. github/OWNER/REPO/v1.0.0, "
+            f"or {NESTED_TARGET_FORM} for projects in nested groups"
+        )
         if len(segments) < 3 or any(not segment or segment in {".", ".."} for segment in segments):
             raise invalid
-        provider, owner, repo, *rest = segments
+        provider, *path = segments
+        if NESTED_SEPARATOR in path:
+            index = path.index(NESTED_SEPARATOR)
+            project, rest = path[:index], path[index + 1 :]
+            if len(project) < 2 or NESTED_SEPARATOR in rest:
+                raise invalid
+            *owner_segments, repo = project
+            owner = "/".join(owner_segments)
+        else:
+            owner, repo, *rest = path
         selector: str | None = None
         if rest and (rest[-1].startswith(".") or PATTERN_CHARS & set(rest[-1])):
             selector = rest.pop()
         if any(part.startswith(".") or PATTERN_CHARS & set(part) for part in rest):
             raise invalid
+        check_owner(registry[provider], owner)
+        path_segment(repo, "repo")
         tag = "/".join(rest) or None
         ext: str | None = None
         pattern: str | None = None
@@ -549,9 +803,10 @@ class Remote:
         return self._owner, self._repo
 
     def _session(self) -> requests.Session:
-        if not self._provider:
+        """Return the HTTP session shared by every remote of this provider instance."""
+        if not self._name:
             raise ValueError("Remote requires a provider")
-        return get_provider_session(self._provider)
+        return get_provider_session(self._name)
 
     def track_commit(self, *commit_ids: str) -> list[CommitInfo]:
         raise NotImplementedError
@@ -573,11 +828,220 @@ class Remote:
     def list_releases(self) -> list[ReleaseInfo]:
         raise NotImplementedError
 
-    def get_latest_release(self) -> ReleaseInfo:
+    def get_latest_release(self, prerelease: bool = False) -> ReleaseInfo:
+        """Return the newest stable release, or with ``prerelease=True`` the newest including pre-releases."""
         raise NotImplementedError
 
     def get_release(self, tag: str) -> ReleaseInfo:
         raise NotImplementedError
+
+
+class InstanceToken(AuthBase):
+    """Bearer token sent only to the hosts of one provider instance.
+
+    Passed per request, never stored on a session. requests drops ``Authorization`` when
+    a redirect leaves the host and does not call the auth object again, so redirects to
+    download hosts carry no token.
+    """
+
+    def __init__(self, token: str, hosts: frozenset[str]) -> None:
+        self.token = token
+        self.hosts = hosts
+
+    def __call__(self, request: requests.PreparedRequest) -> requests.PreparedRequest:
+        if (urlsplit(request.url or "").hostname or "").lower() in self.hosts:
+            request.headers["Authorization"] = f"Bearer {self.token}"
+        return request
+
+
+class ReleaseRemote(Remote):
+    """A repository on a provider instance whose release API gtr implements.
+
+    Holds the provider-neutral behavior (asset resolution and selection, downloads into
+    ``APP_DIR``, reuse, partial-file cleanup, credentials). Subclasses implement the API
+    queries (:meth:`list_releases`, :meth:`get_release`, :meth:`get_latest_release`,
+    tags, commits), :meth:`_source_archive_url` and :meth:`_source_archive_request`,
+    :meth:`_asset_request`, :meth:`_parse_url_tail`, and :meth:`explain_http_error`.
+    """
+
+    API_ACCEPT: ClassVar[str | None] = None
+    """``Accept`` header of API requests."""
+    SOURCE_ARCHIVE_EXTENSIONS: ClassVar[frozenset[str]] = frozenset(ARCHIVE_EXTENSIONS)
+    """Archive kinds the provider serves as source archives; they are the fallback for ``ext``."""
+
+    def __init__(self, *, info: ProviderInfo, owner: str | None = None, repo: str | None = None) -> None:
+        super().__init__(base_url=info.base_url, provider=info.type, owner=owner, repo=repo, name=info.name)
+        self.info = info
+
+    @property
+    def api_url(self) -> str:
+        """Root URL of the instance's API, without a trailing ``/``."""
+        if self.info.api_url is None:
+            raise ValueError(f"Provider {self.name} has no API URL")
+        return self.info.api_url
+
+    def _hosts(self) -> frozenset[str]:
+        urls = (self.info.base_url, self.info.api_url)
+        return frozenset((urlsplit(url).hostname or "").lower() for url in urls if url)
+
+    def _auth(self) -> InstanceToken | None:
+        token = CONF.get(self.info.token_key) if self.info.token_key else None
+        return InstanceToken(str(token), self._hosts()) if token else None
+
+    def _request(
+        self, url: str, *, headers: Mapping[str, str] | None = None, stream: bool = False, timeout: float = 10
+    ) -> requests.Response:
+        return self._session().get(url, headers=dict(headers or {}), auth=self._auth(), stream=stream, timeout=timeout)
+
+    def _get(self, url: str, **kwargs: Any) -> requests.Response:
+        timeout = kwargs.pop("timeout", 10)
+        headers = {"Accept": self.API_ACCEPT} if self.API_ACCEPT else {}
+        log.debug("GET %s", url)
+        with ui.spinner(f"Querying {urlsplit(url).netloc}"):
+            response = self._request(url, headers=headers, timeout=timeout)
+        response.raise_for_status()
+        return response
+
+    @classmethod
+    def explain_http_error(cls, response: requests.Response, info: ProviderInfo, message: str) -> str | None:
+        """Return the CLI explanation of an HTTP error from instance ``info``, or ``None``."""
+        return None
+
+    def _source_archive_url(self, release: ReleaseInfo, ext: str) -> str:
+        """Return the browser URL of the source archive of ``release``; its name is the saved file name.
+
+        :raises ValueError: when ``ext`` is not in :attr:`SOURCE_ARCHIVE_EXTENSIONS`.
+        """
+        raise NotImplementedError
+
+    def _source_archive_request(self, release: ReleaseInfo, ext: str) -> tuple[str, Mapping[str, str]]:
+        """Return the URL and headers that fetch the source archive of ``release``."""
+        raise NotImplementedError
+
+    def _asset_request(self, asset: AssetInfo) -> tuple[str, Mapping[str, str]]:
+        """Return the URL and headers that fetch ``asset``."""
+        raise NotImplementedError
+
+    @classmethod
+    def _archive_ext(cls, ext: str) -> str:
+        """Return the source archive kind for ``ext`` (``.tgz`` is ``.tar.gz``), or raise ``ValueError``."""
+        archive_ext = ".tar.gz" if ext == ".tgz" else ext
+        if archive_ext not in cls.SOURCE_ARCHIVE_EXTENSIONS:
+            raise ValueError(f"No release asset matches extension: {ext}")
+        return archive_ext
+
+    def _no_release_error(self, *, only_prereleases: bool = False) -> ValueError:
+        owner, repo = self._repo_path()
+        example = format_target(self.name or GITHUB, owner, repo, "TAG")
+        if only_prereleases:
+            return ValueError(
+                f"Repository {owner}/{repo} has only pre-releases. Pass --pre to include them, "
+                f"or use a release target with a tag, such as {example}"
+            )
+        return ValueError(
+            f"Repository {owner}/{repo} has no published releases (or does not exist). "
+            f"Use a release target with a tag, such as {example}"
+        )
+
+    def _has_prereleases(self) -> bool:
+        try:
+            return any(release.classification != RELEASE_DRAFT for release in self.list_releases())
+        except requests.HTTPError:
+            return False
+
+    @staticmethod
+    def _filename_from_url(url: str) -> str:
+        filename = Path(unquote(urlsplit(url).path)).name
+        if not filename:
+            raise ValueError(f"Could not determine filename from URL: {url}")
+        return filename
+
+    def _download_to_app_dir(
+        self,
+        *,
+        source_url: str,
+        fetch_url: str,
+        fetch_headers: Mapping[str, str],
+        filename: str,
+        release: ReleaseInfo,
+        asset: AssetInfo | None,
+        source: str,
+        reuse: bool = False,
+        selection: SelectionInputs | None = None,
+    ) -> DownloadInfo:
+        owner, repo = self._repo_path()
+        destination = release_dir(config_app_dir(CONF), self.name or GITHUB, owner, repo, release.tag_name)
+        path = destination / path_segment(filename, "filename")
+        reused = False
+        if path.exists():
+            if not reuse:
+                raise FileExistsError(
+                    f"Download destination already exists: {path}. Install it with gtr install {path}, "
+                    "or remove it to download again."
+                )
+            size = path.stat().st_size
+            if asset is not None and asset.size and size != asset.size:
+                raise FileExistsError(
+                    f"Existing download does not match the release asset size ({size} != {asset.size} bytes): "
+                    f"{path}. Remove it and retry."
+                )
+            reused = True
+        else:
+            destination.mkdir(parents=True, exist_ok=True)
+            self._stream_to(fetch_url, path, size=asset.size if asset is not None else None, headers=fetch_headers)
+        if reused:
+            log.log(ui.SUCCESS, "Reusing downloaded %s at %s", filename, path)
+        else:
+            log.log(ui.SUCCESS, "Downloaded %s to %s", filename, path)
+        return DownloadInfo(
+            path=path,
+            source_url=source_url,
+            filename=filename,
+            tag_name=release.tag_name,
+            source=source,
+            size=path.stat().st_size,
+            release=release,
+            asset=asset,
+            reused=reused,
+            selection=selection,
+        )
+
+    def _stream_to(self, url: str, path: Path, *, size: int | None, headers: Mapping[str, str] | None = None) -> None:
+        """Download ``url`` to ``path`` with a progress bar; ``path`` appears only once complete.
+
+        Chunks go to ``path.part``, which replaces ``path`` at the end and is removed on any
+        failure or interruption.
+        """
+        partial = path.with_name(f"{path.name}{PARTIAL_SUFFIX}")
+        log.debug("GET %s", url)
+        try:
+            with self._request(url, headers=headers, stream=True) as response:
+                response.raise_for_status()
+                length = response.headers.get("Content-Length")
+                total = int(length) if length and length.isdigit() else size or None
+                with partial.open("wb") as file, ui.progress_bytes(path.name, total) as advance:
+                    for chunk in response.iter_content(DOWNLOAD_CHUNK_SIZE):
+                        file.write(chunk)
+                        advance(len(chunk))
+            os.replace(partial, path)
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
+        log.debug("Wrote %s", path)
+
+    def _release_for(self, tag: str | None, prerelease: bool = False) -> ReleaseInfo:
+        """Return release ``tag``, else the latest release of the channel (see :meth:`get_latest_release`)."""
+        if tag is not None:
+            return self.get_release(tag)
+        try:
+            return self.get_latest_release(prerelease=prerelease)
+        except NoReleaseError as exc:
+            raise self._no_release_error(only_prereleases=exc.only_prereleases) from exc
+        except requests.HTTPError as exc:
+            if exc.response is None or exc.response.status_code != 404:
+                raise
+            only = not prerelease and self._has_prereleases()
+            raise self._no_release_error(only_prereleases=only) from exc
 
     def resolve_asset(
         self,
@@ -592,12 +1056,68 @@ class Remote:
         preferences: AssetPreferences | None = None,
         install_packages: bool = False,
         pattern: str | None = None,
+        prerelease: bool = False,
     ) -> AssetResolution:
         """Resolve what :meth:`download_asset` would fetch, without downloading.
 
         See :meth:`download_asset` for the parameters.
         """
-        raise NotImplementedError
+        channel = CHANNEL_PRERELEASE if prerelease else CHANNEL_STABLE
+        normalized_ext = normalize_ext(ext) if ext else None
+        asset_pattern = normalize_pattern(pattern)
+        if filename is not None and (normalized_ext or filters or platform or source_archive or asset_pattern):
+            raise ValueError("An exact asset filename cannot be combined with ext, platform, pattern, or asset filters")
+        if source_archive and asset_pattern is not None:
+            raise ValueError("A source archive download cannot be combined with an asset-name pattern")
+        resolved_release = release or self._release_for(tag, prerelease)
+
+        if filename is not None:
+            for item in resolved_release.assets:
+                if item.name == filename:
+                    return AssetResolution(release=resolved_release, inputs=SelectionInputs(channel=channel), asset=item)
+            raise ValueError(f"Release {resolved_release.tag_name} has no asset named {filename}")
+
+        if source_archive:
+            if normalized_ext is None:
+                raise ValueError("A source archive download requires an extension")
+            return AssetResolution(
+                release=resolved_release,
+                inputs=SelectionInputs(ext=normalized_ext, channel=channel),
+                source_url=self._source_archive_url(resolved_release, normalized_ext),
+            )
+
+        target = platform or resolve_platform()
+        is_host = is_host_platform(target)
+        selection = select_assets(
+            resolved_release.assets,
+            target,
+            ext=normalized_ext,
+            filters=filters,
+            check_interpreter=is_host,
+            preferences=preferences if preferences is not None else load_preferences(target.os, CONF),
+            package_kinds=host_package_kinds() if is_host or install_packages else None,
+            check_explicit_packages=install_packages,
+            pattern=asset_pattern,
+        )
+        inputs = SelectionInputs(
+            os=target.os,
+            arch=target.arch,
+            libc=target.libc,
+            ext=normalized_ext,
+            filters=selection.filters,
+            pattern=asset_pattern,
+            channel=channel,
+        )
+        source_url: str | None = None
+        archive_ext = ".tar.gz" if normalized_ext == ".tgz" else normalized_ext
+        if (
+            normalized_ext is not None
+            and asset_pattern is None
+            and not selection.kind_matched
+            and archive_ext in self.SOURCE_ARCHIVE_EXTENSIONS
+        ):
+            source_url = self._source_archive_url(resolved_release, normalized_ext)
+        return AssetResolution(release=resolved_release, inputs=inputs, selection=selection, source_url=source_url)
 
     def download_asset(
         self,
@@ -614,6 +1134,7 @@ class Remote:
         preferences: AssetPreferences | None = None,
         install_packages: bool = False,
         pattern: str | None = None,
+        prerelease: bool = False,
     ) -> DownloadInfo:
         """Download a release asset or source archive into ``APP_DIR/provider/owner/repo/tag/filename``.
 
@@ -637,33 +1158,129 @@ class Remote:
             applied before platform selection. A literal known extension at its end sets
             ``ext``. A pattern never falls back to the source archive and cannot be
             combined with ``filename`` or ``source_archive``.
+        :param prerelease: without ``tag``, include pre-releases when choosing the latest
+            release (the ``prerelease`` channel); explicit tags ignore it.
         """
-        raise NotImplementedError
+        resolution = self.resolve_asset(
+            tag,
+            ext,
+            platform=platform,
+            filters=filters,
+            filename=filename,
+            source_archive=source_archive,
+            release=release,
+            preferences=preferences,
+            install_packages=install_packages,
+            pattern=pattern,
+            prerelease=prerelease,
+        )
+        if resolution.asset is None and resolution.source_url is not None:
+            if resolution.inputs.ext is None:
+                raise RuntimeError("Source archive resolution has no extension")
+            fetch_url, fetch_headers = self._source_archive_request(resolution.release, resolution.inputs.ext)
+            return self._download_to_app_dir(
+                source_url=resolution.source_url,
+                fetch_url=fetch_url,
+                fetch_headers=fetch_headers,
+                filename=self._filename_from_url(resolution.source_url),
+                release=resolution.release,
+                asset=None,
+                source=DOWNLOAD_SOURCE_ARCHIVE,
+                reuse=reuse,
+                selection=resolution.inputs,
+            )
 
-
-class Github(Remote):
-    def __init__(self, **kwargs: Any) -> None:
-        kwargs["provider"] = GITHUB
-        if kwargs.get("base_url") is None:
-            kwargs["base_url"] = "https://github.com"
-        super().__init__(**kwargs)
-        self._configure_session()
-
-    def _configure_session(self) -> requests.Session:
-        session = self._session()
-        token = CONF.get("github.token")
-        if token:
-            session.headers["Authorization"] = f"token {token}"
+        if resolution.asset is not None:
+            asset = resolution.asset
+        elif resolution.selection is not None:
+            asset = pick_asset(resolution.selection, choose=choose)
+            inputs = resolution.inputs
+            if inputs.os and inputs.arch:
+                target = Platform(os=inputs.os, arch=inputs.arch, libc=inputs.libc)
+                log.info("Selected %s for %s", asset.name, target)
         else:
-            session.headers.pop("Authorization", None)
-        session.headers["Accept"] = "application/vnd.github+json"
-        return session
+            raise RuntimeError("Asset resolution produced no outcome")
+        fetch_url, fetch_headers = self._asset_request(asset)
+        return self._download_to_app_dir(
+            source_url=asset.download_url,
+            fetch_url=fetch_url,
+            fetch_headers=fetch_headers,
+            filename=asset.name,
+            release=resolution.release,
+            asset=asset,
+            source=DOWNLOAD_SOURCE_ASSET,
+            reuse=reuse,
+            selection=resolution.inputs,
+        )
 
-    def _get(self, url: str, **kwargs: Any) -> requests.Response:
-        timeout = kwargs.pop("timeout", 10)
-        response = self._configure_session().get(url, timeout=timeout, **kwargs)
-        response.raise_for_status()
-        return response
+
+class Github(ReleaseRemote):
+    """A repository on github.com or on a GitHub Enterprise instance (custom ``provider: github``).
+
+    API requests go to ``api_url`` (``https://api.github.com``, or ``URL/api/v3`` for
+    Enterprise). Assets and source archives download through the API, so private
+    repositories work with a token; :attr:`DownloadInfo.source_url` keeps the browser URL.
+    """
+
+    API_ACCEPT = "application/vnd.github+json"
+
+    def __init__(self, *, owner: str | None = None, repo: str | None = None, info: ProviderInfo | None = None) -> None:
+        super().__init__(info=info or _builtin_info(GITHUB), owner=owner, repo=repo)
+
+    @classmethod
+    def _parse_url_tail(cls, remote: Remote, repo_tail: list[str]) -> RemoteURLTarget:
+        """Read GitHub URL paths: commits, tags, releases, assets, and source archives."""
+        if not repo_tail:
+            return RemoteURLTarget(remote=remote, kind="repo")
+
+        if repo_tail[0] == "commit" and len(repo_tail) >= 2 and repo_tail[1]:
+            return RemoteURLTarget(remote=remote, kind="commit", commit_id=repo_tail[1])
+
+        if repo_tail[0] == "tree" and len(repo_tail) >= 2 and repo_tail[1]:
+            return RemoteURLTarget(remote=remote, kind="tag", tag="/".join(repo_tail[1:]))
+
+        if repo_tail[0:2] == ["releases", "latest"]:
+            return RemoteURLTarget(remote=remote, kind="release", latest=True)
+
+        if repo_tail[0:2] == ["releases", "tag"] and len(repo_tail) >= 3:
+            return RemoteURLTarget(remote=remote, kind="release", tag="/".join(repo_tail[2:]))
+
+        if repo_tail[0:2] == ["releases", "download"] and len(repo_tail) >= 4:
+            tag = repo_tail[2]
+            filename = repo_tail[-1]
+            return RemoteURLTarget(
+                remote=remote,
+                kind="asset",
+                tag=tag,
+                filename=filename,
+                ext=Remote._ext_from_filename(filename),
+            )
+
+        if repo_tail[0:3] == ["archive", "refs", "tags"] and len(repo_tail) >= 4:
+            archive = Remote._split_archive_tag(repo_tail[3:])
+            if archive is not None:
+                tag, ext = archive
+                return RemoteURLTarget(remote=remote, kind="archive", tag=tag, ext=ext)
+
+        return RemoteURLTarget(remote=remote, kind="repo")
+
+    @classmethod
+    def explain_http_error(cls, response: requests.Response, info: ProviderInfo, message: str) -> str | None:
+        status = response.status_code
+        if status in {403, 429} and response.headers.get("X-RateLimit-Remaining") == "0":
+            return (
+                f"{info.name} API rate limit exceeded ({message}). "
+                f"Set {info.token_key} with gtr config to raise the limit."
+            )
+        if status == 401:
+            return f"{info.name} rejected the configured token ({message}). Check {info.token_key} with gtr config."
+        if status == 404:
+            return (
+                f"Not found on {info.name}: {response.url or message}. Check the owner, repository, tag, or commit; "
+                f"tags match exactly (v1.2.0 is not 1.2.0), and gtr tag list {info.name}/OWNER/REPO shows the "
+                f"existing ones. Private repositories also need {info.token_key}."
+            )
+        return None
 
     @staticmethod
     def _commit_info(commit: Mapping[str, Any]) -> CommitInfo:
@@ -729,89 +1346,40 @@ class Github(Remote):
             raw=release,
         )
 
-    @staticmethod
-    def _filename_from_url(url: str) -> str:
-        filename = Path(unquote(urlsplit(url).path)).name
-        if not filename:
-            raise ValueError(f"Could not determine filename from URL: {url}")
-        return filename
-
-    @staticmethod
-    def _source_archive_url(owner: str, repo: str, tag: str, ext: str) -> str:
-        archive_ext = ".tar.gz" if ext == ".tgz" else ext
-        if archive_ext not in ARCHIVE_EXTENSIONS:
-            raise ValueError(f"No release asset matches extension: {ext}")
-        return f"https://github.com/{owner}/{repo}/archive/refs/tags/{quote(tag, safe='')}{archive_ext}"
-
-    def _download_to_app_dir(
-        self,
-        *,
-        source_url: str,
-        filename: str,
-        release: ReleaseInfo,
-        asset: AssetInfo | None,
-        source: str,
-        reuse: bool = False,
-        selection: SelectionInputs | None = None,
-    ) -> DownloadInfo:
+    def _repo_api(self) -> str:
         owner, repo = self._repo_path()
-        destination = release_dir(config_app_dir(CONF), self.name or GITHUB, owner, repo, release.tag_name)
-        path = destination / path_segment(filename, "filename")
-        reused = False
-        if path.exists():
-            if not reuse:
-                raise FileExistsError(
-                    f"Download destination already exists: {path}. Install it with gtr install {path}, "
-                    "or remove it to download again."
-                )
-            size = path.stat().st_size
-            if asset is not None and asset.size and size != asset.size:
-                raise FileExistsError(
-                    f"Existing download does not match the release asset size ({size} != {asset.size} bytes): "
-                    f"{path}. Remove it and retry."
-                )
-            reused = True
-        else:
-            response = self._get(source_url)
-            destination.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(response.content)
-        return DownloadInfo(
-            path=path,
-            source_url=source_url,
-            filename=filename,
-            tag_name=release.tag_name,
-            source=source,
-            size=path.stat().st_size,
-            release=release,
-            asset=asset,
-            reused=reused,
-            selection=selection,
-        )
+        return f"{self.api_url}/repos/{owner}/{repo}"
+
+    def _source_archive_url(self, release: ReleaseInfo, ext: str) -> str:
+        owner, repo = self._repo_path()
+        archive_ext = self._archive_ext(ext)
+        return f"{self._base_url}/{owner}/{repo}/archive/refs/tags/{quote(release.tag_name, safe='')}{archive_ext}"
+
+    def _source_archive_request(self, release: ReleaseInfo, ext: str) -> tuple[str, Mapping[str, str]]:
+        kind = "zipball" if self._archive_ext(ext) == ".zip" else "tarball"
+        tag = quote(release.tag_name, safe="/")
+        return f"{self._repo_api()}/{kind}/refs/tags/{tag}", {"Accept": self.API_ACCEPT or "*/*"}
+
+    def _asset_request(self, asset: AssetInfo) -> tuple[str, Mapping[str, str]]:
+        return str(asset.raw["url"]), {"Accept": "application/octet-stream"}
 
     def track_commit(self, *commit_ids: str) -> list[CommitInfo]:
         if not commit_ids:
             raise ValueError("At least one commit ID is required")
 
-        owner, repo = self._repo_path()
         commits: list[CommitInfo] = []
-
         for commit_id in commit_ids:
             if not commit_id:
                 raise ValueError("Commit ID cannot be empty")
-            url = f"https://api.github.com/repos/{owner}/{repo}/commits/{commit_id}"
-            commits.append(self._commit_info(self._get(url).json()))
+            commits.append(self._commit_info(self._get(f"{self._repo_api()}/commits/{commit_id}").json()))
 
         return commits
 
     def list_commits(self) -> list[CommitInfo]:
-        owner, repo = self._repo_path()
-        url = f"https://api.github.com/repos/{owner}/{repo}/commits"
-        return [self._commit_info(commit) for commit in self._get(url).json()]
+        return [self._commit_info(commit) for commit in self._get(f"{self._repo_api()}/commits").json()]
 
     def list_tags(self) -> list[TagInfo]:
-        owner, repo = self._repo_path()
-        url = f"https://api.github.com/repos/{owner}/{repo}/tags"
-        return [self._tag_info(tag) for tag in self._get(url).json()]
+        return [self._tag_info(tag) for tag in self._get(f"{self._repo_api()}/tags").json()]
 
     def get_latest_tag(self) -> TagInfo:
         tags = self.list_tags()
@@ -824,162 +1392,287 @@ class Github(Remote):
             return self.get_latest_tag()
         if not tag:
             raise ValueError("Tag cannot be empty")
-        owner, repo = self._repo_path()
-        url = f"https://api.github.com/repos/{owner}/{repo}/git/ref/tags/{tag}"
-        return self._tag_info_from_ref(tag, self._get(url).json())
+        return self._tag_info_from_ref(tag, self._get(f"{self._repo_api()}/git/ref/tags/{tag}").json())
 
     def list_releases(self) -> list[ReleaseInfo]:
-        owner, repo = self._repo_path()
-        url = f"https://api.github.com/repos/{owner}/{repo}/releases"
-        return [self._release_info(release) for release in self._get(url).json()]
+        return [self._release_info(release) for release in self._get(f"{self._repo_api()}/releases").json()]
 
-    def get_latest_release(self) -> ReleaseInfo:
-        owner, repo = self._repo_path()
-        url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
-        return self._release_info(self._get(url).json())
+    def get_latest_release(self, prerelease: bool = False) -> ReleaseInfo:
+        """Return GitHub's latest release, or with ``prerelease=True`` the newest non-draft release.
+
+        :raises NoReleaseError: with ``prerelease=True`` when the repository has no non-draft release.
+        """
+        if not prerelease:
+            return self._release_info(self._get(f"{self._repo_api()}/releases/latest").json())
+        for release in self.list_releases():
+            if release.classification != RELEASE_DRAFT:
+                return release
+        raise NoReleaseError("Repository has no published releases")
 
     def get_release(self, tag: str) -> ReleaseInfo:
         if not tag:
             raise ValueError("Tag cannot be empty")
-        owner, repo = self._repo_path()
-        url = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}"
-        return self._release_info(self._get(url).json())
+        return self._release_info(self._get(f"{self._repo_api()}/releases/tags/{tag}").json())
 
-    def _release_for(self, tag: str | None) -> ReleaseInfo:
-        if tag is not None:
-            return self.get_release(tag)
-        try:
-            return self.get_latest_release()
-        except requests.HTTPError as exc:
-            if exc.response is None or exc.response.status_code != 404:
-                raise
-            owner, repo = self._repo_path()
-            raise ValueError(
-                f"Repository {owner}/{repo} has no published releases (or does not exist). "
-                f"Use a release tag URL such as https://github.com/{owner}/{repo}/releases/tag/TAG"
-            ) from exc
 
-    def resolve_asset(
-        self,
-        tag: str | None = None,
-        ext: str | None = None,
-        *,
-        platform: Platform | None = None,
-        filters: Sequence[str] = (),
-        filename: str | None = None,
-        source_archive: bool = False,
-        release: ReleaseInfo | None = None,
-        preferences: AssetPreferences | None = None,
-        install_packages: bool = False,
-        pattern: str | None = None,
-    ) -> AssetResolution:
-        owner, repo = self._repo_path()
-        normalized_ext = normalize_ext(ext) if ext else None
-        asset_pattern = normalize_pattern(pattern)
-        if filename is not None and (normalized_ext or filters or platform or source_archive or asset_pattern):
-            raise ValueError("An exact asset filename cannot be combined with ext, platform, pattern, or asset filters")
-        if source_archive and asset_pattern is not None:
-            raise ValueError("A source archive download cannot be combined with an asset-name pattern")
-        resolved_release = release or self._release_for(tag)
+class Gitlab(ReleaseRemote):
+    """A project on gitlab.com or on a self-managed GitLab instance (custom ``provider: gitlab``).
 
-        if filename is not None:
-            for item in resolved_release.assets:
-                if item.name == filename:
-                    return AssetResolution(release=resolved_release, inputs=SelectionInputs(), asset=item)
-            raise ValueError(f"Release {resolved_release.tag_name} has no asset named {filename}")
+    Owners may be nested groups (``group/subgroup``). The API is ``api_url``
+    (``https://gitlab.com/api/v4``, or ``URL/api/v4`` for custom instances). Release links
+    become assets named after the file they deliver (see :meth:`_link_asset`); links with
+    a direct asset path and source archives download through the API, so private
+    projects work with a token.
+    """
 
-        if source_archive:
-            if normalized_ext is None:
-                raise ValueError("A source archive download requires an extension")
-            return AssetResolution(
-                release=resolved_release,
-                inputs=SelectionInputs(ext=normalized_ext),
-                source_url=self._source_archive_url(owner, repo, resolved_release.tag_name, normalized_ext),
-            )
+    SOURCE_ARCHIVE_EXTENSIONS = frozenset({".zip", ".tar.gz", ".tgz", ".tar.bz2", ".tar"})
 
-        target = platform or resolve_platform()
-        is_host = is_host_platform(target)
-        selection = select_assets(
-            resolved_release.assets,
-            target,
-            ext=normalized_ext,
-            filters=filters,
-            check_interpreter=is_host,
-            preferences=preferences if preferences is not None else load_preferences(target.os, CONF),
-            package_kinds=host_package_kinds() if is_host or install_packages else None,
-            check_explicit_packages=install_packages,
-            pattern=asset_pattern,
-        )
-        inputs = SelectionInputs(
-            os=target.os,
-            arch=target.arch,
-            libc=target.libc,
-            ext=normalized_ext,
-            filters=selection.filters,
-            pattern=asset_pattern,
-        )
-        source_url: str | None = None
-        archive_ext = ".tar.gz" if normalized_ext == ".tgz" else normalized_ext
-        if (
-            normalized_ext is not None
-            and asset_pattern is None
-            and not selection.kind_matched
-            and archive_ext in ARCHIVE_EXTENSIONS
-        ):
-            source_url = self._source_archive_url(owner, repo, resolved_release.tag_name, normalized_ext)
-        return AssetResolution(release=resolved_release, inputs=inputs, selection=selection, source_url=source_url)
+    def __init__(self, *, owner: str | None = None, repo: str | None = None, info: ProviderInfo | None = None) -> None:
+        super().__init__(info=info or _builtin_info(GITLAB), owner=owner, repo=repo)
 
-    def download_asset(
-        self,
-        tag: str | None = None,
-        ext: str | None = None,
-        *,
-        platform: Platform | None = None,
-        filters: Sequence[str] = (),
-        filename: str | None = None,
-        source_archive: bool = False,
-        choose: Callable[[Sequence[AssetInfo]], AssetInfo] | None = None,
-        reuse: bool = False,
-        release: ReleaseInfo | None = None,
-        preferences: AssetPreferences | None = None,
-        install_packages: bool = False,
-        pattern: str | None = None,
-    ) -> DownloadInfo:
-        resolution = self.resolve_asset(
-            tag,
-            ext,
-            platform=platform,
-            filters=filters,
-            filename=filename,
-            source_archive=source_archive,
-            release=release,
-            preferences=preferences,
-            install_packages=install_packages,
-            pattern=pattern,
-        )
-        if resolution.asset is None and resolution.source_url is not None:
-            return self._download_to_app_dir(
-                source_url=resolution.source_url,
-                filename=self._filename_from_url(resolution.source_url),
-                release=resolution.release,
-                asset=None,
-                source=DOWNLOAD_SOURCE_ARCHIVE,
-                reuse=reuse,
-                selection=resolution.inputs,
-            )
-
-        if resolution.asset is not None:
-            asset = resolution.asset
-        elif resolution.selection is not None:
-            asset = pick_asset(resolution.selection, choose=choose)
+    @classmethod
+    def _split_url_path(cls, parts: list[str]) -> tuple[str, str, list[str]] | None:
+        """Split at the first ``-`` part, as GitLab routes do; without it the whole path is the project."""
+        if NESTED_SEPARATOR in parts:
+            index = parts.index(NESTED_SEPARATOR)
+            project, route = parts[:index], parts[index + 1 :]
         else:
-            raise RuntimeError("Asset resolution produced no outcome")
-        return self._download_to_app_dir(
-            source_url=asset.download_url,
-            filename=asset.name,
-            release=resolution.release,
-            asset=asset,
-            source=DOWNLOAD_SOURCE_ASSET,
-            reuse=reuse,
-            selection=resolution.inputs,
+            project, route = parts, []
+        if len(project) < 2:
+            return None
+        return "/".join(project[:-1]), project[-1], route
+
+    @classmethod
+    def _parse_url_tail(cls, remote: Remote, repo_tail: list[str]) -> RemoteURLTarget:
+        """Read GitLab routes after ``/-/``: releases, release downloads, tags, trees, archives, commits."""
+        if not repo_tail:
+            return RemoteURLTarget(remote=remote, kind="repo")
+        head, rest = repo_tail[0], repo_tail[1:]
+        if head == "releases":
+            if not rest:
+                return RemoteURLTarget(remote=remote, kind="release", latest=True)
+            tag: str | None
+            if rest[:2] == ["permalink", "latest"]:
+                tag, route = None, rest[2:]
+            else:
+                tag, route = rest[0], rest[1:]
+            if route[:1] == ["downloads"] and len(route) >= 2:
+                filename = route[-1]
+                return RemoteURLTarget(
+                    remote=remote,
+                    kind="asset",
+                    tag=tag,
+                    filename=filename,
+                    ext=Remote._ext_from_filename(filename),
+                    latest=tag is None,
+                )
+            return RemoteURLTarget(remote=remote, kind="release", tag=tag, latest=tag is None)
+        if head in {"tags", "tree"} and rest:
+            return RemoteURLTarget(remote=remote, kind="tag", tag="/".join(rest))
+        if head == "commit" and rest and rest[0]:
+            return RemoteURLTarget(remote=remote, kind="commit", commit_id=rest[0])
+        if head == "archive" and len(rest) >= 2:
+            ext = Remote._ext_from_filename(rest[-1])
+            if ext is not None:
+                return RemoteURLTarget(remote=remote, kind="archive", tag="/".join(rest[:-1]), ext=ext)
+        return RemoteURLTarget(remote=remote, kind="repo")
+
+    @classmethod
+    def explain_http_error(cls, response: requests.Response, info: ProviderInfo, message: str) -> str | None:
+        status = response.status_code
+        exhausted = response.headers.get("RateLimit-Remaining") == "0"
+        if status == 429 or (status == 403 and exhausted):
+            return (
+                f"{info.name} API rate limit exceeded ({message}). "
+                f"Set {info.token_key} with gtr config to raise the limit."
+            )
+        if status == 401:
+            return f"{info.name} rejected the configured token ({message}). Check {info.token_key} with gtr config."
+        if status == 404:
+            return (
+                f"Not found on {info.name}: {response.url or message}. Check the group, project, tag, or commit; "
+                f"tags match exactly (v1.2.0 is not 1.2.0), and gtr tag list {info.name}/GROUP/PROJECT shows the "
+                f"existing ones. Private projects need {info.token_key}."
+            )
+        return None
+
+    def _project_api(self) -> str:
+        owner, repo = self._repo_path()
+        return f"{self.api_url}/projects/{quote(f'{owner}/{repo}', safe='')}"
+
+    @staticmethod
+    def _direct_asset_path(link: Mapping[str, Any]) -> str | None:
+        """Return the path after ``/-/releases/TAG/downloads/`` in the link's direct asset URL."""
+        parts = _url_parts(str(link.get("direct_asset_url") or ""))
+        for index in range(len(parts) - 4):
+            if parts[index : index + 2] == [NESTED_SEPARATOR, "releases"] and parts[index + 3] == "downloads":
+                return "/".join(parts[index + 4 :])
+        return None
+
+    @classmethod
+    def _link_asset(cls, link: Mapping[str, Any], tag: str) -> AssetInfo:
+        """Map a release link to an asset named after its file.
+
+        The name is the last segment of the direct asset path, else the last URL segment
+        when it has a file extension, else the link label.
+        """
+        label = str(link.get("name") or "")
+        url = str(link["url"])
+        direct_path = cls._direct_asset_path(link)
+        url_parts = _url_parts(url)
+        if direct_path:
+            name = direct_path.rsplit("/", 1)[-1]
+        elif url_parts and Path(url_parts[-1]).suffix:
+            name = url_parts[-1]
+        else:
+            name = label
+        return AssetInfo(
+            id=int(link.get("id") or 0),
+            name=name,
+            size=None,
+            download_url=str(link.get("direct_asset_url") or url),
+            content_type=None,
+            created_at=None,
+            updated_at=None,
+            raw={**link, "direct_asset_path": direct_path, "release_tag": tag},
+            label=label if label and label != name else None,
         )
+
+    def _release_info(self, release: Mapping[str, Any]) -> ReleaseInfo:
+        tag = str(release["tag_name"])
+        links = release.get("_links") or {}
+        assets = release.get("assets") or {}
+        return ReleaseInfo(
+            id=None,
+            tag_name=tag,
+            name=str(release["name"]) if release.get("name") is not None else None,
+            url=str(links.get("self") or f"{self.url}/-/releases/{quote(tag, safe='')}"),
+            created_at=str(release["created_at"]) if release.get("created_at") is not None else None,
+            published_at=str(release["released_at"]) if release.get("released_at") is not None else None,
+            classification=self._classification(release, tag),
+            assets=tuple(self._link_asset(link, tag) for link in assets.get("links") or ()),
+            raw=release,
+        )
+
+    @staticmethod
+    def _classification(release: Mapping[str, Any], tag: str) -> str:
+        if release.get("upcoming_release"):
+            return RELEASE_UPCOMING
+        return RELEASE_PRERELEASE if is_prerelease_tag(tag) else RELEASE_STABLE
+
+    def _tag_info(self, tag: Mapping[str, Any]) -> TagInfo:
+        commit = tag.get("commit") or {}
+        sha = str(commit.get("id") or tag.get("target") or "")
+        return TagInfo(name=str(tag["name"]), sha=sha, url=str(commit.get("web_url") or f"{self.url}/-/commit/{sha}"), raw=tag)
+
+    @staticmethod
+    def _commit_info(commit: Mapping[str, Any]) -> CommitInfo:
+        return CommitInfo(
+            sha=str(commit["id"]),
+            message=str(commit.get("message") or commit.get("title") or ""),
+            date=str(commit.get("authored_date") or commit.get("committed_date") or ""),
+        )
+
+    def _asset_request(self, asset: AssetInfo) -> tuple[str, Mapping[str, str]]:
+        direct_path = asset.raw.get("direct_asset_path")
+        tag = asset.raw.get("release_tag")
+        if direct_path and tag:
+            path = quote(str(direct_path), safe="/")
+            return f"{self._project_api()}/releases/{quote(str(tag), safe='')}/downloads/{path}", {}
+        return str(asset.raw["url"]), {}
+
+    def _source_archive_url(self, release: ReleaseInfo, ext: str) -> str:
+        archive_format = self._archive_ext(ext)[1:]
+        sources = (release.raw.get("assets") or {}).get("sources") or ()
+        for source in sources:
+            if isinstance(source, Mapping) and source.get("format") == archive_format and source.get("url"):
+                return str(source["url"])
+        _owner, repo = self._repo_path()
+        tag = release.tag_name
+        filename = f"{repo}-{tag.replace('/', '-')}.{archive_format}"
+        return f"{self.url}/-/archive/{quote(tag, safe='')}/{quote(filename)}"
+
+    def _source_archive_request(self, release: ReleaseInfo, ext: str) -> tuple[str, Mapping[str, str]]:
+        archive_format = self._archive_ext(ext)[1:]
+        return f"{self._project_api()}/repository/archive.{archive_format}?sha={quote(release.tag_name, safe='')}", {}
+
+    def track_commit(self, *commit_ids: str) -> list[CommitInfo]:
+        if not commit_ids:
+            raise ValueError("At least one commit ID is required")
+        commits: list[CommitInfo] = []
+        for commit_id in commit_ids:
+            if not commit_id:
+                raise ValueError("Commit ID cannot be empty")
+            url = f"{self._project_api()}/repository/commits/{quote(commit_id, safe='')}"
+            commits.append(self._commit_info(self._get(url).json()))
+        return commits
+
+    def list_commits(self) -> list[CommitInfo]:
+        return [self._commit_info(commit) for commit in self._get(f"{self._project_api()}/repository/commits").json()]
+
+    def list_tags(self) -> list[TagInfo]:
+        return [self._tag_info(tag) for tag in self._get(f"{self._project_api()}/repository/tags?per_page=100").json()]
+
+    def get_latest_tag(self) -> TagInfo:
+        tags = self.list_tags()
+        if not tags:
+            raise ValueError("Repository has no tags")
+        return tags[0]
+
+    def get_tag(self, tag: str | None) -> TagInfo:
+        if tag is None:
+            return self.get_latest_tag()
+        if not tag:
+            raise ValueError("Tag cannot be empty")
+        return self._tag_info(self._get(f"{self._project_api()}/repository/tags/{quote(tag, safe='')}").json())
+
+    def list_releases(self) -> list[ReleaseInfo]:
+        return [self._release_info(release) for release in self._get(f"{self._project_api()}/releases?per_page=100").json()]
+
+    def get_latest_release(self, prerelease: bool = False) -> ReleaseInfo:
+        """Return the newest ``stable`` release, or with ``prerelease=True`` the release GitLab reports as latest.
+
+        Stable excludes upcoming releases and tags with a pre-release suffix (:func:`is_prerelease_tag`).
+
+        :raises NoReleaseError: when no stable release exists; ``only_prereleases`` if other releases do.
+        """
+        if prerelease:
+            return self._release_info(self._get(f"{self._project_api()}/releases/permalink/latest").json())
+        releases = self.list_releases()
+        for release in releases:
+            if release.classification == RELEASE_STABLE:
+                return release
+        raise NoReleaseError("Project has no stable releases", only_prereleases=bool(releases))
+
+    def get_release(self, tag: str) -> ReleaseInfo:
+        if not tag:
+            raise ValueError("Tag cannot be empty")
+        return self._release_info(self._get(f"{self._project_api()}/releases/{quote(tag, safe='')}").json())
+
+
+_REMOTE_CLASSES: dict[str, type[ReleaseRemote]] = {GITHUB: Github, GITLAB: Gitlab}
+"""Provider types whose release operations gtr implements."""
+
+
+def explain_http_error(error: requests.HTTPError) -> str | None:
+    """Return the likely cause of ``error`` as explained by the provider instance that answered.
+
+    The instance is the one serving the first URL of the request (before redirects),
+    matched against web and API roots. Returns ``None`` for hosts of no instance,
+    unimplemented provider types, and errors without an explanation.
+    """
+    response = error.response
+    if response is None:
+        return None
+    first_url = response.history[0].url if response.history else response.url
+    try:
+        match = provider_for_url(first_url or "", api=True)
+    except ValueError:
+        return None
+    if match is None:
+        return None
+    info = match[0]
+    remote_class = _REMOTE_CLASSES.get(info.type)
+    if remote_class is None:
+        return None
+    return remote_class.explain_http_error(response, info, str(error) or type(error).__name__)

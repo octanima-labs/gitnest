@@ -1,3 +1,5 @@
+import logging
+
 from .config import CONF
 from .platforms import Platform, SelectionInputs, detect_platform
 from .remotes import (
@@ -7,7 +9,10 @@ from .remotes import (
     CommitTarget,
     DownloadInfo,
     Github,
+    Gitlab,
+    ProviderInfo,
     ReleaseInfo,
+    ReleaseRemote,
     Remote,
     RemoteURLTarget,
     TagInfo,
@@ -35,6 +40,9 @@ from .utils import (
     update,
 )
 
+# Library callers see no gtr messages unless they configure logging; the CLI configures it in gtr.ui.
+logging.getLogger(__name__).addHandler(logging.NullHandler())
+
 __all__ = [
     "AssetInfo",
     "AssetResolution",
@@ -46,6 +54,8 @@ __all__ = [
     "DownloadInstallInfo",
     "EnsurePathInfo",
     "Github",
+    "Gitlab",
+    "ProviderInfo",
     "HandoffInfo",
     "InstallInfo",
     "ListItemInfo",
@@ -54,6 +64,7 @@ __all__ = [
     "ProviderListInfo",
     "RepoListInfo",
     "ReleaseInfo",
+    "ReleaseRemote",
     "Remote",
     "RemoteURLTarget",
     "SelectionInputs",

@@ -1,7 +1,8 @@
 # GTR - Git Toolkit for Remotes
 
-A CLI and Python library to track GitHub commits, inspect releases, and download and manage app assets.
-GitLab and Gitea operations are not implemented yet.
+A CLI and Python library to track commits, inspect releases, and download and manage app assets
+from github.com, gitlab.com, GitHub Enterprise, and self-managed GitLab instances.
+Gitea operations are not implemented yet.
 
 Functionalities:
 
@@ -15,7 +16,8 @@ Functionalities:
 Remotes:
 
 - [x] Github
-- [ ] Gitlab
+- [x] GitHub Enterprise (custom providers)
+- [x] Gitlab (gitlab.com and self-managed instances)
 - [ ] Gitea
 
 ## Installation
@@ -26,11 +28,13 @@ Remotes:
 
 ```python
 from gtr import Github, Platform, Remote, ensure_path, install, install_from_url, list_apps, update
+from gtr.remotes import remote_for
 
 
-my_repo = Github(owner='owner', repo='repo')
+my_repo = Github(owner='owner', repo='repo')  # github.com
+corp_repo = remote_for('corp', 'owner', 'repo')  # a configured GitHub Enterprise provider
 
-remote = Remote.parse_url(url) # Deduce provider, owner, and repo.
+remote = Remote.parse_url(url) # Deduce provider instance, owner, and repo.
 
 my_repo.list_releases()
 my_repo.list_tags()
@@ -44,6 +48,10 @@ Remote.parse_target('github/owner/repo/v1.0.0/.tar.gz')  # release target -> pro
 list_apps()
 ensure_path()
 ```
+
+Library calls print nothing and show no progress. gtr reports its steps through
+the standard `logging` module under the `gtr` logger (a `NullHandler` keeps it
+silent by default); configure logging to see them.
 
 ### CLI usage
 
@@ -60,34 +68,27 @@ For example, install an app, inspect a repository's latest release, or list inst
 
 ```sh
 gtr install -D github/astral-sh/uv
-gtr release latest --owner astral-sh --repo uv
+gtr release latest github/astral-sh/uv
 gtr list --installed
 ```
 
-The release lookup uses the GitHub API and requires network access.
+The release lookup uses the provider's API and requires network access.
 In the reference below, uppercase values such as `OWNER`, `TAG`, and `PATH`
 are placeholders for your repository, version, or local path. `TARGET` is a
-[release target](#release-targets) such as `github/OWNER/REPO/v1.0.0` or a GitHub URL.
+[release target](#release-targets) such as `github/OWNER/REPO/v1.0.0` or a URL.
 
 ```text
-gtr track URL [URL ...]
-gtr track --url URL
-gtr track --owner OWNER --repo REPO SHA [SHA ...]
-gtr track --output commits.csv URL [URL ...]
+gtr track COMMIT_URL [COMMIT_URL ...]
+gtr track --repo PROVIDER/OWNER/REPO SHA [SHA ...]
+gtr track --output commits.csv COMMIT_URL [COMMIT_URL ...]
 
-gtr tag list --owner OWNER --repo REPO
-gtr tag list --url URL
-gtr tag latest --owner OWNER --repo REPO
-gtr tag latest --url URL
-gtr tag get --owner OWNER --repo REPO TAG
-gtr tag get --url URL
+gtr tag list PROVIDER/OWNER/REPO|URL
+gtr tag latest PROVIDER/OWNER/REPO|URL
+gtr tag get PROVIDER/OWNER/REPO/TAG|URL
 
-gtr release list --owner OWNER --repo REPO
-gtr release list --url URL
-gtr release latest --owner OWNER --repo REPO
-gtr release latest --url URL
-gtr release get --owner OWNER --repo REPO TAG
-gtr release get --url URL
+gtr release list PROVIDER/OWNER/REPO|URL
+gtr release latest PROVIDER/OWNER/REPO|URL
+gtr release get PROVIDER/OWNER/REPO/TAG|URL
 
 gtr download [SELECTION] TARGET
 gtr install -D|--download [SELECTION] [-k|--keep-source] [-l|--link NAME:PATH ... | --no-links] TARGET
@@ -114,24 +115,62 @@ Use `--yaml` for structured output. For nested `tag` and `release` commands,
 place it before the action, not after it:
 
 ```sh
-gtr tag --yaml latest --owner astral-sh --repo uv
-gtr release --yaml latest --owner astral-sh --repo uv
+gtr tag --yaml latest github/astral-sh/uv
+gtr release --yaml get github/astral-sh/uv/0.5.0
 gtr list --installed --yaml
 ```
+
+`tag` and `release` take one `TARGET`, a [release target](#release-targets) or a
+URL, never a selector. `get` needs a tag (`github/OWNER/REPO/TAG`, or a URL such as
+`/releases/tag/TAG` or `/tree/TAG`) and matches it exactly (`v1.2.0` is not
+`1.2.0`); `list` and `latest` take the repository only. `track` takes commit
+URLs, or commit IDs with `--repo PROVIDER/OWNER/REPO`.
+
+> **Breaking change:** `tag`, `release`, and `track` no longer accept `--owner`,
+> `--url`, or (for `tag`/`release`) `--repo`. Write `gtr release get github/OWNER/REPO/TAG`
+> instead of `--owner OWNER --repo REPO TAG`, and `gtr track --repo github/OWNER/REPO SHA`.
 
 `--yaml` also works before the top-level command (`gtr --yaml list`).
 `track --output PATH` writes CSV **and** prints results; an existing CSV is overwritten.
 
+### Output, progress, and verbosity
+
+stdout carries data only: `track`, `tag`, `release`, and `list` results, the
+`--dry-run` report, and every `--yaml` document. Everything else goes to stderr:
+status messages (selected asset, download, install result, created launchers
+and shortcuts, notes), warnings such as the `.deb`/`.rpm` handoff command,
+errors, and interactive questions. Messages appear when each step happens, with
+a level prefix: `[*]` information, `[+]` success, `[-]` warning, `[!]` error.
+So `gtr install --yaml -D ... > result.yaml` stays a valid YAML document even
+when gtr asks which executables get launchers.
+
+When stderr is a terminal, gtr shows a progress bar with size, speed, and
+remaining time while downloading and extracting, and a spinner while it queries
+a provider API, runs pipx, or removes an app directory. Redirected stderr gets the
+messages without progress indicators, one line per message.
+
+`-q/--quiet` shows only warnings, errors, and questions, without progress
+indicators; `-v/--verbose` adds debug detail such as requested URLs and written
+or removed files. Both work before or after the command name
+(`gtr -q install ...` or `gtr install -q ...`) and cannot be combined.
+
 ### Errors and exit codes
 
-`gtr track --url` requires a commit URL such as
+`gtr track URL` requires a commit URL such as
 `https://github.com/OWNER/REPO/commit/SHA`, not the repository homepage.
-Alternatively, pass a commit ID with `gtr track --owner OWNER --repo REPO SHA`.
+Alternatively, pass a commit ID with `gtr track --repo github/OWNER/REPO SHA`.
 
-Command failures print `gtr: error: ...` to stderr without a Python traceback,
-including when `--yaml` is used. Exit codes are `0` for success/help, `1` for
-command failures, `2` for argument-parser errors, and `130` for Ctrl-C.
-Library calls still raise their original exceptions.
+When a provider rejects a request, the error names the provider instance and the
+likely cause: a missing owner, repository, or tag (tags match exactly; private
+repositories also need a token), a rejected token, or an exhausted rate limit,
+with the token key to set (`github.token`, or `NAME.token` for a custom provider).
+
+Command failures print `[!] ...` to stderr without a Python traceback (shown
+with `--verbose`), followed by hints such as the kept download and the retry
+command, including when `--yaml` is used. Exit codes are `0` for success/help,
+`1` for command failures, `2` for argument-parser errors, and `130` for Ctrl-C.
+An interrupted or failed download leaves no partial file behind, so the next
+run downloads it again. Library calls still raise their original exceptions.
 
 ### Downloads and installation
 
@@ -141,7 +180,7 @@ Downloads are saved under `APP_DIR/{provider}/{owner}/{repo}/{tag}/{filename}`, 
 
 #### Release targets
 
-`gtr download` and `gtr install -D` take one argument, `TARGET`: a release target or a GitHub URL.
+`gtr download` and `gtr install -D` take one argument, `TARGET`: a release target or a URL.
 
 ```text
 PROVIDER/OWNER/REPO[/TAG][/SELECTOR]
@@ -156,14 +195,39 @@ gtr download 'github/OWNER/REPO/v1.2.0/*musl*.tar.gz'   # asset-name pattern (qu
 gtr download github/OWNER/REPO/cli/v1.2.0/.zip          # tags may contain '/': tag cli/v1.2.0
 ```
 
-- `PROVIDER` is required: `github`, or the name of a custom provider in the configuration. `gitlab` and `gitea` targets parse but their downloads are not implemented yet. `direct` targets fail with the `gtr install --untrusted --from direct/...` command to use instead.
+- `PROVIDER` is required: `github`, or the name of a custom provider in the configuration (custom providers with `provider: github` are GitHub Enterprise instances and work like `github`; `gitlab` is gitlab.com, and custom providers with `provider: gitlab` are self-managed GitLab instances). `gitea` targets parse but their downloads are not implemented yet. `direct` targets fail with the `gtr install --untrusted --from direct/...` command to use instead.
 - Without `TAG`, the target means the latest release.
+- Projects in nested groups (GitLab subgroups, or `direct` apps grouped by publisher and product line) end their path with a `-` segment, as GitLab URLs do with `/-/`: `gitlab/GROUP/SUBGROUP/REPO/-/TAG/SELECTOR`. The last segment before `-` is the repository and the others form the owner (`GROUP/SUBGROUP`); `TAG` and `SELECTOR` follow `-` with the usual rules, and `gitlab/GROUP/SUBGROUP/REPO/-` alone means the latest release. Without `-`, the third segment is always the repository, so `gitlab/a/b/c/v1` means repository `b` with tag `c/v1`. Nested owners are accepted for `gitlab`, custom GitLab providers, and `direct`; `github` and `gitea` reject them. `-` works everywhere targets do, including `--from`, `tag`, `release`, and `track --repo`, and `github/OWNER/REPO/-/TAG` equals `github/OWNER/REPO/TAG`.
 - `SELECTOR` is the last segment when it starts with `.` (an extension, same as `--ext`) or contains `*`, `?`, or `[` (an asset-name pattern). Everything between the repository and the selector is the tag. Git tag names cannot start a path component with `.` or contain those characters, so this is never ambiguous.
 - Patterns match whole asset names, ignoring case. A pattern ending in a known extension (`*musl*.tar.gz`, `*.deb`) also sets the asset kind. Patterns narrow the assets before platform selection, which still applies: use `--os`/`--arch` to pick another platform. Unlike `--ext`, a pattern never falls back to the source archive. `*` alone selects nothing.
 - Quote patterns, otherwise your shell may expand them (zsh fails with "no matches found").
 - A selector and `--ext` cannot be combined; `--asset-name`, `--os`, and `--arch` can.
 
-GitHub URLs remain accepted by `download` and `install -D`, and by `track`, `tag`, and `release` through `--url` (mutually exclusive with `--owner`, `--repo`, and tag selectors). Supported canonical URL forms include `/commit/SHA`, `/releases/tag/TAG`, `/releases/latest`, `/releases/download/TAG/FILE`, `/archive/refs/tags/TAG.ext`, and `/tree/TAG`. A release asset URL (`/releases/download/TAG/FILE`) downloads exactly that file; an archive URL downloads the source archive. Neither accepts selection options.
+URLs are accepted by `download`, `install -D`, `tag`, `release`, and `track` (commit URLs). A URL resolves to `github` or `gitlab` only on `github.com` or `gitlab.com` (with or without `www.`); a URL on any other host resolves to the custom provider whose `url` matches it (see [Custom providers](#custom-providers)), and otherwise fails with the configuration entry to add. GitHub and GitHub Enterprise URLs accept the canonical forms `/commit/SHA`, `/releases/tag/TAG`, `/releases/latest`, `/releases/download/TAG/FILE`, `/archive/refs/tags/TAG.ext`, and `/tree/TAG`. A release asset URL (`/releases/download/TAG/FILE`) downloads exactly that file; an archive URL downloads the source archive. Neither accepts selection options. GitLab URL forms are listed in [GitLab](#gitlab).
+
+#### GitLab
+
+`gitlab/GROUP/PROJECT[/TAG][/SELECTOR]` targets gitlab.com; projects in subgroups use the nested form (`gitlab/GROUP/SUBGROUP/PROJECT/-/TAG`). GitLab URLs may name nested groups before `/-/`, and gtr accepts these routes after it:
+
+- `releases` and `releases/permalink/latest`: the latest release.
+- `releases/TAG`, `tags/TAG`, and `tree/TAG`: release `TAG`.
+- `releases/TAG/downloads/FILEPATH` and `releases/permalink/latest/downloads/FILEPATH`: exactly that asset.
+- `archive/TAG/FILE`: the source archive.
+- `commit/SHA`: for `gtr track` only.
+
+```sh
+gtr install -D gitlab/gitlab-org/cli                                   # glab, latest release
+gtr download --dry-run https://gitlab.com/gitlab-org/cli/-/releases/v1.135.0
+gtr download 'gitlab/gitlab-org/gitlab-runner/v19.5.5/*x86_64.rpm'
+gtr release --yaml get gitlab/gitlab-org/cli/v1.135.0
+```
+
+- GitLab release assets are release links. gtr names each one after the file it delivers: the last part of its direct asset path, else the file name in its URL, else its label. Patterns, `--asset-name`, and platform selection use that name; the link label (for example `package: RPM x86_64`) is shown by `--dry-run` and in `release --yaml` output.
+- Links with a direct asset path, and source archives, download through the GitLab API, so private projects work with a token. Other links download from their own URL; links on other hosts (S3, project websites) never receive the token.
+- Source archives come in `.zip`, `.tar.gz`, `.tar.bz2`, and `.tar`, are saved under GitLab's name (`PROJECT-TAG.EXT`), and are the fallback for those kinds when a release has no matching asset.
+- "Latest" is the newest stable release (see [Release channels](#release-channels)). GitLab has no pre-release flag, so gtr treats tags with a pre-release suffix as pre-releases (listed as `prerelease`) and releases dated in the future as upcoming (listed as `upcoming`); with `--pre`, gtr uses the release GitLab reports as latest.
+- GitLab reports no asset sizes: progress uses the server's length, and an existing download is reused without a size check.
+- Self-managed GitLab older than 15.4 lacks the latest-release API; use a target with a tag there. Private assets served only through `/-/package_files/ID/download` links need a browser session and cannot be downloaded with a token.
 
 #### Choosing the asset for your machine
 
@@ -183,6 +247,22 @@ Configured preferences (see [Asset preferences](#asset-preferences)) then decide
 
 If several assets still fit, gtr asks you to choose on an interactive terminal and otherwise fails with the candidate list. If none fit, it lists every asset with the reason it was excluded, including formats gtr cannot install yet such as `.tar.xz`, `.tar.zst`, `.deb`, or `.dmg`. When `--ext` or an extension selector is an archive format and the release has no asset of that kind, gtr downloads the repository source archive instead (patterns never do). `--dry-run` prints the detected platform, every asset with its status, and the result without downloading; add `--yaml` for the same report as data.
 
+#### Release channels
+
+Without a tag, `gtr download`, `gtr install -D`, `gtr install --update -D`, and `gtr release latest` use the newest **stable** release. `--pre` includes pre-releases:
+
+```sh
+gtr install -D --pre github/OWNER/REPO          # follow release candidates
+gtr release latest --pre gitlab/GROUP/APP
+gtr download github/OWNER/REPO/v2.0.0-rc1       # a tag always wins, pre-release or not
+```
+
+- On GitHub and GitHub Enterprise, pre-releases and drafts are what GitHub flags as such; `--pre` takes the newest non-draft release.
+- On GitLab, which has no pre-release flag, a tag counts as a pre-release when a version number is followed by `alpha`, `beta`, `rc`, `pre`, `preview`, `dev`, `nightly`, `snapshot`, or `canary` (`v2.0.0-rc1`, `v1.0.0-beta.2`, `1.2.0.dev3`), or by PEP 440 short forms (`1.2.0rc1`, `1.2.0b2`, `1.0a1`); releases dated in the future count too. `--pre` takes the release GitLab reports as latest.
+- `install -D` records the channel (`stable` or `prerelease`) with its selection inputs (see `gtr list --installed --yaml`). `install --update -D` keeps it, so an app installed with `--pre` keeps following pre-releases; `--pre` on an update switches a stable record to `prerelease`. To return to stable, uninstall the app and install it again without `--pre`.
+- `gtr tag latest` is unaffected: tags have no channel.
+- `--dry-run` shows the channel and the release it chose.
+
 #### One-step install
 
 `gtr install -D TARGET` downloads into `APP_DIR/{provider}/{owner}/{repo}/{tag}/{filename}` and then installs that trusted file, with the same behavior and options as `gtr install PATH`:
@@ -198,7 +278,7 @@ gtr install -D https://github.com/OWNER/REPO/releases/tag/v1.2.0   # URLs work t
 gtr install --update -D github/OWNER/REPO                          # upgrade to latest
 ```
 
-`-D` cannot be combined with `--untrusted` or `--from`, and `--tag` is accepted only with `--update` (to pick the installed record to replace): the version comes from the target. Selection options and `--dry-run` require `-D`. Passing a URL, or a release target that is not an existing local path, without `-D` fails with a hint. Commit URLs are rejected. "Latest" means GitHub's latest published release; repositories without releases fail with a message suggesting a target with a tag.
+`-D` cannot be combined with `--untrusted` or `--from`, and `--tag` is accepted only with `--update` (to pick the installed record to replace): the version comes from the target. Selection options and `--dry-run` require `-D`. Passing a URL, or a release target that is not an existing local path, without `-D` fails with a hint. Commit URLs are rejected. "Latest" means the newest stable release, or with `--pre` the newest release including pre-releases (see [Release channels](#release-channels)); repositories without releases fail with a message suggesting a target with a tag, and repositories with only pre-releases suggest `--pre`.
 
 An already downloaded file is reused when its size matches the release asset; a size mismatch fails and names the file. If the install fails after the download, the file is kept and the error shows the `gtr install PATH` command to retry.
 
@@ -232,13 +312,13 @@ Use `gtr install --pipx PATH` for Python application archives or wheels that exp
 
 Successful installs are recorded as YAML metadata in `APP_DIR/installs.yaml`, grouped by `provider/owner/repo` with multiple install records per repo. Records include the provider, the installed tag, absolute source and destination paths (relative `PATH` arguments are resolved, so uninstall works from any directory), extracted executables, created links and shortcuts, process details, notes, the pipx package name when applicable, and the [origin](#install-origin) when known. Failed process installs are not recorded. For pipx installs, GTR records the app name pipx reports (package name plus suffix, as `pipx uninstall` needs it) and the suffix; it raises if the app name cannot be determined, or if pipx reports the app as already installed (pipx then changes nothing). Uninstall runs `pipx uninstall` first and stops with nothing removed if it fails, unless pipx no longer has the app.
 
-Use `gtr uninstall NAME` to remove an installed record from metadata and clean up recorded artifacts. `NAME` can be `provider/owner/repo`, or `owner/repo` or a repo name when it identifies a single installed repository; otherwise gtr lists the matching `provider/owner/repo` names. If multiple records match, use `--tag TAG` or `--id ID`; when stdin is interactive, GTR prompts for a record, otherwise it fails with choices. By default uninstall removes recorded links and shortcuts that still point into the app's directory (a launcher replaced by another tool is kept and reported in a note), runs `pipx uninstall` first when a pipx app name is recorded (a failure stops the uninstall with nothing removed), and removes the whole `APP_DIR/{provider}/{owner}/{repo}/{tag}` directory. Use `--keep-source` to keep destination files while still removing links/shortcuts and pipx installs. Windows installer-like records do not attempt system uninstall yet and report a manual uninstall note.
+Use `gtr uninstall NAME` to remove an installed record from metadata and clean up recorded artifacts. `NAME` can be `provider/owner/repo`, or any trailing part of it made of whole segments (`owner/repo`, `subgroup/repo` for nested owners, or the repo name) when it identifies a single installed repository; otherwise gtr lists the matching `provider/owner/repo` names. If multiple records match, use `--tag TAG` or `--id ID`; when stdin is interactive, GTR prompts for a record, otherwise it fails with choices. By default uninstall removes recorded links and shortcuts that still point into the app's directory (a launcher replaced by another tool is kept and reported in a note), runs `pipx uninstall` first when a pipx app name is recorded (a failure stops the uninstall with nothing removed), and removes the whole `APP_DIR/{provider}/{owner}/{repo}/{tag}` directory. Use `--keep-source` to keep destination files while still removing links/shortcuts and pipx installs. Windows installer-like records do not attempt system uninstall yet and report a manual uninstall note.
 
 Use `gtr install --update PATH` or `gtr.update(PATH)` to update from an explicit new source. Trusted update sources must follow `APP_DIR/{provider}/{owner}/{repo}/{new-tag}/{filename}`; for local files outside `APP_DIR`, use `--untrusted --from PROVIDER/OWNER/REPO/NEW_TAG`. In update mode, `--tag` selects the old installed record, `--id` disambiguates records, and GTR prompts on interactive ambiguity. Updates fail if the target tag is already installed, or if a reused launcher name is now taken by a file gtr does not own (checked before anything is removed), uninstall the old record before installing the new source, infer old links best-effort unless new `--link` flags are provided, and reuse the old pipx suffix. `--keep-source` keeps both old destination files and the new source. This milestone supports archives, AppImage, standalone `.exe`, and pipx updates; wheels without pipx, app bundles, and installer-like Windows records are deferred.
 
 Use `gtr list` or `gtr.list_apps()` to inspect downloaded and installed apps under `APP_DIR`. The default view scans `APP_DIR/{provider}/{owner}/{repo}/{tag}` for known providers (other directories in `APP_DIR`, such as software gtr did not download, are ignored) and overlays install metadata; each tag directory is one downloaded item with top-level content counts, and each installed metadata record is shown as a separate starred row. Use `gtr list --installed` to show metadata-installed records only, including records whose destination is missing. Human output uses Rich panels grouped by provider, owner, and repo; add `--yaml` for the same grouped structure as data (a `providers` list, each with `name` and `owners`).
 
-Use `gtr install --untrusted --from PROVIDER/OWNER/REPO/TAG PATH` to install a local file outside the downloaded layout. `--from` is a release target with a tag and no selector; it determines the destination `APP_DIR/{provider}/{owner}/{repo}/{tag}`, and slash-containing tags replace `/` with `-` only for the directory name.
+Use `gtr install --untrusted --from PROVIDER/OWNER/REPO/TAG PATH` to install a local file outside the downloaded layout. `--from` is a release target with a tag and no selector; it determines the destination `APP_DIR/{provider}/{owner}/{repo}/{tag}`, and slash-containing tags replace `/` with `-` only for the directory name. Nested owners are stored in one directory with `~` between their groups, so `--from direct/acme/tools/cli/-/1.0` installs into `APP_DIR/direct/acme~tools/cli/1.0`; records, `gtr list`, and messages show the owner as `acme/tools`, and `gtr install APP_DIR/direct/acme~tools/cli/1.0/FILE` reads it back. Owners cannot contain `~`.
 
 #### Apps without a forge
 
@@ -257,7 +337,7 @@ gtr uninstall tool
 
 Every install record has an optional `origin` saying where the file came from. Pass `--origin TEXT` (a URL, or a short description such as `sourceforge` or `USB stick from vendor`) to any local install, including `--untrusted`, `--update`, and `--confirm`. `install -D` records the downloaded asset or source archive URL itself and rejects `--origin`; for `.deb`/`.rpm` handoffs, the printed `--confirm` command carries that URL as `--origin`. Updates record only the origin of the new version; the old one is never carried over. `gtr list --installed` shows `from=HOST` for URL origins and the text otherwise; `--yaml` shows the full value. The origin is informational: gtr never fetches it. Records written before this field existed show no origin.
 
-Link creation creates command launchers (symlinks, or `NAME.cmd` wrappers on Windows) in the launcher directory and user-menu shortcuts for the current platform. The launcher directory is `BIN_DIR` from the configuration when set, else `$XDG_BIN_HOME`, else `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), the same directory pipx and uv use. Use repeatable `--link NAME:PATH` to create exact links and skip auto-detection. If no link option is provided, executable candidates are auto-detected and selected interactively when stdin is a TTY; use `--no-links` to skip link creation entirely.
+Link creation creates command launchers (symlinks, or `NAME.cmd` wrappers on Windows) in the launcher directory and user-menu shortcuts for the current platform. The launcher directory is `BIN_DIR` from the configuration when set, else `$XDG_BIN_HOME`, else `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), the same directory pipx and uv use. Use repeatable `--link NAME:PATH` to create exact links and skip auto-detection. If no link option is provided and stdin is a TTY, gtr lists the detected executables, asks which ones get launchers, and then asks each launcher name, proposing the repository name (or `REPO-STEM` when several are selected); Enter accepts the proposal, and an invalid, repeated, or taken name is asked again. Each launcher gets a user-menu shortcut of the same name, and the install output lists both. Non-interactive installs create no links; use `--no-links` to skip link creation entirely. Updates reuse the old launcher names without asking.
 
 Because the launcher directory is shared, gtr never overwrites a file there. All launcher and shortcut names are checked before any is created; if one is taken (including by a broken link), the install fails naming the file, creates no launchers, keeps the source, and removes the files it extracted, so you can retry with another `--link NAME:PATH` or `--no-links`.
 
@@ -265,7 +345,7 @@ Use `gtr ensurepath` or `gtr.ensure_path()` to ensure the launcher directory is 
 
 ### Installation safety
 
-`gtr install` accepts local paths; with `-D` it downloads a release target or GitHub URL into `APP_DIR` first.
+`gtr install` accepts local paths; with `-D` it downloads a release target or URL into `APP_DIR` first.
 Check what `-D` would pick with `--dry-run`, especially on Windows, where installer-like assets execute.
 `--untrusted` permits sources outside the downloaded layout; it is not a sandbox.
 Only install assets you trust: Windows installer-like assets execute programs.
@@ -287,7 +367,8 @@ Configuration is managed by Confease in the platform's standard locations:
 
 Precedence is user file > system files > built-in defaults.
 `gtr config --yaml` prints the resolved user path. `token` may be null;
-unauthenticated GitHub requests are still attempted when possible.
+unauthenticated requests are still attempted when possible. Set a token to raise
+rate limits and to reach private repositories.
 
 Use `gtr config` to open the user file in Confease's embedded terminal editor,
 including malformed files that need repair. An interactive terminal is required.
@@ -337,20 +418,58 @@ assets:
 
 Values are case-insensitive. Unknown OS sections or keys (for example a misspelled `prefered_extensions`) are rejected with an error naming the key. `--dry-run` reports which preference decided the selection.
 
+### Custom providers
+
 Custom providers are arbitrary top-level entries with `url` and `provider` keys.
-None is defined by default; add one to recognize URLs from a self-hosted instance:
+None is defined by default; add one for each self-hosted instance, such as a GitHub
+Enterprise server:
 
 ```yaml
-my-forge:
-  url: https://git.example.com
-  provider: gitea
+corp:
+  url: https://ghe.example.com
+  provider: github          # github, gitlab, or gitea
+  api_url: null             # optional; default url + /api/v3 (github), /api/v4 (gitlab), /api/v1 (gitea)
+  token: null               # this instance's token
 ```
 
-The entry name (`my-forge`) is the provider name: it starts release targets
-(`my-forge/OWNER/REPO/TAG`) and names the `APP_DIR/my-forge/...` directory and install
-records, so it must be a valid directory name. `--untrusted --from` accepts
-custom providers; downloads from them (including GitHub Enterprise with `provider: github`)
-are not implemented yet.
+The entry name (`corp`) is the provider name: it starts release targets
+(`corp/OWNER/REPO/TAG`) and names the `APP_DIR/corp/...` directory and install
+records, so it must be a valid directory name without `.` (YAML keys with dots nest).
+`provider` must be `github`, `gitlab`, or `gitea`; other values fail naming the entry.
+`url` may include a path for instances served under a sub-path
+(`https://example.com/forge`); URLs under it resolve to this provider, the longest
+matching path winning. Scheme, host, and port must match.
+
+Custom providers with `provider: github` are GitHub Enterprise instances, and custom
+providers with `provider: gitlab` are self-managed GitLab instances (API at
+`url/api/v4`): downloads, `install -D`, updates, `tag`, `release`, and `track` work like
+on github.com and gitlab.com. Gitea providers parse targets and URLs, but their
+operations are not implemented yet. `--untrusted --from` accepts every custom provider.
+
+```yaml
+gnome:
+  url: https://gitlab.gnome.org
+  provider: gitlab
+  token: null
+```
+
+A URL on a host without a provider fails with an entry to add, for example
+`gtr download https://gitlab.gnome.org/GNOME/gtk` suggests
+`gnome: {url: https://gitlab.gnome.org, provider: gitlab}`.
+
+### Tokens
+
+Each provider instance has its own token: `github.token` for github.com,
+`gitlab.token` for gitlab.com, `gitea.token` for gitea.com, and `NAME.token` for a
+custom provider `NAME`. gtr sends a token only to its own instance's web and API
+hosts (for github.com, `github.com` and `api.github.com`; for gitlab.com, `gitlab.com`), never to other hosts or to
+the download hosts that release files redirect to.
+
+Release assets and source archives download through the provider API, so with a
+token that grants access, private repositories download like public ones. Downloaded
+file names and install records still use the browser URLs (`.../releases/download/...`,
+`.../archive/refs/tags/TAG.zip`). Each download costs one API request, which counts
+against the rate limit (60 requests per hour without a token on github.com).
 
 ## Documentation
 

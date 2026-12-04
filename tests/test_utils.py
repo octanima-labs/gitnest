@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from contextlib import contextmanager
 import os
 import shlex
 import sys
@@ -218,6 +219,30 @@ def test_install_zip_accepts_download_info_and_can_keep_source(monkeypatch, tmp_
     assert (destination / "bin" / "run").read_bytes() == b"run"
 
 
+@pytest.mark.parametrize("filename", ["tool.tar.gz", "tool.zip"])
+def test_archive_extraction_reports_progress(monkeypatch, tmp_path, filename) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, filename)
+    files = {"tool/bin/run": b"r" * (utils.EXTRACT_CHUNK_SIZE + 5), "tool/README.md": b"docs"}
+    (_tar_archive if filename.endswith(".tar.gz") else _zip_archive)(archive_path, files)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    recorded: list[tuple[str, int, int]] = []
+
+    @contextmanager
+    def progress(description, total):
+        received = [0]
+        yield lambda count: received.__setitem__(0, received[0] + count)
+        recorded.append((description, total, received[0]))
+
+    monkeypatch.setattr(utils.ui, "progress_bytes", progress)
+
+    install(archive_path)
+
+    size = utils.EXTRACT_CHUNK_SIZE + 9
+    assert recorded == [(f"Extracting {filename}", size, size)]
+    assert (archive_path.parent / "bin" / "run").stat().st_size == utils.EXTRACT_CHUNK_SIZE + 5
+
+
 def test_install_records_metadata_for_successful_installs(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     home = tmp_path / "home"
@@ -296,6 +321,18 @@ def test_list_apps_collapses_tag_directory_to_one_download_item(monkeypatch, tmp
     assert tag.items[0].installed is False
     assert tag.items[0].content_counts == {"archive": 1, "directory": 1}
     assert len(tag.items) == 1
+
+
+def test_list_apps_ignores_interrupted_downloads(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    archive_path.write_bytes(b"archive")
+    archive_path.with_name("other.tar.gz.part").write_bytes(b"half")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    tag = list_apps().providers[0].owners[0].repos[0].tags[0]
+
+    assert tag.items[0].content_counts == {"archive": 1}
 
 
 def test_list_apps_overlays_installed_records(monkeypatch, tmp_path) -> None:
@@ -677,6 +714,8 @@ def test_update_trusted_archive_replaces_old_record_and_infers_links(monkeypatch
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(utils.sys, "platform", "linux")
+    # Interactive, but reused launcher names ask nothing: an empty stdin would raise EOFError.
+    monkeypatch.setattr("sys.stdin", _TTY(""))
 
     result = update(new_archive)
 
@@ -928,13 +967,79 @@ def test_install_zip_prompts_for_detected_executables(monkeypatch, tmp_path) -> 
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(utils.sys, "platform", "linux")
-    monkeypatch.setattr("sys.stdin", _TTY("2\n"))
+    monkeypatch.setattr("sys.stdin", _TTY("2\n\n"))
 
     result = install(archive_path)
 
     executable = app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "myapp"
     assert result.executable_paths == (executable,)
     assert result.link_paths == (tmp_path / "bin" / "swift-protobuf",)
+
+
+def _two_tool_zip(monkeypatch, tmp_path, answers: str) -> tuple[Path, Path]:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(archive_path, {"tool/bin/rg": b"#!/bin/sh\nexit 0\n", "tool/bin/rgx": b"#!/bin/sh\nexit 0\n"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    monkeypatch.setattr("sys.stdin", _TTY(answers))
+    return archive_path, archive_path.parent / "bin"
+
+
+def test_launcher_name_question_accepts_proposal(monkeypatch, tmp_path, capsys) -> None:
+    archive_path, _bin_path = _two_tool_zip(monkeypatch, tmp_path, "1\n\n")
+
+    result = install(archive_path)
+
+    assert result.link_paths == (tmp_path / "bin" / "swift-protobuf",)
+    assert "Launcher name for bin/rg [swift-protobuf]:" in capsys.readouterr().err
+
+
+def test_launcher_name_question_uses_typed_name_for_launcher_and_shortcut(monkeypatch, tmp_path) -> None:
+    archive_path, bin_path = _two_tool_zip(monkeypatch, tmp_path, "1\nrg\n")
+
+    result = install(archive_path)
+
+    assert result.link_paths == (tmp_path / "bin" / "rg",)
+    assert result.shortcut_paths == (_desktop_path(tmp_path, "rg"),)
+    assert os.readlink(tmp_path / "bin" / "rg") == str(bin_path / "rg")
+
+
+def test_launcher_name_question_proposes_names_per_executable(monkeypatch, tmp_path, capsys) -> None:
+    archive_path, _bin_path = _two_tool_zip(monkeypatch, tmp_path, "1 2\n\n\n")
+
+    result = install(archive_path)
+
+    err = capsys.readouterr().err
+    assert "[swift-protobuf-rg]" in err
+    assert "[swift-protobuf-rgx]" in err
+    assert result.link_paths == (tmp_path / "bin" / "swift-protobuf-rg", tmp_path / "bin" / "swift-protobuf-rgx")
+
+
+def test_launcher_name_question_asks_again_for_unusable_names(monkeypatch, tmp_path, capsys) -> None:
+    archive_path, _bin_path = _two_tool_zip(monkeypatch, tmp_path, "1 2\na/b\ntaken\nrg\nrg\nrgx\n")
+    taken = tmp_path / "bin" / "taken"
+    taken.parent.mkdir(parents=True)
+    taken.write_text("another tool")
+
+    result = install(archive_path)
+
+    err = " ".join(capsys.readouterr().err.split())
+    assert "'a/b' is not a valid launcher name" in err
+    assert f"Launcher name taken is taken: {taken} already exists." in err
+    assert "Launcher name rg is already chosen for another executable." in err
+    assert result.link_paths == (tmp_path / "bin" / "rg", tmp_path / "bin" / "rgx")
+    assert taken.read_text() == "another tool"
+
+
+def test_explicit_links_ask_no_question(monkeypatch, tmp_path, capsys) -> None:
+    archive_path, _bin_path = _two_tool_zip(monkeypatch, tmp_path, "")
+
+    result = install(archive_path, links=(("tool", "bin/rg"),))
+
+    assert result.link_paths == (tmp_path / "bin" / "tool",)
+    assert "Launcher name" not in capsys.readouterr().err
 
 
 def test_install_zip_skips_shortcut_when_noninteractive(monkeypatch, tmp_path) -> None:
@@ -1752,6 +1857,31 @@ def test_install_pipx_wheel_passes_suffix_and_records_app_name(monkeypatch, tmp_
     assert not path.exists()
 
 
+def test_install_pipx_runs_inside_a_spinner(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool-1.0.0-py3-none-any.whl")
+    path.write_bytes(b"wheel")
+    events: list[str] = []
+
+    @contextmanager
+    def spinner(description):
+        events.append(f"start {description}")
+        yield
+        events.append("stop")
+
+    def popen(command: list[str], **kwargs: object) -> _OutputProcess:
+        events.append("pipx")
+        return _OutputProcess(pid=1, exit_code=0, stdout="installed package tool 1.0.0\n")
+
+    monkeypatch.setattr(utils.ui, "spinner", spinner)
+    monkeypatch.setattr(utils.subprocess, "Popen", popen)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    install(path, pipx=True)
+
+    assert events == [f"start Running pipx install {path.name}", "pipx", "stop"]
+
+
 def test_install_pipx_archive_keep_source_extracts_and_installs_directory(
     monkeypatch,
     tmp_path,
@@ -1850,7 +1980,7 @@ def test_archive_extraction_keeps_executable_bits(monkeypatch, tmp_path, kind) -
     (_tar_archive if kind == "tar" else _zip_archive)(archive_path, files, modes)
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
     monkeypatch.setattr(utils.sys, "platform", "linux")
-    monkeypatch.setattr("sys.stdin", _TTY("1\n"))
+    monkeypatch.setattr("sys.stdin", _TTY("1\n\n"))
 
     result = install(archive_path)
 
@@ -1951,6 +2081,7 @@ def _release_json(tag: str, assets: dict[str, bytes]) -> dict[str, object]:
                 "name": name,
                 "size": len(content),
                 "browser_download_url": f"https://example.test/{tag}/{name}",
+                "url": f"{GITHUB_API}/releases/assets/{tag}/{name}",
                 "content_type": "application/octet-stream",
                 "created_at": None,
                 "updated_at": None,
@@ -1963,7 +2094,7 @@ def _release_json(tag: str, assets: dict[str, bytes]) -> dict[str, object]:
 def _serve_release(endpoint: str, tag: str, assets: dict[str, bytes]) -> None:
     responses.get(f"{GITHUB_API}/{endpoint}", json=_release_json(tag, assets), status=200)
     for name, content in assets.items():
-        responses.get(f"https://example.test/{tag}/{name}", body=content, status=200)
+        responses.get(f"{GITHUB_API}/releases/assets/{tag}/{name}", body=content, status=200)
 
 
 def _url_env(monkeypatch, app_dir: Path) -> None:
@@ -1974,7 +2105,7 @@ def _url_env(monkeypatch, app_dir: Path) -> None:
 
 
 def _download_calls() -> list[str]:
-    return [call.request.url for call in responses.calls if call.request.url.startswith("https://example.test/")]
+    return [call.request.url for call in responses.calls if call.request.url.startswith(f"{GITHUB_API}/releases/assets/")]
 
 
 def _records(app_dir: Path) -> list[dict]:
@@ -2013,6 +2144,7 @@ def test_install_from_url_installs_latest_platform_asset(monkeypatch, tmp_path) 
         "filters": [],
         "pattern": None,
         "source_url": "https://github.com/apple/swift-protobuf",
+        "channel": "stable",
     }
     assert record["origin"] == "https://example.test/v1.0.0/tool-x86_64-unknown-linux-gnu.tar.gz"
     [item] = list_apps(installed=True).providers[0].owners[0].repos[0].tags[0].items
@@ -2158,7 +2290,7 @@ def test_install_from_url_update_selects_old_record_by_tag(monkeypatch, tmp_path
         ("github/apple/swift-protobuf/.zip", {"ext": ".tar.gz"}, "selector already sets the asset kind"),
         ("github/apple/swift-protobuf/*musl*", {"ext": ".tar.gz"}, "selector already sets the asset kind"),
         ("github/apple/swift-protobuf", {"tag": "v1"}, "only be used with update=True"),
-        ("gitlab/apple/swift-protobuf", {}, "not implemented for provider: gitlab"),
+        ("gitea/apple/swift-protobuf", {}, "not implemented for provider: gitea"),
     ],
 )
 def test_install_from_target_rejects_invalid_requests(monkeypatch, tmp_path, target, kwargs, message) -> None:
@@ -2877,3 +3009,161 @@ def test_ensure_path_uses_configured_bin_dir(monkeypatch, tmp_path) -> None:
     assert result.already_configured is True
     assert target.is_dir()
     assert result.notes == (f"Launcher directory {target} is already on PATH.",)
+
+
+# --- nested owners --------------------------------------------------------------
+
+
+def test_nested_direct_owner_install_list_update_and_uninstall(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    archive = tmp_path / "cli.zip"
+    _zip_archive(archive, {"cli/bin/cli": b"run"})
+    context = {"untrusted": True, "provider": "direct", "owner": "acme/tools", "repo": "cli"}
+
+    installed = install(archive, tag="1.0", no_links=True, **context)
+
+    destination = app_dir.joinpath("direct", "acme~tools", "cli", "1.0")
+    assert installed.destination == destination
+    assert destination.joinpath("bin", "cli").exists()
+    repos = yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"]
+    assert list(repos) == ["direct/acme/tools/cli"]
+    assert (repos["direct/acme/tools/cli"]["owner"], repos["direct/acme/tools/cli"]["repo"]) == ("acme/tools", "cli")
+
+    for installed_only in (False, True):
+        [provider] = list_apps(installed=installed_only).providers
+        [owner] = provider.owners
+        assert (provider.name, owner.name, owner.repos[0].name) == ("direct", "acme/tools", "cli")
+        assert len(owner.repos[0].tags) == 1
+
+    second = tmp_path / "cli-2.zip"
+    _zip_archive(second, {"cli/bin/cli": b"run-2"})
+    updated = update(second, new_tag="2.0", no_links=True, **context)
+
+    assert (updated.owner, updated.old_tag, updated.new_tag) == ("acme/tools", "1.0", "2.0")
+    assert app_dir.joinpath("direct", "acme~tools", "cli", "2.0", "bin", "cli").exists()
+    assert uninstall("tools/cli").metadata_removed is True
+    assert yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"] == {}
+
+
+@pytest.mark.parametrize("name", ["cli", "tools/cli", "acme/tools/cli", "direct/acme/tools/cli"])
+def test_nested_apps_are_named_by_trailing_segments(monkeypatch, tmp_path, name: str) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    path = tmp_path / "cli.AppImage"
+    path.write_bytes(b"app")
+    install(path, untrusted=True, provider="direct", owner="acme/tools", repo="cli", tag="1.0", no_links=True)
+
+    assert uninstall(name).metadata_removed is True
+
+
+@pytest.mark.parametrize("name", ["ols/cli", "acme/cli", "x/acme/tools/cli"])
+def test_partial_segments_do_not_name_nested_apps(monkeypatch, tmp_path, name: str) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    path = tmp_path / "cli.AppImage"
+    path.write_bytes(b"app")
+    install(path, untrusted=True, provider="direct", owner="acme/tools", repo="cli", tag="1.0", no_links=True)
+
+    with pytest.raises(ValueError, match="No installed repo matches"):
+        uninstall(name)
+
+
+def test_trusted_install_from_nested_owner_directory(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive = app_dir.joinpath("direct", "acme~tools", "cli", "1.0", "cli.zip")
+    archive.parent.mkdir(parents=True)
+    _zip_archive(archive, {"cli/bin/cli": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(archive, no_links=True)
+
+    assert result.destination == archive.parent
+    record = yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"]["direct/acme/tools/cli"]["installs"][0]
+    assert (record["owner"], record["repo"], record["tag"]) == ("acme/tools", "cli", "1.0")
+
+
+def test_untrusted_install_rejects_nested_owner_on_github(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(utils, "CONF", _Conf(tmp_path / "apps"))
+    path = tmp_path / "tool.AppImage"
+    path.write_bytes(b"app")
+
+    with pytest.raises(ValueError, match="github does not support nested groups"):
+        install(path, untrusted=True, provider="github", owner="a/b", repo="c", tag="v1", no_links=True)
+    assert path.exists()
+
+
+def test_nested_package_handoff_uses_the_nested_form(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(utils, "CONF", _Conf(tmp_path / "apps"))
+    monkeypatch.setattr(syspkg, "detect_linux_family", lambda: "debian")
+    package = tmp_path / "cli_1.0_amd64.deb"
+    package.write_bytes(b"deb")
+
+    with pytest.raises(ValueError) as excinfo:
+        install(package, untrusted=True, provider="direct", owner="acme/tools", repo="cli", tag="1.0")
+
+    assert "--untrusted --from direct/acme/tools/cli/-/1.0" in str(excinfo.value)
+
+
+# --- release channels -----------------------------------------------------------
+
+
+def _serve_prerelease_list(tmp_path: Path, tag: str) -> None:
+    """Serve ``/releases`` with a draft and the pre-release ``tag`` (newest first)."""
+    assets = _platform_assets(tmp_path)
+    draft = _release_json("v9.9.9", {}) | {"draft": True}
+    pre = _release_json(tag, assets) | {"prerelease": True}
+    responses.get(f"{GITHUB_API}/releases", json=[draft, pre], status=200)
+    for name, content in assets.items():
+        responses.get(f"{GITHUB_API}/releases/assets/{tag}/{name}", body=content, status=200)
+
+
+@responses.activate
+def test_install_from_url_records_the_channel(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _serve_prerelease_list(tmp_path, "v2.0.0-rc1")
+
+    result = install_from_url("github/apple/swift-protobuf", prerelease=True, no_links=True)
+
+    assert result.download.tag_name == "v2.0.0-rc1"
+    [record] = _records(app_dir)
+    assert record["selection"]["channel"] == "prerelease"
+
+
+@pytest.mark.parametrize(("channel", "prerelease", "expected"), [
+    ("prerelease", False, "v2.0.0-rc1"),
+    ("stable", False, "v1.1.0"),
+    (None, False, "v1.1.0"),
+    ("stable", True, "v2.0.0-rc1"),
+])
+@responses.activate
+def test_update_keeps_or_switches_the_channel(monkeypatch, tmp_path, channel, prerelease, expected) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _write_install_record(app_dir, tag="v1.0.0", source_name=TARBALL)
+    selection = {"os": "linux", "arch": "x86_64", "libc": "gnu", "ext": None, "filters": [], "source_url": "u"}
+    if channel is not None:
+        selection["channel"] = channel
+    _set_record_selection(app_dir, selection)
+    _serve_release("releases/latest", "v1.1.0", _platform_assets(tmp_path))
+    _serve_prerelease_list(tmp_path, "v2.0.0-rc1")
+
+    result = install_from_url("github/apple/swift-protobuf", update=True, prerelease=prerelease, no_links=True)
+
+    assert result.update is not None and result.update.new_tag == expected
+    [record] = _records(app_dir)
+    assert record["selection"]["channel"] == ("prerelease" if expected == "v2.0.0-rc1" else "stable")
+
+
+@responses.activate
+def test_dry_run_update_reports_the_recorded_channel(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _write_install_record(app_dir, tag="v1.0.0", source_name=TARBALL)
+    _set_record_selection(app_dir, {"os": "linux", "arch": "x86_64", "libc": "gnu", "channel": "prerelease"})
+    _serve_prerelease_list(tmp_path, "v2.0.0-rc1")
+
+    report = resolve_install_url("github/apple/swift-protobuf", update=True).report()
+
+    assert (report["release"], report["channel"]) == ("v2.0.0-rc1", "prerelease")

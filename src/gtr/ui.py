@@ -1,0 +1,202 @@
+"""Terminal output of the gtr CLI.
+
+Data goes to stdout through :func:`out`. Status messages, progress indicators, and questions go to
+stderr through :data:`CONSOLE`, which the log handler and the progress displays share so that
+records render above a live progress bar instead of breaking it.
+
+Library modules log through ``logging.getLogger(__name__)`` and call :func:`progress_bytes`,
+:func:`spinner`, :func:`choose`, and :func:`ask` freely: until :func:`configure` runs (the CLI calls
+it once per command), indicators do nothing and questions use a plain console prompt.
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from typing import Any, ClassVar
+
+import tuning
+from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    DownloadColumn,
+    Progress,
+    TextColumn,
+    TimeRemainingColumn,
+    TransferSpeedColumn,
+)
+from rich.table import Column
+from rich.text import Text
+
+SUCCESS = 25
+"""Level number of success messages; ``tuning`` renders it as ``SUCCESS``."""
+
+QUIET = -1
+NORMAL = 0
+VERBOSE = 1
+
+CLI_LOGGER = "gtr.cli"
+CONSOLE = Console(stderr=True)
+"""The single stderr console shared by log records, progress displays, and questions."""
+
+_NO_WRAP_WIDTH = 4000
+_DESCRIPTION_WIDTH = 32
+_LEVELS = {QUIET: logging.WARNING, NORMAL: logging.INFO, VERBOSE: logging.DEBUG}
+
+
+class _State:
+    configured = False
+    indicators = False
+    active: ClassVar[list[Any]] = []
+
+
+class _Handler(tuning.TunedHandler):
+    """``TunedHandler`` that does not pad each record to the console width."""
+
+    def render(self, **kwargs: Any) -> Any:
+        output = super().render(**kwargs)
+        output.expand = False
+        return output
+
+
+def configure(verbosity: int = NORMAL) -> None:
+    """Send gtr log records to :data:`CONSOLE` and enable progress indicators.
+
+    ``verbosity`` is :data:`QUIET` (warnings and errors, no indicators), :data:`NORMAL`
+    (information and success too), or :data:`VERBOSE` (debug detail too). Indicators appear only
+    when stderr is a terminal. When it is not, lines are never wrapped, so redirected messages stay
+    one record per line. Records of other libraries are shown from warning level up.
+    """
+    if verbosity not in _LEVELS:
+        raise ValueError(f"Unknown verbosity: {verbosity}")
+    terminal = CONSOLE.is_terminal
+    if not terminal:
+        CONSOLE.width = _NO_WRAP_WIDTH
+    handler = _Handler(console=CONSOLE, markup=False, show_time=False, show_path=False)
+    tuning.basicConfig(handlers=[handler], level=logging.WARNING, force=True)
+    logging.getLogger("gtr").setLevel(_LEVELS[verbosity])
+    _State.configured = True
+    _State.indicators = terminal and verbosity != QUIET
+
+
+def cli_logger() -> Any:
+    """Return the logger for the CLI's own messages; it styles questions through ``prompt()``."""
+    return tuning.getLogger(CLI_LOGGER)
+
+
+def indicators_enabled() -> bool:
+    """Return whether progress bars and spinners are shown."""
+    return _State.indicators
+
+
+@contextmanager
+def _live(display: Any) -> Iterator[None]:
+    _State.active.append(display)
+    try:
+        with display:
+            yield
+    finally:
+        _State.active.remove(display)
+
+
+@contextmanager
+def progress_bytes(description: str, total: int | None) -> Iterator[Callable[[int], None]]:
+    """Show a byte progress bar while the block runs and yield its ``advance(count)`` callable.
+
+    ``total`` may be ``None`` when the size is unknown. The bar disappears when the block ends.
+    Without indicators (or inside another indicator) the yielded callable does nothing.
+    """
+    if not _State.indicators or _State.active:
+        yield _ignore
+        return
+    progress = Progress(
+        TextColumn(
+            "{task.description}",
+            markup=False,
+            table_column=Column(max_width=_DESCRIPTION_WIDTH, no_wrap=True, overflow="ellipsis"),
+        ),
+        BarColumn(),
+        DownloadColumn(),
+        TransferSpeedColumn(),
+        TimeRemainingColumn(),
+        console=CONSOLE,
+        transient=True,
+    )
+    task = progress.add_task(description, total=total)
+    with _live(progress):
+        yield lambda count: progress.advance(task, count)
+
+
+@contextmanager
+def spinner(description: str) -> Iterator[None]:
+    """Show a spinner naming the operation while the block runs."""
+    if not _State.indicators or _State.active:
+        yield
+        return
+    with _live(CONSOLE.status(Text(description))):
+        yield
+
+
+def _ignore(_count: int) -> None:
+    return None
+
+
+def ask(
+    message: str,
+    default: str | None = None,
+    *,
+    validate: Callable[[str], str | None] | None = None,
+) -> str:
+    """Ask ``message`` on stderr and return the stripped answer, or ``default`` for an empty one.
+
+    ``validate`` returns why an answer is unusable, or ``None``; unusable answers are rejected
+    with that reason and the question is asked again. Any active progress display pauses while
+    waiting. Answers are read through ``input()``, so ``EOFError`` ends a closed input.
+    """
+    prompt = f"{message} [{default}]:" if default is not None else f"{message}:"
+    display = _State.active[-1] if _State.active else None
+    if display is not None:
+        display.stop()
+    try:
+        while True:
+            answer = _read(prompt).strip()
+            if not answer and default is not None:
+                answer = default
+            problem = validate(answer) if validate is not None else None
+            if problem is None:
+                return answer
+            _reject(problem)
+    finally:
+        if display is not None:
+            display.start()
+
+
+def _read(prompt: str) -> str:
+    if _State.configured:
+        return str(cli_logger().prompt(prompt, markup=False))
+    return CONSOLE.input(Text(f"{prompt} "))
+
+
+def _reject(problem: str) -> None:
+    if _State.configured:
+        cli_logger().warning(problem)
+    else:
+        CONSOLE.print(Text(problem, style="yellow"))
+
+
+def choose(title: str, options: Sequence[str], *, question: str = "Selection") -> str:
+    """Show ``title`` and the numbered ``options`` on stderr and return the raw answer.
+
+    The list is shown at every verbosity, since the user must see it to answer.
+    """
+    CONSOLE.print(Text(title))
+    for index, option in enumerate(options, start=1):
+        CONSOLE.print(Text(f"{index}. {option}"))
+    return ask(question)
+
+
+def out(text: str = "") -> None:
+    """Write ``text`` and a newline to stdout, the stream that carries command data."""
+    sys.stdout.write(f"{text}\n")
