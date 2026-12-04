@@ -2081,6 +2081,7 @@ def _release_json(tag: str, assets: dict[str, bytes]) -> dict[str, object]:
                 "name": name,
                 "size": len(content),
                 "browser_download_url": f"https://example.test/{tag}/{name}",
+                "url": f"{GITHUB_API}/releases/assets/{tag}/{name}",
                 "content_type": "application/octet-stream",
                 "created_at": None,
                 "updated_at": None,
@@ -2093,7 +2094,7 @@ def _release_json(tag: str, assets: dict[str, bytes]) -> dict[str, object]:
 def _serve_release(endpoint: str, tag: str, assets: dict[str, bytes]) -> None:
     responses.get(f"{GITHUB_API}/{endpoint}", json=_release_json(tag, assets), status=200)
     for name, content in assets.items():
-        responses.get(f"https://example.test/{tag}/{name}", body=content, status=200)
+        responses.get(f"{GITHUB_API}/releases/assets/{tag}/{name}", body=content, status=200)
 
 
 def _url_env(monkeypatch, app_dir: Path) -> None:
@@ -2104,7 +2105,7 @@ def _url_env(monkeypatch, app_dir: Path) -> None:
 
 
 def _download_calls() -> list[str]:
-    return [call.request.url for call in responses.calls if call.request.url.startswith("https://example.test/")]
+    return [call.request.url for call in responses.calls if call.request.url.startswith(f"{GITHUB_API}/releases/assets/")]
 
 
 def _records(app_dir: Path) -> list[dict]:

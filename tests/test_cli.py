@@ -5,6 +5,7 @@ import subprocess
 import zipfile
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -25,10 +26,14 @@ ERROR = "[!]"
 
 
 class _Conf:
-    _entries: tuple[object, ...] = ()
+    """Configuration stand-in; ``entries`` adds keys such as custom provider ``corp.url``."""
+
+    def __init__(self, entries: dict[str, object] | None = None) -> None:
+        self._values: dict[str, object] = {"APP_DIR": "~/Apps", **(entries or {})}
+        self._entries = tuple(SimpleNamespace(key=key) for key in self._values)
 
     def get(self, key: str) -> object:
-        return "~/Apps" if key == "APP_DIR" else None
+        return self._values.get(key)
 
 
 @pytest.fixture(autouse=True)
@@ -47,7 +52,7 @@ def test_repository_url_reports_commit_url_guidance_without_traceback(monkeypatc
     url = "https://github.com/octanima-labs/edital"
 
     result = subprocess.run(
-        [sys.executable, "-m", "gtr", "track", "--url", url],
+        [sys.executable, "-m", "gtr", "track", url],
         capture_output=True,
         text=True,
         check=False,
@@ -107,12 +112,15 @@ def _http_error(status: int, headers: dict[str, str] | None = None) -> requests.
         (
             _http_error(404),
             (
-                "Not found on GitHub: https://api.github.com/repos/frida/frida/releases/tags/nope. Check the owner, "
+                "Not found on github: https://api.github.com/repos/frida/frida/releases/tags/nope. Check the owner, "
                 "repository, tag, or commit; tags match exactly"
             ),
         ),
-        (_http_error(403, {"X-RateLimit-Remaining": "0"}), "GitHub API rate limit exceeded (403 Client Error)"),
-        (_http_error(401), "GitHub rejected the configured token (401 Client Error)"),
+        (
+            _http_error(403, {"X-RateLimit-Remaining": "0"}),
+            "github API rate limit exceeded (403 Client Error). Set github.token with gtr config",
+        ),
+        (_http_error(401), "github rejected the configured token (401 Client Error). Check github.token"),
         (_http_error(403), f"{ERROR} 403 Client Error\n"),
     ],
 )
@@ -190,11 +198,11 @@ def _release() -> ReleaseInfo:
         (["tag"], "Place --yaml before"),
         (["tag", "list"], "commit IDs"),
         (["tag", "latest"], "not a semantic-version maximum"),
-        (["tag", "get"], "tag-bearing --url"),
+        (["tag", "get"], "github/astral-sh/uv/0.5.0"),
         (["release"], "Place --yaml before"),
         (["release", "list"], "classification"),
         (["release", "latest"], "not the latest repository tag"),
-        (["release", "get"], "tag-bearing --url"),
+        (["release", "get"], "github/astral-sh/uv/0.5.0"),
         (["download"], "Release asset URLs download that exact file"),
         (["install"], "no automatic rollback"),
         (["uninstall"], "whole repo/tag directory"),
@@ -236,7 +244,7 @@ def test_track_with_owner_repo_prints_human_and_writes_csv(monkeypatch, capsys, 
     output = tmp_path / "commits.csv"
     monkeypatch.setattr(Github, "track_commit", track_commit)
 
-    cli.main(["track", "--owner", "apple", "--repo", "swift-protobuf", "--output", str(output), "abc123"])
+    cli.main(["track", "--repo", "github/apple/swift-protobuf", "--output", str(output), "abc123"])
 
     assert capsys.readouterr().out.endswith("(abc123) Add feature (2026-07-04T00:00:00Z)\n")
     assert output.read_text() == "sha,message,date\nabc123,Add feature,2026-07-04T00:00:00Z\n"
@@ -254,23 +262,79 @@ def test_track_accepts_commit_urls(monkeypatch, capsys) -> None:
     assert "Tracked https://github.com/apple/swift-protobuf/commit/abc123" in capsys.readouterr().out
 
 
-def test_track_accepts_url_flag(monkeypatch, capsys) -> None:
+def test_enterprise_http_errors_name_the_instance(monkeypatch, capsys) -> None:
     monkeypatch.setattr(
-        cli.Remote,
-        "track_commit_url",
-        staticmethod(lambda url: [CommitInfo("abc123", f"Tracked {url}", "2026-07-04T00:00:00Z")]),
+        "gtr.remotes.CONF", _Conf(entries={"corp.url": "https://ghe.example.test", "corp.provider": "github"})
     )
+    response = requests.Response()
+    response.status_code = 403
+    response.url = "https://ghe.example.test/api/v3/repos/o/r/releases"
+    response.headers["X-RateLimit-Remaining"] = "0"
 
-    cli.main(["track", "--url", "https://github.com/apple/swift-protobuf/commit/abc123"])
+    def fail(self: Github) -> list[ReleaseInfo]:
+        raise requests.HTTPError("403 Client Error", response=response)
 
-    assert "Tracked https://github.com/apple/swift-protobuf/commit/abc123" in capsys.readouterr().out
+    monkeypatch.setattr(Github, "list_releases", fail)
+
+    with pytest.raises(SystemExit):
+        cli.main(["release", "list", "corp/o/r"])
+
+    err = capsys.readouterr().err
+    assert "corp API rate limit exceeded (403 Client Error). Set corp.token with gtr config" in err
 
 
-def test_track_requires_owner_and_repo_together(capsys) -> None:
+def test_config_help_describes_custom_providers(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["config", "--help"])
+
+    out = " ".join(capsys.readouterr().out.split())
+    for text in ("api_url", "NAME.token", "GitHub Enterprise", "url/api/v3", "web and API hosts"):
+        assert text in out
+
+
+def test_track_enterprise_commit_ids(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        "gtr.remotes.CONF", _Conf(entries={"corp.url": "https://ghe.example.test", "corp.provider": "github"})
+    )
+    called: dict[str, object] = {}
+
+    def track_commit(self: Github, *commit_ids: str) -> list[CommitInfo]:
+        called.update(name=self.name, api=self.api_url, ids=commit_ids)
+        return [CommitInfo("abc123", "Add feature", "2026-07-04T00:00:00Z")]
+
+    monkeypatch.setattr(Github, "track_commit", track_commit)
+
+    cli.main(["track", "--repo", "corp/o/r", "abc123"])
+
+    assert called == {"name": "corp", "api": "https://ghe.example.test/api/v3", "ids": ("abc123",)}
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["track", "HEAD"], "Commit IDs need --repo PROVIDER/OWNER/REPO: HEAD"),
+        (["track"], "commit IDs with --repo PROVIDER/OWNER/REPO"),
+        (["track", "--repo", "github/apple/swift-protobuf"], "At least one commit ID is required with --repo"),
+        (["track", "--repo", "github/astral-sh/uv/0.5.0", "HEAD"], "--repo takes PROVIDER/OWNER/REPO"),
+        (
+            ["track", "--repo", "github/o/r", "https://github.com/o/r/commit/abc"],
+            "--repo cannot be used with commit URLs",
+        ),
+        (["track", "--repo", "direct/acme/tool", "HEAD"], "no forge to query"),
+    ],
+)
+def test_track_argument_errors(argv, message, capsys) -> None:
     with pytest.raises(SystemExit) as exc:
-        cli.main(["track", "--owner", "apple", "abc123"])
+        cli.main(argv)
     assert exc.value.code == 1
-    assert "--owner and --repo" in capsys.readouterr().err
+    assert message in " ".join(capsys.readouterr().err.split())
+
+
+@pytest.mark.parametrize("argv", [["track", "--owner", "o", "--repo", "r", "HEAD"], ["track", "--url", "x"]])
+def test_track_old_flags_are_gone(argv, capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+    assert exc.value.code == 2
 
 
 def test_tag_latest_yaml_output(monkeypatch, capsys) -> None:
@@ -280,7 +344,7 @@ def test_tag_latest_yaml_output(monkeypatch, capsys) -> None:
         lambda self: TagInfo("v1.0.0", "abc123", "https://example.test/commit", {"ignored": True}),
     )
 
-    cli.main(["tag", "--yaml", "latest", "--owner", "apple", "--repo", "swift-protobuf"])
+    cli.main(["tag", "--yaml", "latest", "github/apple/swift-protobuf"])
 
     assert yaml.safe_load(capsys.readouterr().out) == [
         {"name": "v1.0.0", "sha": "abc123", "url": "https://example.test/commit"}
@@ -297,31 +361,76 @@ def test_tag_get_accepts_url(monkeypatch, capsys) -> None:
 
     monkeypatch.setattr(Github, "get_tag", get_tag)
 
-    cli.main(["tag", "get", "--url", "https://github.com/apple/swift-protobuf/tree/v1.0.0"])
+    cli.main(["tag", "get", "https://github.com/apple/swift-protobuf/tree/v1.0.0"])
 
     assert called == {"url": "https://github.com/apple/swift-protobuf", "tag": "v1.0.0"}
     assert capsys.readouterr().out == "v1.0.0 abc123\n"
 
 
-def test_tag_get_rejects_url_and_tag(capsys) -> None:
+def test_tag_get_accepts_release_target(monkeypatch, capsys) -> None:
+    called: dict[str, object] = {}
+
+    def get_tag(self: Github, tag: str | None) -> TagInfo:
+        called.update(url=self.url, tag=tag)
+        return TagInfo(tag or "", "abc123", "https://example.test/commit", {})
+
+    monkeypatch.setattr(Github, "get_tag", get_tag)
+
+    cli.main(["tag", "get", "github/apple/swift-protobuf/cli/v1.0.0"])
+
+    assert called == {"url": "https://github.com/apple/swift-protobuf", "tag": "cli/v1.0.0"}
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["release", "get", "github/astral-sh/uv"], "release get needs a tag: PROVIDER/OWNER/REPO/TAG"),
+        (["tag", "get", "https://github.com/astral-sh/uv"], "tag get needs a tag"),
+        (["tag", "list", "github/astral-sh/uv/0.5.0"], "gtr tag get github/astral-sh/uv/0.5.0"),
+        (["release", "latest", "github/astral-sh/uv/0.5.0"], "gtr release get github/astral-sh/uv/0.5.0"),
+        (["release", "latest", "github/astral-sh/uv/.zip"], "Lookups take no selector"),
+        (["release", "list", "github/astral-sh/uv/*"], "Lookups take no selector"),
+        (["tag", "get", "https://github.com/o/r/releases/download/v1/tool.zip"], "Lookups take no selector"),
+        (["release", "get", "https://github.com/o/r/commit/abc"], "not a commit URL"),
+        (["release", "list", "direct/acme/tool"], "direct apps are downloaded manually and have no forge to query"),
+        (["tag", "list", "gitlab/o/r"], "Tag lookup is not implemented for provider: gitlab"),
+        (["release", "list", "https://gitlab.gnome.org/GNOME/gtk"], "No provider is configured for host gitlab.gnome.org"),
+    ],
+)
+def test_lookup_target_errors(argv, message, monkeypatch, capsys) -> None:
+    def no_network(*args: object, **kwargs: object) -> None:
+        pytest.fail("network access")
+
+    monkeypatch.setattr(requests.Session, "request", no_network)
+
     with pytest.raises(SystemExit) as exc:
-        cli.main(
-            [
-                "tag",
-                "get",
-                "--url",
-                "https://github.com/apple/swift-protobuf/tree/v1.0.0",
-                "v1.0.1",
-            ]
-        )
+        cli.main(argv)
     assert exc.value.code == 1
-    assert "--url cannot be used with TAG" in capsys.readouterr().err
+    assert message in " ".join(capsys.readouterr().err.split())
+
+
+def test_release_list_enterprise_target(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        "gtr.remotes.CONF", _Conf(entries={"corp.url": "https://ghe.example.test", "corp.provider": "github"})
+    )
+    seen: list[str | None] = []
+
+    def list_releases(self: Github) -> list[ReleaseInfo]:
+        seen.append(self.name)
+        return [_release()]
+
+    monkeypatch.setattr(Github, "list_releases", list_releases)
+
+    cli.main(["release", "list", "corp/OWNER/REPO"])
+
+    assert seen == ["corp"]
+    assert capsys.readouterr().out == "v1.0.0 stable Version 1\n"
 
 
 def test_release_list_prints_human(monkeypatch, capsys) -> None:
     monkeypatch.setattr(Github, "list_releases", lambda self: [_release()])
 
-    cli.main(["release", "list", "--owner", "apple", "--repo", "swift-protobuf"])
+    cli.main(["release", "list", "github/apple/swift-protobuf"])
 
     assert capsys.readouterr().out == "v1.0.0 stable Version 1\n"
 
@@ -336,7 +445,7 @@ def test_release_get_accepts_url(monkeypatch, capsys) -> None:
 
     monkeypatch.setattr(Github, "get_release", get_release)
 
-    cli.main(["release", "get", "--url", "https://github.com/apple/swift-protobuf/releases/tag/v1.0.0"])
+    cli.main(["release", "get", "https://github.com/apple/swift-protobuf/releases/tag/v1.0.0"])
 
     assert called == {"url": "https://github.com/apple/swift-protobuf", "tag": "v1.0.0"}
     assert capsys.readouterr().out == "v1.0.0 stable Version 1\n"
@@ -516,22 +625,11 @@ def test_download_dry_run_yaml(monkeypatch, capsys) -> None:
     assert report["assets"][1] == {"name": "tool-darwin-arm64.tar.gz", "status": "excluded", "reason": "built for macos"}
 
 
-def test_url_rejects_owner_repo_overlap(capsys) -> None:
+@pytest.mark.parametrize("flag", ["--owner", "--url", "--repo"])
+def test_lookup_old_flags_are_gone(flag, capsys) -> None:
     with pytest.raises(SystemExit) as exc:
-        cli.main(
-            [
-                "release",
-                "latest",
-                "--url",
-                "https://github.com/apple/swift-protobuf/releases/latest",
-                "--owner",
-                "apple",
-                "--repo",
-                "swift-protobuf",
-            ]
-        )
-    assert exc.value.code == 1
-    assert "--url cannot be used with --owner or --repo" in capsys.readouterr().err
+        cli.main(["release", "latest", flag, "x", "github/apple/swift-protobuf"])
+    assert exc.value.code == 2
 
 
 def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None:
@@ -2090,7 +2188,7 @@ def test_verbose_shows_requested_urls(monkeypatch, capsys) -> None:
     monkeypatch.setattr(requests.Session, "get", fake_get)
 
     with pytest.raises(SystemExit):
-        cli.main(["release", "latest", "--owner", "apple", "--repo", "swift-protobuf", "-v"])
+        cli.main(["release", "latest", "github/apple/swift-protobuf", "-v"])
 
     assert "GET https://api.github.com/repos/apple/swift-protobuf/releases/latest" in capsys.readouterr().err
 

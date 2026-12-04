@@ -24,11 +24,11 @@ from .remotes import (
     AssetResolution,
     CommitInfo,
     DownloadInfo,
-    Github,
     ReleaseInfo,
+    ReleaseRemote,
     Remote,
-    RemoteURLTarget,
     TagInfo,
+    explain_http_error,
     require_release_support,
 )
 from .utils import (
@@ -373,50 +373,40 @@ def _write_commit_csv(path: Path, commits: Sequence[CommitInfo]) -> None:
             writer.writerow({"sha": commit.sha, "message": commit.message, "date": commit.date})
 
 
-def _url_target(args: Namespace, command: str) -> RemoteURLTarget | None:
-    url = getattr(args, "url", None)
-    if url is None:
-        return None
-    if getattr(args, "owner", None) is not None or getattr(args, "repo", None) is not None:
-        raise ValueError("--url cannot be used with --owner or --repo")
-    target = Remote.parse_url_target(url)
-    require_release_support(target.remote, command)
-    return target
-
-
-def _github(args: Namespace, command: str) -> tuple[Github, RemoteURLTarget | None]:
-    target = _url_target(args, command)
-    if target is not None:
-        return require_release_support(target.remote, command), target
-    if args.owner is None or args.repo is None:
-        raise ValueError("--owner and --repo are required unless --url is provided")
-    return Github(owner=args.owner, repo=args.repo), None
-
-
-def _target_tag(target: RemoteURLTarget | None, explicit: str | None, *, name: str = "TAG") -> str:
-    if target is not None:
-        if explicit is not None:
-            raise ValueError(f"--url cannot be used with {name}")
-        if target.tag is None:
-            raise ValueError(f"--url must include a tag for {name}")
-        return target.tag
-    if explicit is None:
-        raise ValueError(f"{name} is required unless --url includes a tag")
-    return explicit
+def _lookup_target(args: Namespace, command: str, *, tagged: bool) -> tuple[ReleaseRemote, str | None]:
+    """Return the remote and tag of a tag/release lookup ``TARGET``; ``tagged`` is true for ``get``."""
+    text = args.target
+    target = Remote.parse_target(text)
+    remote = require_release_support(target.remote, command)
+    if target.kind == "commit":
+        raise ValueError(f"{command} takes a repository, tag, or release, not a commit URL: {text}")
+    if target.kind in {"asset", "archive"} or target.ext is not None or target.pattern is not None or text.endswith("/*"):
+        raise ValueError(f"Lookups take no selector or file: {text}. Use PROVIDER/OWNER/REPO[/TAG].")
+    action = getattr(args, "tag_command", None) or getattr(args, "release_command", None)
+    group = "tag" if getattr(args, "tag_command", None) else "release"
+    if tagged and target.tag is None:
+        raise ValueError(f"{group} get needs a tag: PROVIDER/OWNER/REPO/TAG, got {text}")
+    if not tagged and target.tag is not None:
+        raise ValueError(f"{group} {action} takes no tag. To look up one tag, run: gtr {group} get {text}")
+    return remote, target.tag
 
 
 def _track(args: Namespace) -> None:
-    if args.url is not None:
-        if args.owner is not None or args.repo is not None or args.commits:
-            raise ValueError("--url cannot be used with --owner, --repo, or commits")
-        commits = Remote.track_commit_url(args.url)
+    if args.repo is not None:
+        if any(_is_url(value) for value in args.commits):
+            raise ValueError("--repo cannot be used with commit URLs; pass commit IDs with --repo")
+        if not args.commits:
+            raise ValueError("At least one commit ID is required with --repo")
+        target = Remote.parse_release_target(args.repo)
+        if target.tag is not None or target.ext is not None or target.pattern is not None or args.repo.endswith("/*"):
+            raise ValueError(f"--repo takes PROVIDER/OWNER/REPO, got {args.repo}")
+        commits = require_release_support(target.remote, "Commit tracking").track_commit(*args.commits)
     elif not args.commits:
-        raise ValueError("At least one commit ID or URL is required")
-    elif (args.owner is None) != (args.repo is None):
-        raise ValueError("--owner and --repo must be provided together")
-    elif args.owner and args.repo:
-        commits = Github(owner=args.owner, repo=args.repo).track_commit(*args.commits)
+        raise ValueError("At least one commit URL, or commit IDs with --repo PROVIDER/OWNER/REPO, is required")
     else:
+        ids = [value for value in args.commits if not _is_url(value)]
+        if ids:
+            raise ValueError(f"Commit IDs need --repo PROVIDER/OWNER/REPO: {', '.join(ids)}")
         commits = []
         for url in args.commits:
             commits.extend(Remote.track_commit_url(url))
@@ -427,25 +417,23 @@ def _track(args: Namespace) -> None:
 
 
 def _tag(args: Namespace) -> None:
-    github, target = _github(args, "Tag lookup")
+    remote, tag = _lookup_target(args, "Tag lookup", tagged=args.tag_command == "get")
     if args.tag_command == "list":
-        _print_tags(github.list_tags(), yaml_output=args.yaml)
+        _print_tags(remote.list_tags(), yaml_output=args.yaml)
     elif args.tag_command == "latest":
-        _print_tags([github.get_latest_tag()], yaml_output=args.yaml)
+        _print_tags([remote.get_latest_tag()], yaml_output=args.yaml)
     elif args.tag_command == "get":
-        tag = _target_tag(target, args.tag)
-        _print_tags([github.get_tag(tag)], yaml_output=args.yaml)
+        _print_tags([remote.get_tag(tag)], yaml_output=args.yaml)
 
 
 def _release(args: Namespace) -> None:
-    github, target = _github(args, "Release lookup")
+    remote, tag = _lookup_target(args, "Release lookup", tagged=args.release_command == "get")
     if args.release_command == "list":
-        _print_releases(github.list_releases(), yaml_output=args.yaml)
+        _print_releases(remote.list_releases(), yaml_output=args.yaml)
     elif args.release_command == "latest":
-        _print_releases([github.get_latest_release()], yaml_output=args.yaml)
-    elif args.release_command == "get":
-        tag = _target_tag(target, args.tag)
-        _print_releases([github.get_release(tag)], yaml_output=args.yaml)
+        _print_releases([remote.get_latest_release()], yaml_output=args.yaml)
+    elif args.release_command == "get" and tag is not None:
+        _print_releases([remote.get_release(tag)], yaml_output=args.yaml)
 
 
 def _download(args: Namespace) -> None:
@@ -719,10 +707,12 @@ def _config(args: Namespace) -> None:
     )
 
 
-def _add_repo_args(parser: ArgumentParser) -> None:
-    parser.add_argument("--owner", help="GitHub owner; required with --repo unless --url is used")
-    parser.add_argument("--repo", help="GitHub repository name; required with --owner unless --url is used")
-    parser.add_argument("--url", help="GitHub URL supplying repository and optional tag; replaces explicit selectors")
+def _add_lookup_target(parser: ArgumentParser, *, tagged: bool) -> None:
+    if tagged:
+        help_text = "release target PROVIDER/OWNER/REPO/TAG, or a URL naming a tag or release"
+    else:
+        help_text = "release target PROVIDER/OWNER/REPO, or a repository URL"
+    parser.add_argument("target", metavar="TARGET", help=help_text)
 
 
 def _add_selection_args(parser: ArgumentParser, *, scope: str) -> None:
@@ -763,13 +753,13 @@ def _parser() -> ArgumentParser:
         epilog=(
             "Examples:\n"
             "  gtr install -D github/astral-sh/uv\n"
-            "  gtr release latest --owner astral-sh --repo uv\n"
+            "  gtr release latest github/astral-sh/uv\n"
             "  gtr list --installed\n"
             "  gtr download --help\n\n"
             "Use gtr COMMAND --help for command details.\n"
             "For tag/release YAML output, place --yaml before the action:\n"
-            "  gtr tag --yaml latest --owner astral-sh --repo uv\n"
-            "Remote operations currently support GitHub only."
+            "  gtr tag --yaml latest github/astral-sh/uv\n"
+            "Remote operations support github.com and GitHub Enterprise custom providers."
         ),
     )
     parser.add_argument("--yaml", action="store_true", help="print structured YAML output")
@@ -778,71 +768,88 @@ def _parser() -> ArgumentParser:
 
     track = subparsers.add_parser(
         "track", help="Show commit summaries and optionally export CSV",
-        description="Show commit IDs, messages, and dates from commit URLs or repository-scoped IDs.",
-        epilog="Example: gtr track --owner astral-sh --repo uv HEAD. "
-        "Use --url alone, or positional URLs without --owner/--repo.",
+        description="Show commit IDs, messages, and dates from commit URLs, or from commit IDs\n"
+        "in the repository given with --repo PROVIDER/OWNER/REPO.",
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog="Examples:\n"
+        "  gtr track --repo github/astral-sh/uv HEAD\n"
+        "  gtr track https://github.com/astral-sh/uv/commit/SHA",
     )
     track.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
-    track.add_argument("--owner", help="GitHub repository owner; provide together with --repo")
-    track.add_argument("--repo", help="GitHub repository name; provide together with --owner")
-    track.add_argument("--url", help="one commit URL; replaces positional commits and --owner/--repo")
+    track.add_argument(
+        "--repo", metavar="PROVIDER/OWNER/REPO",
+        help="repository of the commit IDs, e.g. github/astral-sh/uv; not with commit URLs",
+    )
     track.add_argument("--output", metavar="PATH", help="write CSV (sha, message, date), overwriting PATH; still print results")
-    track.add_argument("commits", nargs="*", metavar="COMMIT", help="commit URLs, or IDs with --owner and --repo")
+    track.add_argument("commits", nargs="*", metavar="COMMIT", help="commit URLs, or commit IDs with --repo")
     track.set_defaults(func=_track)
 
+    lookup_epilog = (
+        "TARGET is a release target such as github/astral-sh/uv (with /TAG for get) or a URL;\n"
+        "custom providers such as GitHub Enterprise instances work the same way.\n"
+        "Tags match exactly: v1.2.0 is not 1.2.0."
+    )
     tag = subparsers.add_parser(
         "tag", help="List or inspect repository tags",
-        description="Inspect GitHub tags. Place --yaml before list, latest, or get.",
-        epilog="Example: gtr tag latest --owner astral-sh --repo uv",
+        description="Inspect repository tags. Place --yaml before list, latest, or get.",
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog="Examples:\n"
+        "  gtr tag latest github/astral-sh/uv\n"
+        "  gtr tag --yaml get github/astral-sh/uv/0.5.0\n\n" + lookup_epilog,
     )
     tag.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     tag_subparsers = tag.add_subparsers(dest="tag_command", required=True)
     tag_list = tag_subparsers.add_parser(
-        "list", help="List tags returned by GitHub",
-        description="List repository tags and commit IDs returned by GitHub.",
+        "list", help="List repository tags",
+        description="List repository tags and commit IDs returned by the provider.",
     )
-    _add_repo_args(tag_list)
+    _add_lookup_target(tag_list, tagged=False)
     tag_list.set_defaults(func=_tag)
     tag_latest = tag_subparsers.add_parser(
-        "latest", help="Show the first tag returned by GitHub",
-        description="Show the first tag in GitHub's listing, not a semantic-version maximum.",
+        "latest", help="Show the first tag returned by the provider",
+        description="Show the first tag in the provider's listing, not a semantic-version maximum.",
     )
-    _add_repo_args(tag_latest)
+    _add_lookup_target(tag_latest, tagged=False)
     tag_latest.set_defaults(func=_tag)
     tag_get = tag_subparsers.add_parser(
         "get", help="Look up an exact tag",
-        description="Look up an exact tag name, including any v prefix. Supply TAG or a tag-bearing --url.",
+        description="Look up an exact tag name, including any v prefix.\nTARGET is PROVIDER/OWNER/REPO/TAG or a URL naming the tag.",
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog="Examples:\n  gtr tag get github/astral-sh/uv/0.5.0\n  gtr tag --yaml get github/astral-sh/uv/0.5.0",
     )
-    _add_repo_args(tag_get)
-    tag_get.add_argument("tag", nargs="?", metavar="TAG", help="exact tag name; omit when --url includes the tag")
+    _add_lookup_target(tag_get, tagged=True)
     tag_get.set_defaults(func=_tag)
 
     release = subparsers.add_parser(
         "release", help="List or inspect releases",
-        description="Inspect GitHub releases with draft/prerelease/stable classification. "
+        description="Inspect releases with draft/prerelease/stable classification. "
         "Place --yaml before list, latest, or get.",
-        epilog="Example: gtr release latest --owner astral-sh --repo uv",
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog="Examples:\n"
+        "  gtr release latest github/astral-sh/uv\n"
+        "  gtr release --yaml get github/astral-sh/uv/0.5.0\n\n" + lookup_epilog,
     )
     release.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     release_subparsers = release.add_subparsers(dest="release_command", required=True)
     release_list = release_subparsers.add_parser(
-        "list", help="List releases returned by GitHub",
-        description="List releases returned by GitHub, with tag, classification, and name.",
+        "list", help="List repository releases",
+        description="List releases returned by the provider, with tag, classification, and name.",
     )
-    _add_repo_args(release_list)
+    _add_lookup_target(release_list, tagged=False)
     release_list.set_defaults(func=_release)
     release_latest = release_subparsers.add_parser(
-        "latest", help="Show GitHub's latest release",
-        description="Show GitHub's latest release, not the latest repository tag.",
+        "latest", help="Show the provider's latest release",
+        description="Show the release the provider marks as latest, not the latest repository tag.",
     )
-    _add_repo_args(release_latest)
+    _add_lookup_target(release_latest, tagged=False)
     release_latest.set_defaults(func=_release)
     release_get = release_subparsers.add_parser(
         "get", help="Look up a release by exact tag",
-        description="Look up a release by exact tag. Supply TAG or a tag-bearing --url.",
+        description="Look up a release by exact tag.\nTARGET is PROVIDER/OWNER/REPO/TAG or a URL naming the tag.",
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog="Examples:\n  gtr release get github/astral-sh/uv/0.5.0\n  gtr release --yaml get github/astral-sh/uv/0.5.0",
     )
-    _add_repo_args(release_get)
-    release_get.add_argument("tag", nargs="?", metavar="TAG", help="exact release tag; omit when --url includes the tag")
+    _add_lookup_target(release_get, tagged=True)
     release_get.set_defaults(func=_release)
 
     download = subparsers.add_parser(
@@ -1057,7 +1064,10 @@ def _parser() -> ArgumentParser:
         description="Open the user configuration file (on Linux, ~/.config/gtr/conf.yaml) in Confease's "
         "embedded terminal editor. A missing file opens with the built-in defaults as comments. "
         "Configure APP_DIR (default ~/.gtr), BIN_DIR (launcher directory), github.token, and per-OS assets.<os>.preferred_extensions/"
-        "preferred_variants here; malformed files can be repaired.",
+        "preferred_variants here; malformed files can be repaired. A custom provider is a top-level entry NAME with "
+        "url, provider (github, gitlab, or gitea), and optional api_url and token; provider: github is a GitHub "
+        "Enterprise instance with its API at url/api/v3. Each instance has its own token (github.token for "
+        "github.com, NAME.token for NAME), sent only to that instance's web and API hosts.",
         epilog="F2/F3 validates and saves; Ctrl-Q cancels without changes. An interactive terminal is required. "
         "Example: gtr config. --yaml reports the config path, not configuration values.",
     )
@@ -1099,21 +1109,10 @@ def _set_command_parsers(parser: ArgumentParser) -> None:
 
 
 def _error_message(error: Exception) -> str:
-    """Return the CLI text for ``error``; GitHub HTTP errors get the likely cause."""
+    """Return the CLI text for ``error``; HTTP errors from a provider instance get the likely cause."""
     message = str(error) or type(error).__name__
-    response = error.response if isinstance(error, requests.HTTPError) else None
-    if response is None:
-        return message
-    status = response.status_code
-    if status in {403, 429} and response.headers.get("X-RateLimit-Remaining") == "0":
-        return f"GitHub API rate limit exceeded ({message}). Set github.token with gtr config to raise the limit."
-    if status == 401:
-        return f"GitHub rejected the configured token ({message}). Check github.token with gtr config."
-    if status == 404:
-        return (
-            f"Not found on GitHub: {response.url or message}. Check the owner, repository, tag, or commit; "
-            "tags match exactly (v1.2.0 is not 1.2.0), and gtr tag list shows the existing ones."
-        )
+    if isinstance(error, requests.HTTPError):
+        return explain_http_error(error) or message
     return message
 
 

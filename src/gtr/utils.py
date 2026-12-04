@@ -42,8 +42,8 @@ from .remotes import (
     AssetInfo,
     AssetResolution,
     DownloadInfo,
-    Github,
     PARTIAL_SUFFIX,
+    ReleaseRemote,
     Remote,
     path_segment,
     providers,
@@ -172,7 +172,7 @@ class HandoffInfo:
 
 @dataclass(frozen=True)
 class _UrlPlan:
-    github: Github
+    remote: ReleaseRemote
     tag: str | None
     filename: str | None
     source_archive: bool
@@ -2022,7 +2022,7 @@ def _plan_url_install(
     tag: str | None = None,
 ) -> _UrlPlan:
     target = Remote.parse_target(url)
-    github = require_release_support(target.remote, "Install from URL")
+    remote = require_release_support(target.remote, "Install from URL")
     if target.kind == "commit":
         raise ValueError(
             f"Commit URLs cannot be installed: {url}. Use a repository, release, tag, or release asset URL."
@@ -2045,9 +2045,9 @@ def _plan_url_install(
     locked_kind: str | None = None
     user_kind = ext or (pattern_extension(pattern) if pattern else None)
     if update:
-        owner, repo = github._repo_path()
+        owner, repo = remote._repo_path()
         data = load_metadata(_metadata_file())
-        repo_key = make_repo_key(github.name or "github", owner, repo)
+        repo_key = make_repo_key(remote.name or "github", owner, repo)
         old_record = _select_update_record(data, repo_key, install_id, interactive=interactive, tag=tag)
         old_kind = str(old_record.data.get("kind"))
         if old_kind != INSTALL_SYSTEM_PACKAGE:  # system packages update by download and handoff
@@ -2064,7 +2064,7 @@ def _plan_url_install(
                 ext = locked_kind
 
     return _UrlPlan(
-        github=github,
+        remote=remote,
         tag=target.tag,
         filename=target.filename if target.kind == "asset" else None,
         source_archive=target.kind == "archive",
@@ -2078,7 +2078,7 @@ def _plan_url_install(
 
 
 def _resolve_plan(plan: _UrlPlan) -> AssetResolution:
-    return plan.github.resolve_asset(
+    return plan.remote.resolve_asset(
         plan.tag,
         plan.ext,
         platform=plan.platform,
@@ -2209,7 +2209,7 @@ def install_from_url(
             syspkg.manager_for(exact_kind)
 
     try:
-        download = plan.github.download_asset(
+        download = plan.remote.download_asset(
             plan.tag,
             plan.ext,
             platform=plan.platform,

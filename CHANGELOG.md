@@ -11,6 +11,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **BREAKING** Status messages (selected asset, download, install, update, uninstall, PATH and config results, handoff commands, errors) and interactive questions moved from stdout to stderr. stdout now carries only data: `track`, `tag`, `release`, `list`, `--dry-run` reports, and `--yaml` documents. Scripts that read human messages from stdout must read stderr or use `--yaml`.
 - Messages are styled by level and reported when each step happens, so the download is reported before the launcher question. Errors start with `[!]` instead of `gtr: error:`.
 - Downloads stream to a `.part` file that is renamed once complete; a failed or interrupted download leaves no file to be reused by mistake.
+- **BREAKING** `gtr tag` and `gtr release` take a positional `TARGET` (`PROVIDER/OWNER/REPO[/TAG]` or a URL) instead of `--owner`, `--repo`, and `--url`: `gtr release get github/OWNER/REPO/TAG`.
+- **BREAKING** `gtr track` takes `--repo PROVIDER/OWNER/REPO` for commit IDs instead of `--owner`/`--repo`; `--url` is gone (pass commit URLs as arguments).
+- **BREAKING** URLs resolve to `github`, `gitlab`, or `gitea` only on `github.com`, `gitlab.com`, or `gitea.com`. Other hosts need a custom provider entry; the error shows the entry to add.
+- **BREAKING** A custom provider's `provider` must be `github`, `gitlab`, or `gitea`.
+- Tokens are sent per request and only to their instance's web and API hosts, never to download hosts.
+- Release assets and source archives download through the provider API; file names and recorded origins keep the browser URLs.
+- HTTP error explanations name the provider instance and its token key.
 
 ### Added
 
@@ -18,6 +25,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `-q/--quiet` and `-v/--verbose` on every command.
 - Interactive launcher naming: without `--link`, gtr asks each launcher name, proposing the repository name; taken or invalid names are asked again.
 - Install and update output lists the created launchers with their targets, the shortcuts, and every result note.
+- GitHub Enterprise: custom providers with `provider: github` support downloads, `install -D`, updates, `tag`, `release`, and `track`, with the API at `url/api/v3` or `api_url`.
+- Per-instance tokens: `NAME.token` for a custom provider `NAME`.
+- Private repositories download with a token that grants access.
+- Custom provider URLs may include a path prefix.
 
 ## [0.1.0] - 2026-12-04
 
