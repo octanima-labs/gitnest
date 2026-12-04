@@ -225,7 +225,7 @@ gtr release --yaml get gitlab/gitlab-org/cli/v1.135.0
 - GitLab release assets are release links. gtr names each one after the file it delivers: the last part of its direct asset path, else the file name in its URL, else its label. Patterns, `--asset-name`, and platform selection use that name; the link label (for example `package: RPM x86_64`) is shown by `--dry-run` and in `release --yaml` output.
 - Links with a direct asset path, and source archives, download through the GitLab API, so private projects work with a token. Other links download from their own URL; links on other hosts (S3, project websites) never receive the token.
 - Source archives come in `.zip`, `.tar.gz`, `.tar.bz2`, and `.tar`, are saved under GitLab's name (`PROJECT-TAG.EXT`), and are the fallback for those kinds when a release has no matching asset.
-- "Latest" is the release GitLab reports as latest (newest release date). GitLab has no pre-release flag, so this may be a release candidate. Releases dated in the future are listed as `upcoming`.
+- "Latest" is the newest stable release (see [Release channels](#release-channels)). GitLab has no pre-release flag, so gtr treats tags with a pre-release suffix as pre-releases (listed as `prerelease`) and releases dated in the future as upcoming (listed as `upcoming`); with `--pre`, gtr uses the release GitLab reports as latest.
 - GitLab reports no asset sizes: progress uses the server's length, and an existing download is reused without a size check.
 - Self-managed GitLab older than 15.4 lacks the latest-release API; use a target with a tag there. Private assets served only through `/-/package_files/ID/download` links need a browser session and cannot be downloaded with a token.
 
@@ -247,6 +247,22 @@ Configured preferences (see [Asset preferences](#asset-preferences)) then decide
 
 If several assets still fit, gtr asks you to choose on an interactive terminal and otherwise fails with the candidate list. If none fit, it lists every asset with the reason it was excluded, including formats gtr cannot install yet such as `.tar.xz`, `.tar.zst`, `.deb`, or `.dmg`. When `--ext` or an extension selector is an archive format and the release has no asset of that kind, gtr downloads the repository source archive instead (patterns never do). `--dry-run` prints the detected platform, every asset with its status, and the result without downloading; add `--yaml` for the same report as data.
 
+#### Release channels
+
+Without a tag, `gtr download`, `gtr install -D`, `gtr install --update -D`, and `gtr release latest` use the newest **stable** release. `--pre` includes pre-releases:
+
+```sh
+gtr install -D --pre github/OWNER/REPO          # follow release candidates
+gtr release latest --pre gitlab/GROUP/APP
+gtr download github/OWNER/REPO/v2.0.0-rc1       # a tag always wins, pre-release or not
+```
+
+- On GitHub and GitHub Enterprise, pre-releases and drafts are what GitHub flags as such; `--pre` takes the newest non-draft release.
+- On GitLab, which has no pre-release flag, a tag counts as a pre-release when a version number is followed by `alpha`, `beta`, `rc`, `pre`, `preview`, `dev`, `nightly`, `snapshot`, or `canary` (`v2.0.0-rc1`, `v1.0.0-beta.2`, `1.2.0.dev3`), or by PEP 440 short forms (`1.2.0rc1`, `1.2.0b2`, `1.0a1`); releases dated in the future count too. `--pre` takes the release GitLab reports as latest.
+- `install -D` records the channel (`stable` or `prerelease`) with its selection inputs (see `gtr list --installed --yaml`). `install --update -D` keeps it, so an app installed with `--pre` keeps following pre-releases; `--pre` on an update switches a stable record to `prerelease`. To return to stable, uninstall the app and install it again without `--pre`.
+- `gtr tag latest` is unaffected: tags have no channel.
+- `--dry-run` shows the channel and the release it chose.
+
 #### One-step install
 
 `gtr install -D TARGET` downloads into `APP_DIR/{provider}/{owner}/{repo}/{tag}/{filename}` and then installs that trusted file, with the same behavior and options as `gtr install PATH`:
@@ -262,7 +278,7 @@ gtr install -D https://github.com/OWNER/REPO/releases/tag/v1.2.0   # URLs work t
 gtr install --update -D github/OWNER/REPO                          # upgrade to latest
 ```
 
-`-D` cannot be combined with `--untrusted` or `--from`, and `--tag` is accepted only with `--update` (to pick the installed record to replace): the version comes from the target. Selection options and `--dry-run` require `-D`. Passing a URL, or a release target that is not an existing local path, without `-D` fails with a hint. Commit URLs are rejected. "Latest" means the provider's latest published release; repositories without releases fail with a message suggesting a target with a tag.
+`-D` cannot be combined with `--untrusted` or `--from`, and `--tag` is accepted only with `--update` (to pick the installed record to replace): the version comes from the target. Selection options and `--dry-run` require `-D`. Passing a URL, or a release target that is not an existing local path, without `-D` fails with a hint. Commit URLs are rejected. "Latest" means the newest stable release, or with `--pre` the newest release including pre-releases (see [Release channels](#release-channels)); repositories without releases fail with a message suggesting a target with a tag, and repositories with only pre-releases suggest `--pre`.
 
 An already downloaded file is reused when its size matches the release asset; a size mismatch fails and names the file. If the install fails after the download, the file is kept and the error shows the `gtr install PATH` command to retry.
 

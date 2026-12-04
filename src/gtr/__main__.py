@@ -124,6 +124,8 @@ def _print_resolution(resolution: AssetResolution, *, yaml_output: bool) -> None
     platform = report["platform"]
     target = f" for {Platform(**platform)}" if platform is not None else ""
     ui.out(f"Release {report['release']}{target}")
+    if report.get("channel"):
+        ui.out(f"Channel: {report['channel']}")
     if report["pattern"]:
         ui.out(f"Pattern: {report['pattern']}")
     for item in report["assets"]:
@@ -223,6 +225,7 @@ def _selection_options(args: Namespace, *, include_dry_run: bool = False) -> lis
     ]
     if include_dry_run:
         options.append(("--dry-run", args.dry_run))
+        options.append(("--pre", args.pre))
     return [name for name, value in options if value]
 
 
@@ -433,7 +436,7 @@ def _release(args: Namespace) -> None:
     if args.release_command == "list":
         _print_releases(remote.list_releases(), yaml_output=args.yaml)
     elif args.release_command == "latest":
-        _print_releases([remote.get_latest_release()], yaml_output=args.yaml)
+        _print_releases([remote._release_for(None, prerelease=args.pre)], yaml_output=args.yaml)
     elif args.release_command == "get" and tag is not None:
         _print_releases([remote.get_release(tag)], yaml_output=args.yaml)
 
@@ -474,6 +477,7 @@ def _download(args: Namespace) -> None:
             filename=filename,
             source_archive=source_archive,
             pattern=pattern,
+            prerelease=args.pre,
         )
         _print_resolution(resolution, yaml_output=args.yaml)
         return
@@ -486,6 +490,7 @@ def _download(args: Namespace) -> None:
         source_archive=source_archive,
         choose=_asset_chooser(),
         pattern=pattern,
+        prerelease=args.pre,
     )
     _print_download(download, yaml_output=args.yaml)
 
@@ -536,6 +541,7 @@ def _install_download(args: Namespace) -> None:
             update=args.update,
             install_id=args.id,
             tag=args.tag,
+            prerelease=args.pre,
         )
         _print_resolution(resolution, yaml_output=args.yaml)
         return
@@ -556,6 +562,7 @@ def _install_download(args: Namespace) -> None:
         install_id=args.id,
         choose=_asset_chooser(),
         tag=args.tag,
+        prerelease=args.pre,
     )
     _print_download_install(info, yaml_output=args.yaml)
 
@@ -739,6 +746,12 @@ def _add_selection_args(parser: ArgumentParser, *, scope: str) -> None:
         action="store_true",
         help=f"show the platform, every asset, and the selection without downloading{scope}",
     )
+    parser.add_argument(
+        "--pre",
+        action="store_true",
+        help=f"without a tag, include pre-releases when choosing the latest release (default: newest stable; "
+        f"GitLab tags such as -rc1, b2, .dev3 count as pre-releases){scope}",
+    )
 
 
 def _parser() -> ArgumentParser:
@@ -844,9 +857,13 @@ def _parser() -> ArgumentParser:
     release_list.set_defaults(func=_release)
     release_latest = release_subparsers.add_parser(
         "latest", help="Show the provider's latest release",
-        description="Show the release the provider marks as latest, not the latest repository tag.",
+        description="Show the newest stable release (with --pre, the newest release including pre-releases), "
+        "not the latest repository tag.",
     )
     _add_lookup_target(release_latest, tagged=False)
+    release_latest.add_argument(
+        "--pre", action="store_true", help="include pre-releases (default: the newest stable release)"
+    )
     release_latest.set_defaults(func=_release)
     release_get = release_subparsers.add_parser(
         "get", help="Look up a release by exact tag",
@@ -862,8 +879,9 @@ def _parser() -> ArgumentParser:
         description=(
             "Download into APP_DIR/PROVIDER/OWNER/REPO/TAG/FILENAME. TARGET is a release\n"
             "target PROVIDER/OWNER/REPO[/TAG][/SELECTOR] or a URL. Without TAG, gtr uses\n"
-            "the latest release. SELECTOR is an extension such as .tar.gz (like --ext) or\n"
-            "a quoted asset-name pattern such as '*musl*.tar.gz' (* ? [...], any case).\n\n"
+            "the newest stable release (--pre includes pre-releases). SELECTOR is an\n"
+            "extension such as .tar.gz (like --ext) or a quoted asset-name pattern such as\n"
+            "'*musl*.tar.gz' (* ? [...], any case).\n\n"
             "gtr picks the release asset for this machine (OS, architecture, Linux libc);\n"
             "--ext, --os, --arch, --asset-name, and a pattern narrow or override that choice.\n"
             "Patterns never pick an asset for another platform; use --os/--arch for that.\n"
@@ -882,6 +900,9 @@ def _parser() -> ArgumentParser:
             "  gtr download --os macos --arch arm64 github/OWNER/REPO\n"
             "  gtr download --dry-run https://github.com/OWNER/REPO/releases/tag/v1.0.0\n\n"
             "Tags may contain '/': github/OWNER/REPO/cli/v1.2.0/.zip uses tag cli/v1.2.0.\n"
+            "Without TAG, gtr uses the newest stable release; --pre includes pre-releases\n"
+            "(GitHub's flag; on GitLab, tags such as -rc1, b2, or .dev3 and future releases).\n"
+            "A tag in TARGET always wins, pre-release or not. gtr tag latest has no channel.\n"
             "Projects in nested groups (gitlab, direct) end their path with '-', as in GitLab\n"
             "URLs: gitlab/GROUP/SUBGROUP/REPO/-/v1.0.0 names owner GROUP/SUBGROUP.\n"
             "Without a matching release asset, source archive kinds (.zip, .tar.gz; on GitLab\n"
@@ -912,6 +933,9 @@ def _parser() -> ArgumentParser:
             "With -D, PATH is a release target PROVIDER/OWNER/REPO[/TAG][/SELECTOR] or a URL:\n"
             "gtr downloads the asset for this machine into APP_DIR first, then installs it\n"
             "(see gtr download --help for targets).\n"
+            "Without a tag, -D uses the newest stable release; --pre includes pre-releases and\n"
+            "records the prerelease channel, which --update -D keeps (--pre also switches a\n"
+            "stable record). To return to stable, uninstall and install again without --pre.\n"
             "Archives are extracted; installer-like Windows files execute. Successful installs\n"
             "normally remove disposable sources unless --keep-source is set.\n"
             "Files whose names mark another OS, architecture, or libc (e.g. --os/--arch picks,\n"

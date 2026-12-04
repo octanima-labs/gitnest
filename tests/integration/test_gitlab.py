@@ -64,3 +64,10 @@ class TestGlabLifecycle:
         gtr("uninstall", "gitlab-org/cli")
         assert not (BIN_DIR / "glab").exists()
         assert records(GLAB) == []
+
+
+def test_latest_follows_the_stable_channel() -> None:
+    [release] = gtr_yaml("release", "latest", GLAB)
+    assert release["classification"] == "stable"
+    assert dry_run(GLAB)["channel"] == "stable"
+    assert dry_run("--pre", GLAB)["channel"] == "prerelease"

@@ -31,6 +31,7 @@ from .metadata import (
     save_metadata,
 )
 from .platforms import (
+    CHANNEL_PRERELEASE,
     AssetSelectionError,
     Platform,
     SelectionInputs,
@@ -185,6 +186,7 @@ class _UrlPlan:
     old_record: InstallRecord | None
     locked_kind: str | None = None
     pattern: str | None = None
+    prerelease: bool = False
 
 
 @dataclass(frozen=True)
@@ -2025,6 +2027,7 @@ def _plan_url_install(
     install_id: str | None,
     interactive: bool,
     tag: str | None = None,
+    prerelease: bool = False,
 ) -> _UrlPlan:
     target = Remote.parse_target(url)
     remote = require_release_support(target.remote, "Install from URL")
@@ -2058,6 +2061,7 @@ def _plan_url_install(
         if old_kind != INSTALL_SYSTEM_PACKAGE:  # system packages update by download and handoff
             _check_update_kind(old_kind)  # before resolving and downloading anything
         recorded = SelectionInputs.from_record(old_record.data.get("selection"))
+        prerelease = prerelease or (recorded is not None and recorded.channel == CHANNEL_PRERELEASE)
         requested = _selection_requested(target_os, arch, ext, filters) or pattern is not None
         if not requested and recorded is not None and recorded.os:
             target_os, arch, libc, ext, filters = recorded.os, recorded.arch, recorded.libc, recorded.ext, recorded.filters
@@ -2079,6 +2083,7 @@ def _plan_url_install(
         old_record=old_record,
         locked_kind=locked_kind,
         pattern=pattern,
+        prerelease=prerelease,
     )
 
 
@@ -2092,6 +2097,7 @@ def _resolve_plan(plan: _UrlPlan) -> AssetResolution:
         source_archive=plan.source_archive,
         install_packages=True,
         pattern=plan.pattern,
+        prerelease=plan.prerelease,
     )
 
 
@@ -2105,13 +2111,15 @@ def resolve_install_url(
     update: bool = False,
     install_id: str | None = None,
     tag: str | None = None,
+    prerelease: bool = False,
 ) -> AssetResolution:
     """Resolve what :func:`install_from_url` would download, without side effects.
 
-    Used for dry runs. Accepts the same ``url`` forms as :func:`install_from_url`.
-    With ``update=True`` the recorded selection inputs of the old install are
-    applied as they would be for a real update; ``tag`` and ``install_id`` select
-    the old record, and an ambiguous old record raises instead of prompting.
+    Used for dry runs. Accepts the same ``url`` forms and ``prerelease`` as
+    :func:`install_from_url`. With ``update=True`` the recorded selection inputs and
+    channel of the old install are applied as they would be for a real update; ``tag``
+    and ``install_id`` select the old record, and an ambiguous old record raises
+    instead of prompting.
     """
     plan = _plan_url_install(
         url,
@@ -2123,6 +2131,7 @@ def resolve_install_url(
         install_id=install_id,
         interactive=False,
         tag=tag,
+        prerelease=prerelease,
     )
     return _resolve_plan(plan)
 
@@ -2145,6 +2154,7 @@ def install_from_url(
     choose: Callable[[Sequence[AssetInfo]], AssetInfo] | None = None,
     tag: str | None = None,
     ignore_platform: bool = False,
+    prerelease: bool = False,
 ) -> DownloadInstallInfo:
     """Download a GitHub release asset into the trusted layout, then install or update it.
 
@@ -2165,6 +2175,10 @@ def install_from_url(
     :param install_id: old install record ID for updates.
     :param choose: callback that picks one asset when several fit; ties raise without it.
     :param tag: old install record tag for updates.
+    :param prerelease: without a tag in ``url``, include pre-releases when choosing the
+        latest release. The record stores the channel (``stable`` or ``prerelease``);
+        updates keep the recorded channel and ``prerelease=True`` switches it to
+        ``prerelease``. Only a new install without ``prerelease`` returns it to stable.
 
     The install record's ``origin`` is the URL of the downloaded (or reused) asset or
     source archive, not ``url``.
@@ -2187,6 +2201,7 @@ def install_from_url(
         install_id=install_id,
         interactive=sys.stdin.isatty(),
         tag=tag,
+        prerelease=prerelease,
     )
     resolution = _resolve_plan(plan)
     if plan.old_record is not None:
@@ -2226,6 +2241,7 @@ def install_from_url(
             release=resolution.release,
             install_packages=True,
             pattern=plan.pattern,
+            prerelease=plan.prerelease,
         )
     except AssetSelectionError as exc:
         if plan.locked_kind is not None:

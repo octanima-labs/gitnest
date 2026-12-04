@@ -2144,6 +2144,7 @@ def test_install_from_url_installs_latest_platform_asset(monkeypatch, tmp_path) 
         "filters": [],
         "pattern": None,
         "source_url": "https://github.com/apple/swift-protobuf",
+        "channel": "stable",
     }
     assert record["origin"] == "https://example.test/v1.0.0/tool-x86_64-unknown-linux-gnu.tar.gz"
     [item] = list_apps(installed=True).providers[0].owners[0].repos[0].tags[0].items
@@ -3102,3 +3103,67 @@ def test_nested_package_handoff_uses_the_nested_form(monkeypatch, tmp_path) -> N
         install(package, untrusted=True, provider="direct", owner="acme/tools", repo="cli", tag="1.0")
 
     assert "--untrusted --from direct/acme/tools/cli/-/1.0" in str(excinfo.value)
+
+
+# --- release channels -----------------------------------------------------------
+
+
+def _serve_prerelease_list(tmp_path: Path, tag: str) -> None:
+    """Serve ``/releases`` with a draft and the pre-release ``tag`` (newest first)."""
+    assets = _platform_assets(tmp_path)
+    draft = _release_json("v9.9.9", {}) | {"draft": True}
+    pre = _release_json(tag, assets) | {"prerelease": True}
+    responses.get(f"{GITHUB_API}/releases", json=[draft, pre], status=200)
+    for name, content in assets.items():
+        responses.get(f"{GITHUB_API}/releases/assets/{tag}/{name}", body=content, status=200)
+
+
+@responses.activate
+def test_install_from_url_records_the_channel(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _serve_prerelease_list(tmp_path, "v2.0.0-rc1")
+
+    result = install_from_url("github/apple/swift-protobuf", prerelease=True, no_links=True)
+
+    assert result.download.tag_name == "v2.0.0-rc1"
+    [record] = _records(app_dir)
+    assert record["selection"]["channel"] == "prerelease"
+
+
+@pytest.mark.parametrize(("channel", "prerelease", "expected"), [
+    ("prerelease", False, "v2.0.0-rc1"),
+    ("stable", False, "v1.1.0"),
+    (None, False, "v1.1.0"),
+    ("stable", True, "v2.0.0-rc1"),
+])
+@responses.activate
+def test_update_keeps_or_switches_the_channel(monkeypatch, tmp_path, channel, prerelease, expected) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _write_install_record(app_dir, tag="v1.0.0", source_name=TARBALL)
+    selection = {"os": "linux", "arch": "x86_64", "libc": "gnu", "ext": None, "filters": [], "source_url": "u"}
+    if channel is not None:
+        selection["channel"] = channel
+    _set_record_selection(app_dir, selection)
+    _serve_release("releases/latest", "v1.1.0", _platform_assets(tmp_path))
+    _serve_prerelease_list(tmp_path, "v2.0.0-rc1")
+
+    result = install_from_url("github/apple/swift-protobuf", update=True, prerelease=prerelease, no_links=True)
+
+    assert result.update is not None and result.update.new_tag == expected
+    [record] = _records(app_dir)
+    assert record["selection"]["channel"] == ("prerelease" if expected == "v2.0.0-rc1" else "stable")
+
+
+@responses.activate
+def test_dry_run_update_reports_the_recorded_channel(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _write_install_record(app_dir, tag="v1.0.0", source_name=TARBALL)
+    _set_record_selection(app_dir, {"os": "linux", "arch": "x86_64", "libc": "gnu", "channel": "prerelease"})
+    _serve_prerelease_list(tmp_path, "v2.0.0-rc1")
+
+    report = resolve_install_url("github/apple/swift-protobuf", update=True).report()
+
+    assert (report["release"], report["channel"]) == ("v2.0.0-rc1", "prerelease")

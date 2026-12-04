@@ -33,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Custom provider URLs may include a path prefix.
 - GitLab: `gitlab` (gitlab.com) and custom providers with `provider: gitlab` (API at `url/api/v4` or `api_url`) support downloads, `install -D`, updates, `tag`, `release`, and `track`, with GitLab URLs (nested groups before `/-/`), release links selected by the file they deliver (labels shown in `--dry-run` and `release --yaml`), source archives in `.zip`, `.tar.gz`, `.tar.bz2`, and `.tar`, and private projects through the API with `gitlab.token` or `NAME.token`.
 - Release classification `upcoming` for GitLab releases dated in the future.
+- Release channels: without a tag, `download`, `install -D`, updates, and `release latest` use the newest stable release; `--pre` includes pre-releases (GitHub's flag; GitLab tags with pre-release suffixes such as `-rc1`, `b2`, `.dev3`, and future releases, which GitLab lookups classify as `prerelease` and `upcoming`). `install -D` records the channel, and `install --update -D` keeps it.
 - Nested projects in release targets: a `-` segment closes the project path (`gitlab/GROUP/SUBGROUP/REPO/-/TAG`, also in `--from`, lookups, and `track --repo`) for `gitlab`, custom GitLab providers, and `direct`. Nested owners are stored as `GROUP~SUBGROUP` directories and shown as `GROUP/SUBGROUP`.
 
 ## [0.1.0] - 2026-12-04

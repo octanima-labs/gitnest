@@ -2318,3 +2318,65 @@ def test_help_mentions_gitlab(capsys) -> None:
 
     out = " ".join(capsys.readouterr().out.split())
     assert "gitlab.token for gitlab.com" in out and "url/api/v4" in out
+
+
+def test_download_and_install_pass_pre(monkeypatch, tmp_path) -> None:
+    seen: list[object] = []
+
+    def resolve(self, *args, **kwargs):
+        seen.append(kwargs["prerelease"])
+        return AssetResolution(release=_release(), inputs=SelectionInputs(channel="prerelease"), asset=_release().assets[0])
+
+    def fake_resolve_install_url(url, **kwargs):
+        seen.append(kwargs["prerelease"])
+        return AssetResolution(release=_release(), inputs=SelectionInputs(channel="prerelease"), asset=_release().assets[0])
+
+    monkeypatch.setattr(Github, "resolve_asset", resolve)
+    monkeypatch.setattr(cli, "resolve_install_url", fake_resolve_install_url)
+
+    cli.main(["download", "--dry-run", "--pre", "github/apple/swift-protobuf"])
+    cli.main(["install", "-D", "--dry-run", "--pre", "github/apple/swift-protobuf"])
+    cli.main(["download", "--dry-run", "github/apple/swift-protobuf"])
+
+    assert seen == [True, True, False]
+
+
+def test_dry_run_prints_the_channel(monkeypatch, capsys) -> None:
+    release = _release()
+    resolution = AssetResolution(release=release, inputs=SelectionInputs(channel="prerelease"), asset=release.assets[0])
+    monkeypatch.setattr(Github, "resolve_asset", lambda self, *args, **kwargs: resolution)
+
+    cli.main(["download", "--dry-run", "--pre", "github/apple/swift-protobuf"])
+
+    assert "Channel: prerelease" in capsys.readouterr().out
+
+
+def test_install_pre_requires_download(capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["install", "--pre", "./app.zip"])
+    assert exc.value.code == 1
+    assert "--pre requires -D/--download" in capsys.readouterr().err
+
+
+def test_release_latest_pre(monkeypatch, capsys) -> None:
+    seen: list[bool] = []
+
+    def release_for(self, tag, prerelease=False):
+        seen.append(prerelease)
+        return _release()
+
+    monkeypatch.setattr(Github, "_release_for", release_for)
+
+    cli.main(["release", "latest", "--pre", "github/apple/swift-protobuf"])
+    cli.main(["release", "latest", "github/apple/swift-protobuf"])
+
+    assert seen == [True, False]
+    assert capsys.readouterr().out.count("v1.0.0 stable") == 2
+
+
+def test_help_describes_channels(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["install", "--help"])
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert "--pre" in out and "uninstall" in out and "without --pre" in out

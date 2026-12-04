@@ -998,7 +998,7 @@ def test_download_asset_selects_host_platform_without_ext(monkeypatch, tmp_path)
 
     assert result.filename == "tool-x86_64-unknown-linux-gnu.tar.gz"
     assert result.reused is False
-    assert result.selection == SelectionInputs(os="linux", arch="x86_64", libc="gnu", ext=None, filters=())
+    assert result.selection == SelectionInputs(os="linux", arch="x86_64", libc="gnu", ext=None, filters=(), channel="stable")
 
 
 @responses.activate
@@ -1101,6 +1101,7 @@ def test_download_reuse_rejects_size_mismatch(monkeypatch, tmp_path) -> None:
 def test_latest_download_without_releases_reports_no_releases(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     responses.get(LATEST_URL, json={"message": "Not Found"}, status=404)
+    responses.get("https://api.github.com/repos/apple/swift-protobuf/releases", json=[])
 
     with pytest.raises(ValueError, match="has no published releases") as exc:
         Github(owner="apple", repo="swift-protobuf").download_asset()
@@ -1823,7 +1824,7 @@ def test_gitlab_latest_download_goes_through_the_api_with_the_token(monkeypatch,
     responses.get(f"{GL_API}/releases/{GL_TAG}", json=_gl_release())
     responses.get(f"{GL_API}/releases/{GL_TAG}/downloads/glab_1.135.0_linux_amd64.tar.gz", body=b"glab")
 
-    result = Remote.parse_target("gitlab/gitlab-org/cli").remote.download_asset()  # type: ignore[attr-defined]
+    result = Remote.parse_target("gitlab/gitlab-org/cli").remote.download_asset(prerelease=True)  # type: ignore[attr-defined]
 
     assert result.path == tmp_path.joinpath("gitlab", "gitlab-org", "cli", GL_TAG, "glab_1.135.0_linux_amd64.tar.gz")
     assert result.path.read_bytes() == b"glab"
@@ -1922,7 +1923,7 @@ def test_gitlab_tags_and_commits(monkeypatch) -> None:
 @responses.activate
 def test_gitlab_project_without_releases(monkeypatch) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf())
-    responses.get(f"{GL_API}/releases/permalink/latest", status=404, json={"message": "404 Not found"})
+    responses.get(f"{GL_API}/releases?per_page=100", json=[])
 
     with pytest.raises(ValueError, match="no published releases") as excinfo:
         remotes.remote_for("gitlab", "gitlab-org", "cli").resolve_asset()  # type: ignore[attr-defined]
@@ -1940,3 +1941,106 @@ def test_gitlab_error_explanations(monkeypatch) -> None:
     assert "Private projects need gitlab.token" in missing
     assert limited is not None and "gitlab API rate limit exceeded" in limited and "gitlab.token" in limited
     assert rejected is not None and "Check gitlab.token" in rejected
+
+
+# --- release channels -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tag",
+    ["v2.0.0-rc1", "1.2.0rc1", "1.2.0b2", "1.0a1", "1.2.0.dev3", "v1.0.0-beta.2", "v1.0.0-nightly.20261201",
+     "1.0.0-alpha+001", "2.0-preview3", "v1.0.0-SNAPSHOT"],
+)
+def test_prerelease_tags(tag: str) -> None:
+    assert remotes.is_prerelease_tag(tag)
+
+
+@pytest.mark.parametrize(
+    "tag", ["v1.135.0", "v19.5.5", "INKSCAPE_1_4", "1.23.2", "v1.0.0+build.rc", "release-candidate", "hatchling-v1.33.0"]
+)
+def test_stable_tags(tag: str) -> None:
+    assert not remotes.is_prerelease_tag(tag)
+
+
+def test_selection_inputs_round_trip_channel() -> None:
+    inputs = SelectionInputs(os="linux", channel="prerelease")
+
+    assert SelectionInputs.from_record(inputs.as_record()) == inputs
+    assert SelectionInputs.from_record({"os": "linux"}).channel is None  # type: ignore[union-attr]
+
+
+def _gh_release(tag: str, *, prerelease: bool = False, draft: bool = False) -> dict:
+    payload = _release_payload(prerelease=prerelease, draft=draft)
+    payload["tag_name"] = tag
+    payload["assets"] = [_asset_payload(1, "tool-x86_64-unknown-linux-gnu.tar.gz")]
+    return payload
+
+
+GH_RELEASES = "https://api.github.com/repos/apple/swift-protobuf/releases"
+
+
+@responses.activate
+def test_github_channels(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    responses.get(LATEST_URL, json=_gh_release("v1.9.0"))
+    responses.get(GH_RELEASES, json=[_gh_release("v2.1.0", draft=True), _gh_release("v2.0.0-rc1", prerelease=True)])
+    github = Github(owner="apple", repo="swift-protobuf")
+
+    stable = github.resolve_asset()
+    pre = github.resolve_asset(prerelease=True)
+
+    assert (stable.release.tag_name, stable.inputs.channel, stable.report()["channel"]) == ("v1.9.0", "stable", "stable")
+    assert (pre.release.tag_name, pre.inputs.channel) == ("v2.0.0-rc1", "prerelease")
+
+
+@responses.activate
+def test_explicit_tags_ignore_the_channel(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    responses.get(f"{GH_RELEASES}/tags/v2.0.0-rc1", json=_gh_release("v2.0.0-rc1", prerelease=True))
+
+    resolution = Github(owner="apple", repo="swift-protobuf").resolve_asset("v2.0.0-rc1")
+
+    assert resolution.release.tag_name == "v2.0.0-rc1"
+
+
+@responses.activate
+def test_github_only_prereleases(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    responses.get(LATEST_URL, json={"message": "Not Found"}, status=404)
+    responses.get(GH_RELEASES, json=[_gh_release("v2.0.0-rc1", prerelease=True)])
+
+    with pytest.raises(ValueError, match="has only pre-releases. Pass --pre") as excinfo:
+        Github(owner="apple", repo="swift-protobuf").resolve_asset()
+    assert "github/apple/swift-protobuf/TAG" in str(excinfo.value)
+
+
+@responses.activate
+def test_github_prerelease_channel_without_releases(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    responses.get(GH_RELEASES, json=[_gh_release("v3", draft=True)])
+
+    with pytest.raises(ValueError, match="has no published releases"):
+        Github(owner="apple", repo="swift-protobuf").resolve_asset(prerelease=True)
+
+
+@responses.activate
+def test_gitlab_channels_and_classification(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    releases = [_gl_release("v3.0.0", upcoming=True), _gl_release("v2.0.0-rc1"), _gl_release(GL_TAG)]
+    responses.get(f"{GL_API}/releases?per_page=100", json=releases)
+    responses.get(f"{GL_API}/releases/permalink/latest", json=_gl_release("v2.0.0-rc1"))
+    gitlab = remotes.remote_for("gitlab", "gitlab-org", "cli")
+
+    assert [release.classification for release in gitlab.list_releases()] == ["upcoming", "prerelease", "stable"]
+    assert gitlab.get_latest_release().tag_name == GL_TAG
+    assert gitlab.get_latest_release(prerelease=True).tag_name == "v2.0.0-rc1"
+
+
+@responses.activate
+def test_gitlab_only_prereleases(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    responses.get(f"{GL_API}/releases?per_page=100", json=[_gl_release("v2.0.0-rc1")])
+
+    with pytest.raises(ValueError, match="only pre-releases. Pass --pre") as excinfo:
+        remotes.remote_for("gitlab", "gitlab-org", "cli").resolve_asset()  # type: ignore[attr-defined]
+    assert "gitlab/gitlab-org/cli/TAG" in str(excinfo.value)

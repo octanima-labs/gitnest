@@ -16,6 +16,8 @@ from . import ui
 from .config import CONF
 from .config import app_dir as config_app_dir
 from .platforms import (
+    CHANNEL_PRERELEASE,
+    CHANNEL_STABLE,
     COMPOUND_ASSET_EXTENSIONS,
     AssetPreferences,
     Platform,
@@ -261,6 +263,7 @@ class AssetResolution:
         )
         return {
             "release": self.release.tag_name,
+            "channel": self.inputs.channel,
             "platform": None
             if platform is None
             else {"os": platform.os, "arch": platform.arch, "libc": platform.libc},
@@ -277,6 +280,33 @@ class AssetResolution:
             "preference_notes": list(self.selection.preference_notes) if self.selection is not None else [],
             "assets": assets,
         }
+
+
+_PRERELEASE_TAG = re.compile(
+    r"\d[-._]?(?:alpha|beta|rc|pre|preview|dev|nightly|snapshot|canary)(?:[-._]?\d+)*(?=$|[.\-+])"
+    r"|\d(?:a|b|c|rc)\d+(?=$|[.\-+])",
+    re.IGNORECASE,
+)
+
+
+def is_prerelease_tag(tag: str) -> bool:
+    """Return whether ``tag`` has a pre-release version suffix.
+
+    A version number followed (directly or after ``-``, ``.``, or ``_``) by ``alpha``,
+    ``beta``, ``rc``, ``pre``, ``preview``, ``dev``, ``nightly``, ``snapshot``, or
+    ``canary`` (optionally numbered), or directly by ``a``/``b``/``c``/``rc`` and a number
+    (PEP 440), at the end of the tag or before ``.``, ``-``, or ``+``. Used for GitLab,
+    which has no pre-release flag: ``v2.0.0-rc1``, ``1.2.0b2``, ``1.2.0.dev3``.
+    """
+    return _PRERELEASE_TAG.search(tag) is not None
+
+
+class NoReleaseError(ValueError):
+    """No release fits the requested channel; ``only_prereleases`` when pre-releases exist."""
+
+    def __init__(self, message: str, *, only_prereleases: bool = False) -> None:
+        super().__init__(message)
+        self.only_prereleases = only_prereleases
 
 
 def _conf_roots() -> set[str]:
@@ -798,7 +828,8 @@ class Remote:
     def list_releases(self) -> list[ReleaseInfo]:
         raise NotImplementedError
 
-    def get_latest_release(self) -> ReleaseInfo:
+    def get_latest_release(self, prerelease: bool = False) -> ReleaseInfo:
+        """Return the newest stable release, or with ``prerelease=True`` the newest including pre-releases."""
         raise NotImplementedError
 
     def get_release(self, tag: str) -> ReleaseInfo:
@@ -899,12 +930,24 @@ class ReleaseRemote(Remote):
             raise ValueError(f"No release asset matches extension: {ext}")
         return archive_ext
 
-    def _no_release_error(self) -> ValueError:
+    def _no_release_error(self, *, only_prereleases: bool = False) -> ValueError:
         owner, repo = self._repo_path()
+        example = format_target(self.name or GITHUB, owner, repo, "TAG")
+        if only_prereleases:
+            return ValueError(
+                f"Repository {owner}/{repo} has only pre-releases. Pass --pre to include them, "
+                f"or use a release target with a tag, such as {example}"
+            )
         return ValueError(
             f"Repository {owner}/{repo} has no published releases (or does not exist). "
-            f"Use a release target with a tag, such as {format_target(self.name or GITHUB, owner, repo, 'TAG')}"
+            f"Use a release target with a tag, such as {example}"
         )
+
+    def _has_prereleases(self) -> bool:
+        try:
+            return any(release.classification != RELEASE_DRAFT for release in self.list_releases())
+        except requests.HTTPError:
+            return False
 
     @staticmethod
     def _filename_from_url(url: str) -> str:
@@ -986,15 +1029,19 @@ class ReleaseRemote(Remote):
             raise
         log.debug("Wrote %s", path)
 
-    def _release_for(self, tag: str | None) -> ReleaseInfo:
+    def _release_for(self, tag: str | None, prerelease: bool = False) -> ReleaseInfo:
+        """Return release ``tag``, else the latest release of the channel (see :meth:`get_latest_release`)."""
         if tag is not None:
             return self.get_release(tag)
         try:
-            return self.get_latest_release()
+            return self.get_latest_release(prerelease=prerelease)
+        except NoReleaseError as exc:
+            raise self._no_release_error(only_prereleases=exc.only_prereleases) from exc
         except requests.HTTPError as exc:
             if exc.response is None or exc.response.status_code != 404:
                 raise
-            raise self._no_release_error() from exc
+            only = not prerelease and self._has_prereleases()
+            raise self._no_release_error(only_prereleases=only) from exc
 
     def resolve_asset(
         self,
@@ -1009,23 +1056,25 @@ class ReleaseRemote(Remote):
         preferences: AssetPreferences | None = None,
         install_packages: bool = False,
         pattern: str | None = None,
+        prerelease: bool = False,
     ) -> AssetResolution:
         """Resolve what :meth:`download_asset` would fetch, without downloading.
 
         See :meth:`download_asset` for the parameters.
         """
+        channel = CHANNEL_PRERELEASE if prerelease else CHANNEL_STABLE
         normalized_ext = normalize_ext(ext) if ext else None
         asset_pattern = normalize_pattern(pattern)
         if filename is not None and (normalized_ext or filters or platform or source_archive or asset_pattern):
             raise ValueError("An exact asset filename cannot be combined with ext, platform, pattern, or asset filters")
         if source_archive and asset_pattern is not None:
             raise ValueError("A source archive download cannot be combined with an asset-name pattern")
-        resolved_release = release or self._release_for(tag)
+        resolved_release = release or self._release_for(tag, prerelease)
 
         if filename is not None:
             for item in resolved_release.assets:
                 if item.name == filename:
-                    return AssetResolution(release=resolved_release, inputs=SelectionInputs(), asset=item)
+                    return AssetResolution(release=resolved_release, inputs=SelectionInputs(channel=channel), asset=item)
             raise ValueError(f"Release {resolved_release.tag_name} has no asset named {filename}")
 
         if source_archive:
@@ -1033,7 +1082,7 @@ class ReleaseRemote(Remote):
                 raise ValueError("A source archive download requires an extension")
             return AssetResolution(
                 release=resolved_release,
-                inputs=SelectionInputs(ext=normalized_ext),
+                inputs=SelectionInputs(ext=normalized_ext, channel=channel),
                 source_url=self._source_archive_url(resolved_release, normalized_ext),
             )
 
@@ -1057,6 +1106,7 @@ class ReleaseRemote(Remote):
             ext=normalized_ext,
             filters=selection.filters,
             pattern=asset_pattern,
+            channel=channel,
         )
         source_url: str | None = None
         archive_ext = ".tar.gz" if normalized_ext == ".tgz" else normalized_ext
@@ -1084,6 +1134,7 @@ class ReleaseRemote(Remote):
         preferences: AssetPreferences | None = None,
         install_packages: bool = False,
         pattern: str | None = None,
+        prerelease: bool = False,
     ) -> DownloadInfo:
         """Download a release asset or source archive into ``APP_DIR/provider/owner/repo/tag/filename``.
 
@@ -1107,6 +1158,8 @@ class ReleaseRemote(Remote):
             applied before platform selection. A literal known extension at its end sets
             ``ext``. A pattern never falls back to the source archive and cannot be
             combined with ``filename`` or ``source_archive``.
+        :param prerelease: without ``tag``, include pre-releases when choosing the latest
+            release (the ``prerelease`` channel); explicit tags ignore it.
         """
         resolution = self.resolve_asset(
             tag,
@@ -1119,6 +1172,7 @@ class ReleaseRemote(Remote):
             preferences=preferences,
             install_packages=install_packages,
             pattern=pattern,
+            prerelease=prerelease,
         )
         if resolution.asset is None and resolution.source_url is not None:
             if resolution.inputs.ext is None:
@@ -1343,8 +1397,17 @@ class Github(ReleaseRemote):
     def list_releases(self) -> list[ReleaseInfo]:
         return [self._release_info(release) for release in self._get(f"{self._repo_api()}/releases").json()]
 
-    def get_latest_release(self) -> ReleaseInfo:
-        return self._release_info(self._get(f"{self._repo_api()}/releases/latest").json())
+    def get_latest_release(self, prerelease: bool = False) -> ReleaseInfo:
+        """Return GitHub's latest release, or with ``prerelease=True`` the newest non-draft release.
+
+        :raises NoReleaseError: with ``prerelease=True`` when the repository has no non-draft release.
+        """
+        if not prerelease:
+            return self._release_info(self._get(f"{self._repo_api()}/releases/latest").json())
+        for release in self.list_releases():
+            if release.classification != RELEASE_DRAFT:
+                return release
+        raise NoReleaseError("Repository has no published releases")
 
     def get_release(self, tag: str) -> ReleaseInfo:
         if not tag:
@@ -1486,10 +1549,16 @@ class Gitlab(ReleaseRemote):
             url=str(links.get("self") or f"{self.url}/-/releases/{quote(tag, safe='')}"),
             created_at=str(release["created_at"]) if release.get("created_at") is not None else None,
             published_at=str(release["released_at"]) if release.get("released_at") is not None else None,
-            classification=RELEASE_UPCOMING if release.get("upcoming_release") else RELEASE_STABLE,
+            classification=self._classification(release, tag),
             assets=tuple(self._link_asset(link, tag) for link in assets.get("links") or ()),
             raw=release,
         )
+
+    @staticmethod
+    def _classification(release: Mapping[str, Any], tag: str) -> str:
+        if release.get("upcoming_release"):
+            return RELEASE_UPCOMING
+        return RELEASE_PRERELEASE if is_prerelease_tag(tag) else RELEASE_STABLE
 
     def _tag_info(self, tag: Mapping[str, Any]) -> TagInfo:
         commit = tag.get("commit") or {}
@@ -1560,9 +1629,20 @@ class Gitlab(ReleaseRemote):
     def list_releases(self) -> list[ReleaseInfo]:
         return [self._release_info(release) for release in self._get(f"{self._project_api()}/releases?per_page=100").json()]
 
-    def get_latest_release(self) -> ReleaseInfo:
-        """Return the release GitLab reports as latest (newest ``released_at``), pre-release or not."""
-        return self._release_info(self._get(f"{self._project_api()}/releases/permalink/latest").json())
+    def get_latest_release(self, prerelease: bool = False) -> ReleaseInfo:
+        """Return the newest ``stable`` release, or with ``prerelease=True`` the release GitLab reports as latest.
+
+        Stable excludes upcoming releases and tags with a pre-release suffix (:func:`is_prerelease_tag`).
+
+        :raises NoReleaseError: when no stable release exists; ``only_prereleases`` if other releases do.
+        """
+        if prerelease:
+            return self._release_info(self._get(f"{self._project_api()}/releases/permalink/latest").json())
+        releases = self.list_releases()
+        for release in releases:
+            if release.classification == RELEASE_STABLE:
+                return release
+        raise NoReleaseError("Project has no stable releases", only_prereleases=bool(releases))
 
     def get_release(self, tag: str) -> ReleaseInfo:
         if not tag:
