@@ -1962,6 +1962,43 @@ def test_install_command_passes_origin(argv, expected, monkeypatch, tmp_path) ->
     assert {key: called[key] for key in expected} == expected
 
 
+def test_install_from_nested_target_passes_the_nested_owner(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_install(path: str, **kwargs: object) -> InstallInfo:
+        called.update(kwargs)
+        return InstallInfo(source_path=Path(path), destination=tmp_path, extracted_paths=(), kind="appimage")
+
+    monkeypatch.setattr(cli, "install", fake_install)
+
+    cli.main(["install", "--untrusted", "--from", "direct/acme/tools/cli/-/1.0", "cli.AppImage"])
+
+    assert {key: called[key] for key in ("provider", "owner", "repo", "tag")} == {
+        "provider": "direct",
+        "owner": "acme/tools",
+        "repo": "cli",
+        "tag": "1.0",
+    }
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["install", "direct/acme/tools/cli/-/1.0"], "gtr install --untrusted --from direct/acme/tools/cli/-/1.0 PATH"),
+        (["download", "direct/acme/tools/cli/-/1.0"], "gtr install --untrusted --from direct/acme/tools/cli/-/TAG PATH"),
+        (["download", "github/a/b/c/-/v1"], "Provider github does not support nested groups: a/b"),
+        (["download", "gitlab/a/b/c/-/v1"], "Download is not implemented for provider: gitlab"),
+        (["install", "--untrusted", "--from", "github/a/b/c/-/v1", "x.zip"], "does not support nested groups"),
+    ],
+)
+def test_nested_targets_on_the_cli(argv, expected, capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+
+    assert exc.value.code == 1
+    assert expected in " ".join(capsys.readouterr().err.split())
+
+
 def test_install_confirm_passes_origin(monkeypatch, tmp_path) -> None:
     called: dict[str, object] = {}
 
@@ -2241,3 +2278,19 @@ def test_install_help_describes_launcher_name_question(capsys) -> None:
     out = " ".join(capsys.readouterr().out.split())
     assert "then each launcher name" in out
     assert "-q, --quiet" in out
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (["download"], "gitlab/GROUP/SUBGROUP/REPO/-/v1.0.0"),
+        (["install"], "direct/GROUP/SUB/APP/-/TAG"),
+        (["release"], "gitlab/GROUP/SUB/REPO/-/TAG"),
+        (["uninstall"], "SUBGROUP/REPO"),
+    ],
+)
+def test_help_describes_nested_projects(command, expected, capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main([*command, "--help"])
+
+    assert expected in " ".join(capsys.readouterr().out.split())

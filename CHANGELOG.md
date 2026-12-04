@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **BREAKING** `gtr track` takes `--repo PROVIDER/OWNER/REPO` for commit IDs instead of `--owner`/`--repo`; `--url` is gone (pass commit URLs as arguments).
 - **BREAKING** URLs resolve to `github`, `gitlab`, or `gitea` only on `github.com`, `gitlab.com`, or `gitea.com`. Other hosts need a custom provider entry; the error shows the entry to add.
 - **BREAKING** A custom provider's `provider` must be `github`, `gitlab`, or `gitea`.
+- `gtr uninstall NAME` matches any trailing part of `PROVIDER/OWNER/REPO` made of whole segments; owners can no longer contain `~`.
 - Tokens are sent per request and only to their instance's web and API hosts, never to download hosts.
 - Release assets and source archives download through the provider API; file names and recorded origins keep the browser URLs.
 - HTTP error explanations name the provider instance and its token key.
@@ -29,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Per-instance tokens: `NAME.token` for a custom provider `NAME`.
 - Private repositories download with a token that grants access.
 - Custom provider URLs may include a path prefix.
+- Nested projects in release targets: a `-` segment closes the project path (`gitlab/GROUP/SUBGROUP/REPO/-/TAG`, also in `--from`, lookups, and `track --repo`) for `gitlab`, custom GitLab providers, and `direct`. Nested owners are stored as `GROUP~SUBGROUP` directories and shown as `GROUP/SUBGROUP`.
 
 ## [0.1.0] - 2026-12-04
 

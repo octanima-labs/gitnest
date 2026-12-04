@@ -1588,3 +1588,103 @@ def test_explain_http_error_uses_the_first_url_of_a_redirect(monkeypatch) -> Non
 
     assert remotes.explain_http_error(error) is not None
     assert remotes.explain_http_error(_http_error("https://objects.example.test/blob", 404)) is None
+
+
+# --- nested owners --------------------------------------------------------------
+
+
+def test_owner_directory_names_round_trip() -> None:
+    assert remotes.owner_dir_name("acme") == "acme"
+    assert remotes.owner_dir_name("gitlab-org/security-products/analyzers") == "gitlab-org~security-products~analyzers"
+    assert remotes.owner_from_dir("gitlab-org~security-products~analyzers") == "gitlab-org/security-products/analyzers"
+
+
+@pytest.mark.parametrize("owner", ["ac~me", "a//b", "a/../b", "/a", "a/"])
+def test_owner_directory_names_reject_invalid_segments(owner: str) -> None:
+    with pytest.raises(ValueError):
+        remotes.owner_dir_name(owner)
+
+
+def test_release_dir_keeps_nested_owners_at_one_level(tmp_path) -> None:
+    path = remotes.release_dir(tmp_path, "direct", "acme/tools", "cli", "rel/1.0")
+
+    assert path == tmp_path.joinpath("direct", "acme~tools", "cli", "rel-1.0")
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (("github", "o", "r", None), "github/o/r"),
+        (("github", "o", "r", "v1"), "github/o/r/v1"),
+        (("gitlab", "a/b", "c", None), "gitlab/a/b/c/-"),
+        (("direct", "acme/tools", "cli", "TAG"), "direct/acme/tools/cli/-/TAG"),
+    ],
+)
+def test_format_target_writes_the_nested_form(args, expected: str) -> None:
+    assert remotes.format_target(*args) == expected
+
+
+def test_check_owner_accepts_nested_groups_by_provider_type(monkeypatch) -> None:
+    monkeypatch.setattr(
+        remotes,
+        "CONF",
+        _conf(**{"lab.url": "https://lab.test", "lab.provider": "gitlab", "tea.url": "https://tea.test", "tea.provider": "gitea"}),
+    )
+    registry = remotes.providers()
+
+    for name in ("gitlab", "lab", "direct"):
+        assert remotes.check_owner(registry[name], "a/b") == "a/b"
+    for name in ("github", "gitea", "tea"):
+        with pytest.raises(ValueError, match=f"Provider {name} does not support nested groups: a/b"):
+            remotes.check_owner(registry[name], "a/b")
+    with pytest.raises(ValueError, match="'ac~me'"):
+        remotes.check_owner(registry["direct"], "ac~me")
+
+
+@pytest.mark.parametrize(
+    ("text", "owner", "repo", "tag", "ext", "pattern"),
+    [
+        ("gitlab/a/b/c/-", "a/b", "c", None, None, None),
+        ("gitlab/a/b/c/-/v1.0", "a/b", "c", "v1.0", None, None),
+        ("gitlab/a/b/c/-/cli/v1.0/.zip", "a/b", "c", "cli/v1.0", ".zip", None),
+        ("gitlab/a/b/c/-/.tar.gz", "a/b", "c", None, ".tar.gz", None),
+        ("gitlab/a/b/c/d/-/v1/*musl*", "a/b/c", "d", "v1", None, "*musl*"),
+        ("direct/acme/tools/cli/-/1.0", "acme/tools", "cli", "1.0", None, None),
+        ("github/o/r/-/v1.2.0", "o", "r", "v1.2.0", None, None),
+        ("gitlab/a/b/c/v1", "a", "b", "c/v1", None, None),
+    ],
+)
+def test_parse_nested_release_targets(monkeypatch, text, owner, repo, tag, ext, pattern) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+
+    target = Remote.parse_target(text)
+
+    assert target.remote._repo_path() == (owner, repo)
+    assert (target.tag, target.ext, target.pattern, target.latest) == (tag, ext, pattern, tag is None)
+
+
+@pytest.mark.parametrize("text", ["gitlab/c/-/v1", "gitlab/-/v1", "gitlab/a/b/-/v1/-/v2", "gitlab/a/b/-/-"])
+def test_parse_target_rejects_misplaced_separators(monkeypatch, text: str) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+
+    with pytest.raises(ValueError, match="PROVIDER/GROUP/.../REPO/-") as excinfo:
+        Remote.parse_target(text)
+    assert "PROVIDER/OWNER/REPO[/TAG][/SELECTOR]" in str(excinfo.value)
+
+
+def test_parse_target_rejects_nested_github_owner_and_tilde(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+
+    with pytest.raises(ValueError, match="github does not support nested groups"):
+        Remote.parse_target("github/a/b/c/-/v1")
+    with pytest.raises(ValueError, match="'ac~me'"):
+        Remote.parse_target("direct/ac~me/tool/1.0")
+
+
+def test_nested_direct_hint_uses_the_nested_form(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+
+    target = Remote.parse_target("direct/acme/tools/cli/-/1.0")
+
+    with pytest.raises(ValueError, match="--from direct/acme/tools/cli/-/TAG PATH"):
+        remotes.require_release_support(target.remote, "Download")

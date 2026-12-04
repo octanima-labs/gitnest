@@ -45,6 +45,9 @@ from .remotes import (
     PARTIAL_SUFFIX,
     ReleaseRemote,
     Remote,
+    check_owner,
+    format_target,
+    owner_from_dir,
     path_segment,
     providers,
     release_dir,
@@ -287,8 +290,10 @@ def _untrusted_context(
 ) -> _InstallContext:
     if provider is None or owner is None or repo is None or tag is None:
         raise ValueError("provider, owner, repo, and tag are required for untrusted installs")
-    if provider not in providers():
-        raise ValueError(f"Unknown provider: {provider}. Known providers: {', '.join(sorted(providers()))}")
+    registry = providers()
+    if provider not in registry:
+        raise ValueError(f"Unknown provider: {provider}. Known providers: {', '.join(sorted(registry))}")
+    check_owner(registry[provider], owner)
     return _InstallContext(
         destination=release_dir(_app_dir(), provider, owner, repo, tag),
         provider=provider,
@@ -324,7 +329,7 @@ def _install_context(
     return _InstallContext(
         destination=resolved_source.parent,
         provider=provider_part,
-        owner=owner_part,
+        owner=owner_from_dir(owner_part),
         repo=repo_part,
         tag=tag_part,
     )
@@ -803,7 +808,7 @@ def _scan_downloads(groups: _ListGroups, app_dir: Path) -> None:
                     _add_list_item(
                         groups,
                         provider=provider,
-                        owner=owner_path.name,
+                        owner=owner_from_dir(owner_path.name),
                         repo=repo_path.name,
                         tag=tag_path.name,
                         tag_path=tag_path,
@@ -1542,7 +1547,7 @@ def _local_package_error(
         return ValueError(f"gtr does not install system packages, and {exc}.")
     context: str | None = None
     if untrusted:
-        context = f"{provider or 'PROVIDER'}/{owner or 'OWNER'}/{repo or 'REPO'}/{tag or 'TAG'}"
+        context = format_target(provider or "PROVIDER", owner or "OWNER", repo or "REPO", tag or "TAG")
     else:
         try:
             _install_context(path)

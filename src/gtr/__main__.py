@@ -29,6 +29,7 @@ from .remotes import (
     Remote,
     TagInfo,
     explain_http_error,
+    format_target,
     require_release_support,
 )
 from .utils import (
@@ -619,7 +620,7 @@ def _install(args: Namespace) -> None:
         target = Remote.parse_release_target(args.path)
         if target.remote.name == DIRECT:
             direct_owner, direct_repo = target.remote._repo_path()
-            context = f"direct/{direct_owner}/{direct_repo}/{target.tag or 'TAG'}"
+            context = format_target(DIRECT, direct_owner, direct_repo, target.tag or "TAG")
             raise ValueError(
                 f"PATH is a release target: {args.path}. Direct apps are downloaded manually; install the "
                 f"downloaded file with: gtr install --untrusted --from {context} PATH"
@@ -787,6 +788,7 @@ def _parser() -> ArgumentParser:
     lookup_epilog = (
         "TARGET is a release target such as github/astral-sh/uv (with /TAG for get) or a URL;\n"
         "custom providers such as GitHub Enterprise instances work the same way.\n"
+        "Projects in nested groups end with '-': gitlab/GROUP/SUB/REPO/-/TAG.\n"
         "Tags match exactly: v1.2.0 is not 1.2.0."
     )
     tag = subparsers.add_parser(
@@ -877,6 +879,8 @@ def _parser() -> ArgumentParser:
             "  gtr download --os macos --arch arm64 github/OWNER/REPO\n"
             "  gtr download --dry-run https://github.com/OWNER/REPO/releases/tag/v1.0.0\n\n"
             "Tags may contain '/': github/OWNER/REPO/cli/v1.2.0/.zip uses tag cli/v1.2.0.\n"
+            "Projects in nested groups (gitlab, direct) end their path with '-', as in GitLab\n"
+            "URLs: gitlab/GROUP/SUBGROUP/REPO/-/v1.0.0 names owner GROUP/SUBGROUP.\n"
             "Without a matching release asset, .zip/.tar.gz extensions (not patterns) fall\n"
             "back to the source archive. PROVIDER is github or a configured custom provider.\n"
             "direct (apps without a supported forge) has no downloads: download the file\n"
@@ -970,7 +974,8 @@ def _parser() -> ArgumentParser:
         "--from",
         dest="from_target",
         metavar="PROVIDER/OWNER/REPO/TAG",
-        help="release that an --untrusted source belongs to; with --update, TAG is the new tag",
+        help="release that an --untrusted source belongs to; with --update, TAG is the new tag; "
+        "nested owners end the project with '-': direct/GROUP/SUB/APP/-/TAG",
     )
     install_parser.add_argument(
         "--origin",
@@ -1033,7 +1038,8 @@ def _parser() -> ArgumentParser:
     uninstall_parser.add_argument(
         "name",
         metavar="NAME",
-        help="PROVIDER/OWNER/REPO, or OWNER/REPO or a repository name that identifies one repository",
+        help="PROVIDER/OWNER/REPO, or any trailing part of whole segments (OWNER/REPO, SUBGROUP/REPO, "
+        "or the repository name) that identifies one repository",
     )
     uninstall_parser.set_defaults(func=_uninstall)
 

@@ -56,6 +56,13 @@ BUILTIN_API_URLS = {
 DEFAULT_API_PATHS = {GITHUB: "/api/v3", GITLAB: "/api/v4", GITEA: "/api/v1"}
 """API location of a custom provider without ``api_url``, relative to its ``url``."""
 TARGET_FORM = "PROVIDER/OWNER/REPO[/TAG][/SELECTOR]"
+NESTED_TARGET_FORM = "PROVIDER/GROUP/.../REPO/-[/TAG][/SELECTOR]"
+NESTED_SEPARATOR = "-"
+"""Target segment that closes a nested project path, as ``/-/`` does in GitLab URLs."""
+NESTED_OWNER_TYPES = frozenset({GITLAB, DIRECT})
+"""Provider types whose owners may span several segments (nested groups)."""
+OWNER_DIR_SEPARATOR = "~"
+"""Joins nested owner segments in directory names; invalid in forge path names."""
 PATTERN_CHARS = frozenset("*?[")
 RELEASE_DRAFT = "draft"
 RELEASE_PRERELEASE = "prerelease"
@@ -356,7 +363,7 @@ def require_release_support(remote: Remote, command: str) -> ReleaseRemote:
     if remote.name == DIRECT:
         context = "direct/OWNER/REPO/TAG"
         if remote._owner and remote._repo:
-            context = f"direct/{remote._owner}/{remote._repo}/TAG"
+            context = format_target(DIRECT, remote._owner, remote._repo, "TAG")
         raise ValueError(
             f"{command} is not available for the direct provider: direct apps are downloaded manually "
             f"and have no forge to query. Install the downloaded file with: "
@@ -377,11 +384,57 @@ def tag_dir_name(tag: str) -> str:
     return path_segment(tag.replace("/", "-"), "tag")
 
 
+def _owner_segments(owner: str) -> list[str]:
+    segments = owner.split("/")
+    for segment in segments:
+        path_segment(segment, "owner")
+        if OWNER_DIR_SEPARATOR in segment:
+            raise ValueError(f"Invalid owner segment {segment!r}: owners cannot contain {OWNER_DIR_SEPARATOR!r}")
+    return segments
+
+
+def owner_dir_name(owner: str) -> str:
+    """Return the directory name of ``owner``: nested owners (``group/sub``) become ``group~sub``.
+
+    :raises ValueError: for empty, ``.``/``..``, or ``~``-containing segments.
+    """
+    return OWNER_DIR_SEPARATOR.join(_owner_segments(owner))
+
+
+def owner_from_dir(name: str) -> str:
+    """Return the owner stored in directory ``name``: ``group~sub`` becomes ``group/sub``."""
+    return name.replace(OWNER_DIR_SEPARATOR, "/")
+
+
+def check_owner(info: ProviderInfo, owner: str) -> str:
+    """Return ``owner`` when provider ``info`` accepts it, else raise ``ValueError``.
+
+    Every segment must be a valid directory name without ``~``. Owners with several
+    segments (nested groups) are accepted for :data:`NESTED_OWNER_TYPES` only.
+    """
+    if len(_owner_segments(owner)) > 1 and info.type not in NESTED_OWNER_TYPES:
+        raise ValueError(f"Provider {info.name} does not support nested groups: {owner}")
+    return owner
+
+
+def format_target(provider: str, owner: str, repo: str, tag: str | None = None) -> str:
+    """Return the release target ``PROVIDER/OWNER/REPO[/TAG]``, with ``/-`` after nested projects."""
+    parts = [provider, owner, repo]
+    if "/" in owner:
+        parts.append(NESTED_SEPARATOR)
+    if tag is not None:
+        parts.append(tag)
+    return "/".join(parts)
+
+
 def release_dir(app_dir: Path, provider: str, owner: str, repo: str, tag: str) -> Path:
-    """Return ``app_dir/provider/owner/repo/tag-dir``, validating every segment."""
+    """Return ``app_dir/provider/owner-dir/repo/tag-dir``, validating every segment.
+
+    Nested owners use :func:`owner_dir_name`, so every release stays at the same depth.
+    """
     return app_dir.joinpath(
         path_segment(provider, "provider"),
-        path_segment(owner, "owner"),
+        owner_dir_name(owner),
         path_segment(repo, "repo"),
         tag_dir_name(tag),
     )
@@ -596,6 +649,8 @@ class Remote:
         the tag, joined with ``/``; without them the target is the latest release.
         These rules are unambiguous because Git tag components cannot start with ``.``
         or contain those characters.
+        Projects in nested groups end their path with a ``-`` segment
+        (``gitlab/GROUP/SUB/REPO/-/TAG``); see :meth:`parse_release_target`.
 
         :returns: a ``release`` target with ``tag``, ``latest``, ``ext``, and ``pattern``.
         :raises ValueError: for unknown providers and malformed targets.
@@ -608,7 +663,10 @@ class Remote:
     def parse_release_target(text: str) -> RemoteURLTarget:
         """Parse a ``PROVIDER/OWNER/REPO[/TAG][/SELECTOR]`` release target.
 
-        See :meth:`parse_target` for the rules.
+        A segment equal to ``-`` closes a nested project path, as in GitLab URLs:
+        ``PROVIDER/GROUP/SUB/REPO/-[/TAG][/SELECTOR]`` names owner ``GROUP/SUB``. Nested
+        owners are accepted for :data:`NESTED_OWNER_TYPES` only. See :meth:`parse_target`
+        for the tag and selector rules.
         """
         segments = text.split("/")
         registry = providers()
@@ -617,15 +675,29 @@ class Remote:
                 f"Unknown provider in target {text!r}: {segments[0]}. Targets have the form {TARGET_FORM}. "
                 f"Known providers: {', '.join(sorted(registry))}. Did you mean github/{text}?"
             )
-        invalid = ValueError(f"Invalid release target {text!r}. Expected {TARGET_FORM}, e.g. github/OWNER/REPO/v1.0.0")
+        invalid = ValueError(
+            f"Invalid release target {text!r}. Expected {TARGET_FORM}, e.g. github/OWNER/REPO/v1.0.0, "
+            f"or {NESTED_TARGET_FORM} for projects in nested groups"
+        )
         if len(segments) < 3 or any(not segment or segment in {".", ".."} for segment in segments):
             raise invalid
-        provider, owner, repo, *rest = segments
+        provider, *path = segments
+        if NESTED_SEPARATOR in path:
+            index = path.index(NESTED_SEPARATOR)
+            project, rest = path[:index], path[index + 1 :]
+            if len(project) < 2 or NESTED_SEPARATOR in rest:
+                raise invalid
+            *owner_segments, repo = project
+            owner = "/".join(owner_segments)
+        else:
+            owner, repo, *rest = path
         selector: str | None = None
         if rest and (rest[-1].startswith(".") or PATTERN_CHARS & set(rest[-1])):
             selector = rest.pop()
         if any(part.startswith(".") or PATTERN_CHARS & set(part) for part in rest):
             raise invalid
+        check_owner(registry[provider], owner)
+        path_segment(repo, "repo")
         tag = "/".join(rest) or None
         ext: str | None = None
         pattern: str | None = None
@@ -791,7 +863,7 @@ class ReleaseRemote(Remote):
         owner, repo = self._repo_path()
         return ValueError(
             f"Repository {owner}/{repo} has no published releases (or does not exist). "
-            f"Use a release target with a tag, such as {self.name}/{owner}/{repo}/TAG"
+            f"Use a release target with a tag, such as {format_target(self.name or GITHUB, owner, repo, 'TAG')}"
         )
 
     @staticmethod

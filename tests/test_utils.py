@@ -3008,3 +3008,97 @@ def test_ensure_path_uses_configured_bin_dir(monkeypatch, tmp_path) -> None:
     assert result.already_configured is True
     assert target.is_dir()
     assert result.notes == (f"Launcher directory {target} is already on PATH.",)
+
+
+# --- nested owners --------------------------------------------------------------
+
+
+def test_nested_direct_owner_install_list_update_and_uninstall(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    archive = tmp_path / "cli.zip"
+    _zip_archive(archive, {"cli/bin/cli": b"run"})
+    context = {"untrusted": True, "provider": "direct", "owner": "acme/tools", "repo": "cli"}
+
+    installed = install(archive, tag="1.0", no_links=True, **context)
+
+    destination = app_dir.joinpath("direct", "acme~tools", "cli", "1.0")
+    assert installed.destination == destination
+    assert destination.joinpath("bin", "cli").exists()
+    repos = yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"]
+    assert list(repos) == ["direct/acme/tools/cli"]
+    assert (repos["direct/acme/tools/cli"]["owner"], repos["direct/acme/tools/cli"]["repo"]) == ("acme/tools", "cli")
+
+    for installed_only in (False, True):
+        [provider] = list_apps(installed=installed_only).providers
+        [owner] = provider.owners
+        assert (provider.name, owner.name, owner.repos[0].name) == ("direct", "acme/tools", "cli")
+        assert len(owner.repos[0].tags) == 1
+
+    second = tmp_path / "cli-2.zip"
+    _zip_archive(second, {"cli/bin/cli": b"run-2"})
+    updated = update(second, new_tag="2.0", no_links=True, **context)
+
+    assert (updated.owner, updated.old_tag, updated.new_tag) == ("acme/tools", "1.0", "2.0")
+    assert app_dir.joinpath("direct", "acme~tools", "cli", "2.0", "bin", "cli").exists()
+    assert uninstall("tools/cli").metadata_removed is True
+    assert yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"] == {}
+
+
+@pytest.mark.parametrize("name", ["cli", "tools/cli", "acme/tools/cli", "direct/acme/tools/cli"])
+def test_nested_apps_are_named_by_trailing_segments(monkeypatch, tmp_path, name: str) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    path = tmp_path / "cli.AppImage"
+    path.write_bytes(b"app")
+    install(path, untrusted=True, provider="direct", owner="acme/tools", repo="cli", tag="1.0", no_links=True)
+
+    assert uninstall(name).metadata_removed is True
+
+
+@pytest.mark.parametrize("name", ["ols/cli", "acme/cli", "x/acme/tools/cli"])
+def test_partial_segments_do_not_name_nested_apps(monkeypatch, tmp_path, name: str) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    path = tmp_path / "cli.AppImage"
+    path.write_bytes(b"app")
+    install(path, untrusted=True, provider="direct", owner="acme/tools", repo="cli", tag="1.0", no_links=True)
+
+    with pytest.raises(ValueError, match="No installed repo matches"):
+        uninstall(name)
+
+
+def test_trusted_install_from_nested_owner_directory(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive = app_dir.joinpath("direct", "acme~tools", "cli", "1.0", "cli.zip")
+    archive.parent.mkdir(parents=True)
+    _zip_archive(archive, {"cli/bin/cli": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(archive, no_links=True)
+
+    assert result.destination == archive.parent
+    record = yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"]["direct/acme/tools/cli"]["installs"][0]
+    assert (record["owner"], record["repo"], record["tag"]) == ("acme/tools", "cli", "1.0")
+
+
+def test_untrusted_install_rejects_nested_owner_on_github(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(utils, "CONF", _Conf(tmp_path / "apps"))
+    path = tmp_path / "tool.AppImage"
+    path.write_bytes(b"app")
+
+    with pytest.raises(ValueError, match="github does not support nested groups"):
+        install(path, untrusted=True, provider="github", owner="a/b", repo="c", tag="v1", no_links=True)
+    assert path.exists()
+
+
+def test_nested_package_handoff_uses_the_nested_form(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(utils, "CONF", _Conf(tmp_path / "apps"))
+    monkeypatch.setattr(syspkg, "detect_linux_family", lambda: "debian")
+    package = tmp_path / "cli_1.0_amd64.deb"
+    package.write_bytes(b"deb")
+
+    with pytest.raises(ValueError) as excinfo:
+        install(package, untrusted=True, provider="direct", owner="acme/tools", repo="cli", tag="1.0")
+
+    assert "--untrusted --from direct/acme/tools/cli/-/1.0" in str(excinfo.value)
