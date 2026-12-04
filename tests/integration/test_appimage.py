@@ -1,0 +1,52 @@
+"""Neovim AppImage: configured preferences, launcher, kind-locked update, and uninstall."""
+
+from __future__ import annotations
+
+import pytest
+from conftest import (
+    BIN_DIR,
+    NVIM,
+    NVIM_NEW,
+    NVIM_OLD,
+    conf,
+    gtr,
+    gtr_yaml,
+    records,
+    run,
+    tag_dir,
+)
+
+APPIMAGE = "nvim-linux-x86_64.appimage"
+PREFER_APPIMAGE = {"assets": {"linux": {"preferred_extensions": [".AppImage"]}}}
+
+
+def nvim_version() -> str:
+    # Containers have no FUSE; AppImages can still run by extracting themselves.
+    result = run(BIN_DIR / "nvim", "--version", env={"APPIMAGE_EXTRACT_AND_RUN": "1"})
+    return result.stdout.splitlines()[0]
+
+
+@pytest.mark.incremental
+class TestAppImageLifecycle:
+    def test_install_with_preferences(self) -> None:
+        with conf(PREFER_APPIMAGE):
+            info = gtr_yaml("install", "-D", "-l", f"nvim:{APPIMAGE}", f"{NVIM}/{NVIM_OLD}")
+        assert info["download"]["filename"] == APPIMAGE
+        assert info["install"]["kind"] == "appimage"
+        path = tag_dir(NVIM, NVIM_OLD) / APPIMAGE
+        assert (BIN_DIR / "nvim").resolve() == path
+        assert nvim_version() == f"NVIM {NVIM_OLD}"
+
+    def test_update_keeps_the_appimage_kind_without_preferences(self) -> None:
+        report = gtr_yaml("install", "--update", "--dry-run", "-D", f"{NVIM}/{NVIM_NEW}")
+        assert (report["result"], report["selected"], report["ext"]) == ("selected", APPIMAGE, ".appimage")
+        info = gtr_yaml("install", "--update", "-D", f"{NVIM}/{NVIM_NEW}")
+        assert info["update"]["install"]["kind"] == "appimage"
+        assert nvim_version() == f"NVIM {NVIM_NEW}"
+        assert not tag_dir(NVIM, NVIM_OLD).exists()
+
+    def test_uninstall(self) -> None:
+        gtr("uninstall", "neovim")
+        assert not (BIN_DIR / "nvim").exists()
+        assert not tag_dir(NVIM, NVIM_NEW).exists()
+        assert records(NVIM) == []

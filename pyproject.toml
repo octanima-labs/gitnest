@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "gtr"
 version = "0.1.0"
-description = "Project description"
+description = "Grab the release. Give it a home."
 readme = "README.md"
 license = "MIT"
 authors = [
@@ -24,11 +24,12 @@ classifiers = [
 ]
 dependencies = [
   "2ning",
+  "packaging",
   "pipx",
   "PyYAML",
   "requests",
   "rich",
-  "confease",
+  "confease==7.0.0",
 ]
 
 
@@ -81,7 +82,6 @@ dependencies = [
   "ruff",
   "types-PyYAML",
   "types-requests",
-  "confease",
 ]
 
 [tool.hatch.envs.docs]

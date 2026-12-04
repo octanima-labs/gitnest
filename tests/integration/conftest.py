@@ -1,0 +1,156 @@
+"""Integration suite: the installed ``gtr`` CLI against live GitHub releases.
+
+Runs only inside the Docker image built by ``tests/integration/run.sh``; it writes to
+the real HOME (``~/.gtr``, ``~/.local/bin``, ``~/.config/gtr``) and runs ``sudo apt``.
+
+Test classes are ordered lifecycles marked ``incremental``: once a step fails, the
+remaining steps of that class xfail instead of reporting follow-on failures.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+HOME = Path.home()
+APP_DIR = HOME / ".gtr"
+BIN_DIR = HOME / ".local" / "bin"
+CONF_FILE = HOME / ".config" / "gtr" / "conf.yaml"
+METADATA_FILE = APP_DIR / "installs.yaml"
+GTR = shutil.which("gtr") or "gtr"
+
+# Pinned releases keep results repeatable; only explicit "latest" tests follow upstream.
+FRIDA = "github/frida/frida"
+FRIDA_OLD = "17.29.0"
+FRIDA_TAG = "17.30.0"
+FRIDA_TAG_SHA = "560bd829ce49a448924ecf31401723cf443de2d9"
+FD = "github/sharkdp/fd"
+FD_TAGS = ("v10.5.0", "v10.5.1", "v10.5.2")
+FD_DEB_TAG = "v10.4.2"
+NVIM = "github/neovim/neovim"
+NVIM_OLD = "v0.12.6"
+NVIM_NEW = "v0.12.7"
+HATCH = "github/pypa/hatch"
+HATCHLING_OLD = "hatchling-v1.32.4"
+HATCHLING_NEW = "hatchling-v1.33.0"
+
+
+@dataclass(frozen=True)
+class Result:
+    args: tuple[str, ...]
+    returncode: int
+    stdout: str
+    stderr: str
+
+    @property
+    def output(self) -> str:
+        return self.stdout + self.stderr
+
+    def yaml(self) -> Any:
+        return yaml.safe_load(self.stdout)
+
+
+def run(*args: str | Path, expect: int | None = 0, env: dict[str, str] | None = None) -> Result:
+    """Run a command non-interactively (stdin is not a TTY) and check its exit code."""
+    argv = tuple(str(arg) for arg in args)
+    process = subprocess.run(
+        argv,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, **(env or {})},
+        timeout=900,
+    )
+    result = Result(argv, process.returncode, process.stdout, process.stderr)
+    if expect is not None:
+        assert result.returncode == expect, (
+            f"{' '.join(argv)} exited {result.returncode}, expected {expect}\n"
+            f"--- stdout\n{result.stdout}\n--- stderr\n{result.stderr}"
+        )
+    return result
+
+
+def gtr(*args: str | Path, expect: int | None = 0) -> Result:
+    return run(GTR, *args, expect=expect)
+
+
+def gtr_yaml(*args: str | Path) -> Any:
+    return gtr("--yaml", *args).yaml()
+
+
+def dry_run(*args: str | Path) -> dict[str, Any]:
+    """Selection report of ``gtr download --dry-run`` (no download)."""
+    return gtr_yaml("download", "--dry-run", *args)
+
+
+def records(repo_key: str) -> list[dict[str, Any]]:
+    """Install records of one repository, read straight from installs.yaml."""
+    if not METADATA_FILE.exists():
+        return []
+    data = yaml.safe_load(METADATA_FILE.read_text()) or {}
+    return list(((data.get("repos") or {}).get(repo_key) or {}).get("installs") or [])
+
+
+def tag_dir(repo_key: str, tag: str) -> Path:
+    return APP_DIR.joinpath(*repo_key.split("/"), tag)
+
+
+def write_conf(extra: dict[str, Any] | None = None) -> None:
+    token = os.environ["GITHUB_TOKEN"]
+    CONF_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONF_FILE.write_text(yaml.safe_dump({"github": {"token": token}, **(extra or {})}))
+
+
+@contextmanager
+def conf(extra: dict[str, Any]) -> Iterator[None]:
+    """Temporarily add top-level keys to the user config file."""
+    write_conf(extra)
+    try:
+        yield
+    finally:
+        write_conf()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line("markers", "incremental: later steps xfail once a step fails")
+    config.addinivalue_line("markers", "slow: large downloads; deselect with -m 'not slow'")
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if os.environ.get("GTR_INTEGRATION") == "1":
+        return
+    skip = pytest.mark.skip(reason="integration tests run in Docker: tests/integration/run.sh")
+    for item in items:
+        item.add_marker(skip)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) -> Iterator[None]:
+    outcome = yield
+    report = outcome.get_result()  # type: ignore[attr-defined]
+    if "incremental" in item.keywords and report.failed and item.parent is not None:
+        item.parent._previousfailed = item  # type: ignore[attr-defined]
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    if "incremental" in item.keywords and item.parent is not None:
+        failed = getattr(item.parent, "_previousfailed", None)
+        if failed is not None:
+            pytest.xfail(f"previous step failed: {failed.name}")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def github_token() -> None:
+    if not os.environ.get("GITHUB_TOKEN"):
+        pytest.exit("GITHUB_TOKEN is not set; run through tests/integration/run.sh", returncode=2)
+    write_conf()
