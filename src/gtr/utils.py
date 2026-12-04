@@ -13,6 +13,8 @@ import subprocess
 import sys
 from typing import Any
 
+from packaging.utils import InvalidWheelFilename, parse_wheel_filename
+
 from .config import CONF, app_dir as config_app_dir, bin_dir as config_bin_dir
 from .metadata import (
     METADATA_FILENAME,
@@ -47,7 +49,7 @@ from .remotes import (
     require_release_support,
     tag_dir_name,
 )
-from . import syspkg
+from . import platforms, syspkg
 
 INSTALL_ARCHIVE = "archive"
 INSTALL_WINDOWS_EXECUTABLE = "windows_executable"
@@ -60,6 +62,8 @@ INSTALL_SYSTEM_PACKAGE = "system_package"
 INSTALLER_NAME_MARKERS = ("setup", "installer", "install")
 WINDOWS_EXECUTABLE_SUFFIXES = {".exe", ".bat", ".cmd", ".ps1"}
 PIPX_EXTENSIONS = [".tar", ".tgz", ".tar.gz", ".zip", ".whl"]
+STDERR_FD = 2  # the process-level stderr; sys.stderr may be a wrapper without a file descriptor
+ZIP_UNIX_SYSTEM = 3  # ZipInfo.create_system for Unix: the high 16 bits of external_attr hold st_mode
 
 
 @dataclass(frozen=True)
@@ -80,9 +84,13 @@ class InstallInfo:
     verified_paths: tuple[Path, ...] = ()
     installed_programs: tuple[str, ...] = ()
     pipx_name: str | None = None
+    """The pipx app (venv) name: the package name plus ``pipx_suffix``, as pipx reports it."""
+    pipx_suffix: str | None = None
     package_name: str | None = None
     package_version: str | None = None
     package_manager: str | None = None
+    venv: Path | None = None
+    """Virtual environment root of a ``python_wheel`` install."""
 
 
 @dataclass(frozen=True)
@@ -362,7 +370,11 @@ def _run_installer(command: list[str]) -> tuple[int, int]:
 
 
 def _run_process(command: list[str]) -> tuple[int, int]:
-    process = subprocess.Popen(command)
+    """Run ``command`` with its stdout streamed to stderr.
+
+    Progress stays visible, while gtr's own stdout (for example ``--yaml``) stays parseable.
+    """
+    process = subprocess.Popen(command, stdout=STDERR_FD)
     return process.pid, process.wait()
 
 
@@ -378,14 +390,15 @@ def _run_process_output(command: list[str]) -> tuple[int, int, str]:
 
 
 def _parse_pipx_name(output: str) -> str | None:
-    for pattern in (
-        r"installed package\s+([^\s,]+)",
-        r"package\s+([^\s,]+)\s+is already installed",
-    ):
-        match = re.search(pattern, output, flags=re.IGNORECASE)
-        if match is not None:
-            return match.group(1).strip("'\"")
-    return None
+    """Return the pipx app (venv) name from ``pipx install`` output.
+
+    pipx prints ``installed package NAME VERSION`` and, with ``--suffix``,
+    ``installed package NAME VERSION (NAMESUFFIX)``; the app name is the one in parentheses.
+    """
+    match = re.search(r"installed package\s+([^\s,]+)\s+[^\s,]+(?:\s+\(([^)\s]+)\))?", output, flags=re.IGNORECASE)
+    if match is None:
+        return None
+    return match.group(2) or match.group(1)
 
 
 def _install_succeeded(info: InstallInfo) -> bool:
@@ -423,6 +436,8 @@ def _record_successful_install(
             link_paths=info.link_paths,
             shortcut_paths=info.shortcut_paths,
             pipx_name=info.pipx_name,
+            pipx_suffix=info.pipx_suffix,
+            venv=info.venv,
             keep_source=info.keep_source,
             source_removed=info.source_removed,
             notes=info.notes,
@@ -450,6 +465,48 @@ def _check_origin(origin: str | None) -> str | None:
     if origin is not None and not origin.strip():
         raise ValueError("The origin cannot be empty; pass a URL or a short description, or omit --origin")
     return origin
+
+
+def _platform_problem(name: str, *, ignore_platform: bool) -> str | None:
+    """Return why the file ``name`` must not be installed here, or ``None``.
+
+    Uses :func:`platforms.platform_mismatch` against this machine; an undetectable
+    host is not judged. ``ignore_platform`` skips the check (Wine, emulation).
+    """
+    if ignore_platform:
+        return None
+    try:
+        host = platforms.detect_platform()
+    except ValueError:
+        return None
+    reason = platforms.platform_mismatch(name, host)
+    if reason is None:
+        return None
+    return (
+        f"{name} is {reason}, not for this machine ({host}). Use gtr download for files meant for "
+        "other platforms, or pass --ignore-platform to install it anyway (for example under Wine or emulation)."
+    )
+
+
+UPDATABLE_KINDS = frozenset({INSTALL_ARCHIVE, INSTALL_APPIMAGE, INSTALL_WINDOWS_EXECUTABLE, INSTALL_PIPX})
+
+
+def _check_update_kind(kind: str) -> None:
+    """Raise for installed record kinds that :func:`update` cannot replace."""
+    if kind in UPDATABLE_KINDS:
+        return
+    if kind == INSTALL_PYTHON_WHEEL:
+        raise ValueError(
+            "Wheels installed with --venv cannot be updated: install the new wheel with "
+            "gtr install --venv PATH, then remove the old record with gtr uninstall --tag OLD_TAG."
+        )
+    raise ValueError(f"Unsupported installed record for update: {kind}")
+
+
+def _check_platform(name: str, *, ignore_platform: bool) -> None:
+    problem = _platform_problem(name, ignore_platform=ignore_platform)
+    if problem is not None:
+        raise ValueError(problem)
 
 
 def _record_paths(record: InstallRecord, key: str) -> tuple[Path, ...]:
@@ -577,18 +634,50 @@ def _remove_paths(paths: Sequence[Path]) -> tuple[tuple[Path, ...], tuple[Path, 
     return tuple(removed), tuple(missing)
 
 
-def _pipx_uninstall(pipx_name: str) -> tuple[int | None, int | None, str | None]:
+def _pipx_uninstall(pipx_name: str) -> tuple[int, int, str | None]:
+    """Run ``pipx uninstall``; an app pipx no longer has counts as removed.
+
+    Any other failure raises, so the caller keeps the install record and files.
+    """
     try:
         process_id, exit_code, output = _run_process_output(
             [sys.executable, "-m", "pipx", "uninstall", pipx_name]
         )
     except OSError as exc:
-        return None, None, f"pipx uninstall could not be started for {pipx_name}: {exc}"
+        raise RuntimeError(f"pipx uninstall could not be started for {pipx_name}: {exc}") from exc
+    output = output.strip()
     if exit_code != 0:
-        return process_id, exit_code, f"pipx uninstall for {pipx_name} exited with code {exit_code}."
-    if output.strip():
-        return process_id, exit_code, output.strip()
-    return process_id, exit_code, None
+        if "nothing to uninstall" in output.lower():
+            return process_id, exit_code, f"pipx app {pipx_name} was already uninstalled."
+        detail = f": {output}" if output else ""
+        raise RuntimeError(
+            f"pipx uninstall {pipx_name} exited with code {exit_code}; nothing was removed{detail}"
+        )
+    return process_id, exit_code, output or None
+
+
+def _venv_uninstall_note(record: InstallRecord) -> str:
+    """Tell how to remove a wheel's package from its venv; gtr leaves venv contents alone.
+
+    The venv may have had the package (or depend on it) before gtr installed the wheel.
+    """
+    source_path = _record_path(record, "source_path")
+    try:
+        package = str(parse_wheel_filename(source_path.name)[0]) if source_path is not None else None
+    except InvalidWheelFilename:
+        package = None
+    package = package or "PACKAGE"
+    venv = record.data.get("venv")
+    if not isinstance(venv, str) or not venv:
+        return (
+            f"gtr does not remove packages from virtual environments: {package} is still installed. "
+            f"Remove it with VENV/bin/python -m pip uninstall {package}."
+        )
+    python = Path(venv) / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    return (
+        f"gtr does not remove packages from virtual environments: {package} is still installed in {venv}. "
+        f"Remove it with {shlex.quote(str(python))} -m pip uninstall {package}."
+    )
 
 
 def _should_remove_destination(record: InstallRecord, *, keep_source: bool) -> bool:
@@ -882,10 +971,10 @@ def _is_archive_path(path: Path) -> bool:
     return _check_file_ext(path, [".tar", ".tgz", ".tar.gz", ".zip"])
 
 
-def _pipx_command(source_path: Path, name: str | None) -> list[str]:
+def _pipx_command(source_path: Path, suffix: str | None) -> list[str]:
     command = [sys.executable, "-m", "pipx", "install"]
-    if name is not None:
-        command.extend(["--suffix", _path_segment(name, "name")])
+    if suffix is not None:
+        command.extend(["--suffix", _path_segment(suffix, "suffix")])
     command.append(str(source_path))
     return command
 
@@ -933,7 +1022,7 @@ def _preflight_targets(destination: Path, members: Iterable[_ArchiveMember]) -> 
             continue
         target = _target_path(destination, relative)
         if target in seen or target.exists():
-            raise FileExistsError(target)
+            raise _install_target_exists(target)
         seen.add(target)
         targets[name] = target
     return targets
@@ -1036,6 +1125,12 @@ def _make_executable(path: Path) -> None:
         path.chmod(path.stat().st_mode | 0o111)
 
 
+def _copy_exec_bits(path: Path, member_mode: int) -> None:
+    """Give an extracted file the execute bits its archive member had; other mode bits stay default."""
+    if member_mode & 0o111 and sys.platform != "win32":
+        path.chmod(path.stat().st_mode | (member_mode & 0o111))
+
+
 def _launcher_names(base_name: str, selected: Sequence[Path]) -> tuple[str, ...]:
     base = _path_segment(base_name, "name")
     if len(selected) == 1:
@@ -1055,7 +1150,7 @@ def _launcher_names(base_name: str, selected: Sequence[Path]) -> tuple[str, ...]
 
 def _write_command(path: Path, target: Path, *, windows: bool) -> None:
     if path.exists():
-        raise FileExistsError(path)
+        raise _launcher_conflict(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if windows:
         path.write_text(f'@echo off\r\n"{target}" %*\r\n')
@@ -1077,7 +1172,7 @@ def _create_bin_link(name: str, target: Path) -> Path:
         return link
 
     if link.exists() or link.is_symlink():
-        raise FileExistsError(link)
+        raise _launcher_conflict(link)
     link.symlink_to(target)
     return link
 
@@ -1107,7 +1202,7 @@ def _desktop_exec_value(path: Path | str) -> str:
 def _create_shortcut(name: str, target: Path) -> Path:
     shortcut = _shortcut_path(name)
     if shortcut.exists() or shortcut.is_symlink():
-        raise FileExistsError(shortcut)
+        raise _launcher_conflict(shortcut)
     shortcut.parent.mkdir(parents=True, exist_ok=True)
 
     if sys.platform == "win32":
@@ -1128,6 +1223,13 @@ def _create_shortcut(name: str, target: Path) -> Path:
 
 def _path_taken(path: Path) -> bool:
     return path.exists() or path.is_symlink()
+
+
+def _install_target_exists(path: Path) -> FileExistsError:
+    return FileExistsError(
+        f"Install target already exists: {path}. This tag may already be installed (see gtr list "
+        "--installed): uninstall it or remove the file, then retry."
+    )
 
 
 def _launcher_conflict(path: Path) -> FileExistsError:
@@ -1464,6 +1566,10 @@ def uninstall(
     the install's directory; others (for example replaced by another tool in the
     shared launcher directory) go to ``kept_paths`` with a note.
 
+    Records with a ``pipx_name`` run ``pipx uninstall`` before anything else; if it
+    fails (other than for an app pipx no longer has), ``RuntimeError`` is raised and
+    nothing is removed.
+
     For ``system_package`` records, gtr never removes the package: without
     ``confirm`` it returns the remove-and-confirm command in ``handoff_command``
     and keeps the record; with ``confirm`` it requires the package to be gone,
@@ -1498,6 +1604,17 @@ def uninstall(
     missing_paths: list[Path] = []
     kept_paths: list[Path] = []
 
+    # pipx runs first: when it fails, the record, launchers, and files stay untouched.
+    pipx_name = record.data.get("pipx_name")
+    pipx_process_id: int | None = None
+    pipx_exit_code: int | None = None
+    if isinstance(pipx_name, str) and pipx_name:
+        pipx_process_id, pipx_exit_code, pipx_note = _pipx_uninstall(pipx_name)
+        if pipx_note is not None:
+            notes.append(pipx_note)
+    else:
+        pipx_name = None
+
     launcher_paths = (*_record_paths(record, "link_paths"), *_record_paths(record, "shortcut_paths"))
     owned_launchers: list[Path] = []
     for launcher in launcher_paths:
@@ -1510,18 +1627,10 @@ def uninstall(
     removed_paths.extend(removed)
     missing_paths.extend(missing)
 
-    pipx_name = record.data.get("pipx_name")
-    pipx_process_id: int | None = None
-    pipx_exit_code: int | None = None
-    if isinstance(pipx_name, str) and pipx_name:
-        pipx_process_id, pipx_exit_code, pipx_note = _pipx_uninstall(pipx_name)
-        if pipx_note is not None:
-            notes.append(pipx_note)
-    else:
-        pipx_name = None
-
     if record.data.get("kind") == INSTALL_WINDOWS_INSTALLER:
         notes.append("System uninstall for Windows installer records is not supported yet.")
+    if record.data.get("kind") == INSTALL_PYTHON_WHEEL:
+        notes.append(_venv_uninstall_note(record))
 
     if keep_source:
         kept_paths.append(record.destination)
@@ -1576,9 +1685,10 @@ def update(
     links: Sequence[tuple[str, str]] | None = None,
     no_links: bool = False,
     pipx: bool = False,
-    pipx_name: str | None = None,
+    pipx_suffix: str | None = None,
     selection: SelectionInputs | None = None,
     origin: str | None = None,
+    ignore_platform: bool = False,
 ) -> UpdateInfo:
     """Replace an installed record of the same repository with ``source``.
 
@@ -1587,6 +1697,12 @@ def update(
     and ``install_id`` select the old record. ``selection`` is stored on the new
     install record (see :func:`install_from_url`). ``origin`` is the new file's origin
     (see :func:`install`); the old record's origin is never carried over.
+
+    pipx records stay pipx installs and keep the old record's ``pipx_suffix`` unless
+    ``pipx_suffix`` is given.
+
+    A source built for another platform raises before the old install is removed,
+    unless ``ignore_platform`` (see :func:`install`).
 
     Launcher names reused from the old record (or given in ``links``) are checked
     before the old install is removed: a name now held by a file gtr does not own
@@ -1616,10 +1732,11 @@ def update(
         )
     old_pipx_name = old_record.data.get("pipx_name")
     update_pipx = pipx or isinstance(old_pipx_name, str) and bool(old_pipx_name)
-    update_pipx_name = pipx_name or (old_pipx_name if isinstance(old_pipx_name, str) else None)
-    if old_kind not in {INSTALL_ARCHIVE, INSTALL_APPIMAGE, INSTALL_WINDOWS_EXECUTABLE, INSTALL_PIPX}:
-        raise ValueError(f"Unsupported installed record for update: {old_kind}")
+    old_pipx_suffix = old_record.data.get("pipx_suffix")
+    update_pipx_suffix = pipx_suffix or (old_pipx_suffix if isinstance(old_pipx_suffix, str) else None)
+    _check_update_kind(old_kind)
     _safe_update_source(path, pipx=update_pipx)
+    _check_platform(path.name, ignore_platform=ignore_platform)
 
     notes: list[str] = []
     install_links = links
@@ -1651,9 +1768,10 @@ def update(
         links=install_links,
         no_links=no_links,
         pipx=update_pipx,
-        pipx_name=update_pipx_name,
+        pipx_suffix=update_pipx_suffix,
         selection=selection,
         origin=origin,
+        ignore_platform=ignore_platform,
     )
     if isinstance(installed, UpdateInfo):
         raise RuntimeError("Unexpected nested update result")
@@ -1684,12 +1802,13 @@ def install(
     expected_paths: Sequence[str | Path] | None = None,
     venv: str | Path | None = None,
     pipx: bool = False,
-    pipx_name: str | None = None,
+    pipx_suffix: str | None = None,
     update: bool = False,
     new_tag: str | None = None,
     install_id: str | None = None,
     selection: SelectionInputs | None = None,
     origin: str | None = None,
+    ignore_platform: bool = False,
 ) -> InstallInfo | UpdateInfo:
     """Install a local release file and record it in ``APP_DIR/installs.yaml``.
 
@@ -1711,6 +1830,10 @@ def install(
     as ``sourceforge``. It is informational only and never fetched; an empty or
     blank value raises ``ValueError``. :func:`install_from_url` sets it to the
     downloaded file URL.
+
+    A file whose name marks another OS, architecture, or libc than this machine
+    raises ``ValueError`` before anything changes (source archives and other names
+    without platform tokens fit anywhere); ``ignore_platform`` skips the check.
     """
     path = _install_path(source)
     _check_origin(origin)
@@ -1730,12 +1853,14 @@ def install(
             links=links,
             no_links=no_links,
             pipx=pipx,
-            pipx_name=pipx_name,
+            pipx_suffix=pipx_suffix,
             selection=selection,
             origin=origin,
+            ignore_platform=ignore_platform,
         )
     if new_tag is not None or install_id is not None:
         raise ValueError("new_tag and install_id can only be used with update=True")
+    _check_platform(path.name, ignore_platform=ignore_platform)
     if syspkg.package_kind(path) is not None:
         raise _local_package_error(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
@@ -1748,7 +1873,7 @@ def install(
             owner=owner,
             repo=repo,
             tag=tag,
-            name=pipx_name,
+            suffix=pipx_suffix,
         )
     elif _check_file_ext(path, [".tar", ".tgz", ".tar.gz"]):
         info = install_tar(
@@ -1883,6 +2008,9 @@ def _plan_url_install(
         data = load_metadata(_metadata_file())
         repo_key = make_repo_key(github.name or "github", owner, repo)
         old_record = _select_update_record(data, repo_key, install_id, interactive=interactive, tag=tag)
+        old_kind = str(old_record.data.get("kind"))
+        if old_kind != INSTALL_SYSTEM_PACKAGE:  # system packages update by download and handoff
+            _check_update_kind(old_kind)  # before resolving and downloading anything
         recorded = SelectionInputs.from_record(old_record.data.get("selection"))
         requested = _selection_requested(target_os, arch, ext, filters) or pattern is not None
         if not requested and recorded is not None and recorded.os:
@@ -1965,11 +2093,12 @@ def install_from_url(
     no_links: bool = False,
     venv: str | Path | None = None,
     pipx: bool = False,
-    pipx_name: str | None = None,
+    pipx_suffix: str | None = None,
     update: bool = False,
     install_id: str | None = None,
     choose: Callable[[Sequence[AssetInfo]], AssetInfo] | None = None,
     tag: str | None = None,
+    ignore_platform: bool = False,
 ) -> DownloadInstallInfo:
     """Download a GitHub release asset into the trusted layout, then install or update it.
 
@@ -2022,6 +2151,17 @@ def install_from_url(
             for record in installed_records(data)
         ):
             raise ValueError(f"Target tag is already installed: {resolution.release.tag_name}")
+    # Refuse before downloading: --os/--arch or an exact URL can name a file for another machine.
+    # With several candidates the download picks one, and install() checks it again.
+    if resolution.asset is not None:
+        candidate_names = [resolution.asset.name]
+    elif resolution.selection is not None:
+        candidate_names = [asset.name for asset in resolution.selection.candidates]
+    else:
+        candidate_names = []
+    problems = [_platform_problem(name, ignore_platform=ignore_platform) for name in candidate_names]
+    if problems and all(problems):
+        raise ValueError(problems[0])
     if resolution.asset is not None:
         exact_kind = syspkg.package_kind(resolution.asset.name)
         if exact_kind is not None:
@@ -2068,11 +2208,12 @@ def install_from_url(
             no_links=no_links,
             venv=venv,
             pipx=pipx,
-            pipx_name=pipx_name,
+            pipx_suffix=pipx_suffix,
             update=update,
             install_id=plan.old_record.id if plan.old_record is not None else None,
             selection=inputs,
             origin=download.source_url,
+            ignore_platform=ignore_platform,
         )
     except Exception as exc:
         if download.path.exists():
@@ -2165,6 +2306,7 @@ def install_tar(
                 if file_obj is None:
                     raise ValueError(f"Could not extract archive member: {member.name}")
                 target.write_bytes(file_obj.read())
+                _copy_exec_bits(target, member.mode)
             extracted.append(target)
 
     executable_paths, link_paths, shortcut_paths = _create_archive_launchers(
@@ -2222,6 +2364,8 @@ def install_zip(
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(archive.read(member))
+                if member.create_system == ZIP_UNIX_SYSTEM:
+                    _copy_exec_bits(target, member.external_attr >> 16)
             extracted.append(target)
 
     executable_paths, link_paths, shortcut_paths = _create_archive_launchers(
@@ -2255,6 +2399,7 @@ def install_wheel(
     source_path = Path(path).expanduser()
     context = _install_context(source_path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     python = _venv_python(venv)
+    venv_root = Path(str(venv)).expanduser().absolute()
     command = [str(python), "-m", "pip", "install", str(source_path)]
 
     try:
@@ -2286,6 +2431,7 @@ def install_wheel(
         source_removed=source_removed,
         process_id=process_id,
         exit_code=exit_code,
+        venv=venv_root,
     )
 
 
@@ -2298,8 +2444,13 @@ def install_pipx(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    name: str | None = None,
+    suffix: str | None = None,
 ) -> InstallInfo:
+    """Install a Python app with ``pipx install [--suffix SUFFIX] SOURCE``.
+
+    ``pipx_name`` in the result is the app name pipx reports (package name plus
+    suffix), which ``pipx uninstall`` needs; ``pipx_suffix`` is kept for updates.
+    """
     source_path = Path(path).expanduser()
     context = _install_context(source_path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     if not _check_file_ext(source_path, PIPX_EXTENSIONS):
@@ -2334,7 +2485,7 @@ def install_pipx(
         extracted_paths = extracted.extracted_paths
 
     try:
-        process_id, exit_code, output = _run_process_output(_pipx_command(install_source, name))
+        process_id, exit_code, output = _run_process_output(_pipx_command(install_source, suffix))
     except OSError as exc:
         return InstallInfo(
             source_path=source_path,
@@ -2346,12 +2497,17 @@ def install_pipx(
         )
 
     source_removed = False
-    pipx_name = name
+    pipx_name: str | None = None
     if exit_code == 0:
+        if "already installed" in output.lower():
+            # pipx exits 0 without touching the existing app; recording it would let gtr uninstall it later.
+            raise ValueError(
+                f"pipx did not install {source_path.name}: the app is already installed. Remove it with "
+                "pipx uninstall, or pass --suffix to install a second copy."
+            )
+        pipx_name = _parse_pipx_name(output)
         if pipx_name is None:
-            pipx_name = _parse_pipx_name(output)
-            if pipx_name is None:
-                raise ValueError("Could not determine pipx package name from pipx output")
+            raise ValueError("Could not determine the pipx app name from pipx output")
         source_removed = _delete_source(source_path, keep_source=keep_source)
         notes = (f"pipx installed {pipx_name} from {install_source}.",)
     else:
@@ -2368,6 +2524,7 @@ def install_pipx(
         process_id=process_id,
         exit_code=exit_code,
         pipx_name=pipx_name,
+        pipx_suffix=suffix,
     )
 
 
@@ -2395,7 +2552,7 @@ def install_windows(
             destination.mkdir(parents=True, exist_ok=True)
             executable_path = destination / _path_segment(source_path.name, "filename")
             if executable_path.exists():
-                raise FileExistsError(executable_path)
+                raise _install_target_exists(executable_path)
             move(str(source_path), str(executable_path))
             source_removed = True
         executable_path = executable_path.resolve(strict=False)
@@ -2500,7 +2657,7 @@ def install_appimage(
     else:
         installed_path = destination / _path_segment(source_path.name, "filename")
         if installed_path.exists():
-            raise FileExistsError(installed_path)
+            raise _install_target_exists(installed_path)
         move(str(source_path), str(installed_path))
         source_removed = True
 

@@ -129,6 +129,30 @@ WHEELS = (
     "pkg-1.0.tar.gz",
 )
 
+FRIDA = tuple(
+    f"frida-{name}"
+    for name in (
+        "barebone-agent-17.30.1-linux-x86_64.xz",
+        "barebone-agent-17.30.1-win9x-x86.xz",
+        "barebone-agent-17.30.1-winnt-x86.xz",
+        "barebone-agent-17.30.1-winnt-x86_64.xz",
+        "barebone-agent-17.30.1-xnu-arm64.xz",
+        "core-devkit-17.30.1-qnx-armeabi.tar.xz",
+        "core-devkit-17.30.1-tvos-arm64.tar.xz",
+        "core-devkit-17.30.1-watchos-arm64.tar.xz",
+        "gum-devkit-17.30.1-linux-x86_64.tar.xz",
+        "gum-devkit-17.30.1-none-x86_64-softfloat_pic.tar.xz",
+        "gum-devkit-17.30.1-prospero-x86_64.tar.xz",
+        "server-17.30.1-linux-arm64.xz",
+        "server-17.30.1-prospero-x86_64.xz",
+        "v17.30.1-napi-v8-linux-x64.tar.gz",
+    )
+) + (
+    "frida_17.30.1_appletvos-arm64.deb",
+    "frida_17.30.1_iphoneos-arm.deb",
+    "frida_17.30.1_iphoneos-arm64.deb",
+)
+
 
 def _select(names: tuple[str, ...], target: Platform, **kwargs: object) -> tuple[str, ...]:
     result = select_assets(_assets(*names), target, **kwargs)  # type: ignore[arg-type]
@@ -172,10 +196,53 @@ def _select(names: tuple[str, ...], target: Platform, **kwargs: object) -> tuple
         (WHEELS, WINDOWS, {"ext": ".whl"}, ("pkg-1.0-cp312-cp312-win_amd64.whl",)),
         (WHEELS, MACOS_ARM64, {"ext": ".whl"}, ("pkg-1.0-cp312-cp312-macosx_11_0_arm64.whl",)),
         (WHEELS, LINUX_GNU, {}, ("pkg-1.0-cp312-cp312-manylinux_2_28_x86_64.whl",)),
+        (FRIDA, LINUX_GNU, {}, ("frida-v17.30.1-napi-v8-linux-x64.tar.gz",)),
+        # iOS/tvOS packages are not Linux packages, although .deb implies Linux.
+        (FRIDA, LINUX_ARM64, {"ext": ".deb"}, ()),
+        (FRIDA, Platform("linux", "armv7", "gnu"), {"ext": ".deb"}, ()),
+        # Console, bare-metal (none), and Apple builds never fall back to Linux.
+        (FRIDA, LINUX_GNU, {"ext": ".xz", "filters": ["prospero"]}, ()),
+        (FRIDA, LINUX_GNU, {"ext": ".tar.xz", "filters": ["gum-devkit", "^linux"]}, ()),
+        (FRIDA, LINUX_ARM64, {"ext": ".tar.xz", "filters": ["os-arm64"]}, ()),
+        (FRIDA, MACOS_ARM64, {"ext": ".xz", "filters": ["barebone"]}, ()),
+        # winnt is Windows; win9x is not.
+        (FRIDA, WINDOWS, {"ext": ".xz", "filters": ["barebone"]}, ("frida-barebone-agent-17.30.1-winnt-x86_64.xz",)),
+        (
+            FRIDA,
+            Platform("windows", "x86"),
+            {"ext": ".xz", "filters": ["barebone"]},
+            ("frida-barebone-agent-17.30.1-winnt-x86.xz",),
+        ),
     ],
 )
 def test_select_assets_from_real_release_names(names, target, kwargs, expected) -> None:
     assert _select(names, target, **kwargs) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "target", "expected"),
+    [
+        ("tool-x86_64-unknown-linux-gnu.tar.gz", LINUX_GNU, None),
+        ("tool-x86_64-unknown-linux-musl.tar.gz", LINUX_GNU, None),
+        ("tool-x86_64-unknown-linux-gnu.tar.gz", LINUX_MUSL, "built for gnu libc"),
+        ("tool-i686-unknown-linux-gnu.tar.gz", LINUX_GNU, None),
+        ("tool-aarch64-apple-darwin.tar.gz", LINUX_GNU, "built for macos"),
+        ("fd_10.5.2_arm64.deb", LINUX_GNU, "built for arm64"),
+        ("fd_10.5.2_amd64.deb", LINUX_GNU, None),
+        ("frida-gum-devkit-17.30.0-windows-x86_64.exe", LINUX_GNU, "built for windows"),
+        ("tool.exe", LINUX_GNU, "built for windows"),
+        ("frida_17.30.1_iphoneos-arm64.deb", LINUX_ARM64, "built for ios"),
+        ("17.30.0.zip", LINUX_GNU, None),
+        ("hatchling-1.32.4-py3-none-any.whl", LINUX_GNU, None),
+        ("pkg-1.0-cp312-cp312-win_amd64.whl", LINUX_GNU, "built for windows"),
+        ("tool-i686-pc-windows-msvc.zip", WINDOWS, None),
+        ("tool-x86_64-pc-windows-msvc.zip", WINDOWS_ARM64, None),
+        ("tool-x86_64-apple-darwin.tar.gz", MACOS_ARM64, None),
+        ("tool-aarch64-apple-darwin.tar.gz", MACOS_X86_64, "built for arm64"),
+    ],
+)
+def test_platform_mismatch_judges_one_file(name: str, target: Platform, expected: str | None) -> None:
+    assert platforms.platform_mismatch(name, target) == expected
 
 
 def test_spec_multi_platform_tarballs() -> None:

@@ -760,7 +760,10 @@ class Github(Remote):
         reused = False
         if path.exists():
             if not reuse:
-                raise FileExistsError(path)
+                raise FileExistsError(
+                    f"Download destination already exists: {path}. Install it with gtr install {path}, "
+                    "or remove it to download again."
+                )
             size = path.stat().st_size
             if asset is not None and asset.size and size != asset.size:
                 raise FileExistsError(

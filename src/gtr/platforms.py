@@ -83,15 +83,27 @@ _NAME_OS_TOKENS = {
     "mingw32": OS_WINDOWS,
     "mingw64": OS_WINDOWS,
     "msvc": OS_WINDOWS,
+    "winnt": OS_WINDOWS,
     "macos": OS_MACOS,
     "macosx": OS_MACOS,
     "darwin": OS_MACOS,
     "mac": OS_MACOS,
     "osx": OS_MACOS,
     "apple": OS_MACOS,
+    "iphoneos": "ios",
+    "appletvos": "tvos",
     **{
         name: name
         for name in (
+            # Apple devices and kernel, legacy Windows, consoles, and bare metal
+            # (Rust *-none-* targets) are never this machine's OS.
+            "tvos",
+            "watchos",
+            "xnu",
+            "win9x",
+            "qnx",
+            "prospero",
+            "none",
             "freebsd",
             "netbsd",
             "openbsd",
@@ -865,6 +877,28 @@ def _in_libc_tier(traits: _Traits, tier: frozenset[str]) -> bool:
     if not tier:
         return not traits.libcs
     return bool(traits.libcs & tier)
+
+
+def platform_mismatch(name: str, target: Platform) -> str | None:
+    """Return why the file ``name`` cannot run on ``target``, or ``None`` when it can.
+
+    Judges one file alone with the OS, architecture, and libc rules of
+    :func:`select_assets`: a name without OS, architecture, or libc tokens (a
+    source archive, a pure-Python wheel) fits any target, and the fallbacks
+    selection accepts (32-bit x86 on x86_64, musl on glibc, Rosetta, Windows ARM64
+    emulation) fit too. Wheel interpreter tags are not checked: the target Python
+    may not be the one running gtr.
+    """
+    traits = _asset_traits(name)
+    if traits.oses and target.os not in traits.oses:
+        return f"built for {', '.join(sorted(traits.oses))}"
+    if not any(_in_arch_tier(traits, tier) for _label, tier in _arch_tiers(target)):
+        return f"built for {', '.join(sorted(traits.arches)) or 'universal (macOS) binaries'}"
+    if target.os == OS_LINUX and target.libc and not any(
+        _in_libc_tier(traits, tier) for _label, tier in _libc_tiers(target.libc)
+    ):
+        return f"built for {', '.join(sorted(traits.libcs))} libc"
+    return None
 
 
 def _constant_reason(text: str) -> Callable[[int], str]:

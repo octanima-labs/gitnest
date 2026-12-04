@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import requests
 import yaml
 from rich.console import Console, Group
 from rich.markup import escape
@@ -509,8 +510,8 @@ def _install_download(args: Namespace) -> None:
         )
     if args.id is not None and not args.update:
         raise ValueError("--id can only be used with --update")
-    if args.name is not None and not args.pipx:
-        raise ValueError("--name can only be used with --pipx")
+    if args.suffix is not None and not args.pipx:
+        raise ValueError("--suffix can only be used with --pipx")
 
     filters = tuple(args.asset_name or ())
     if args.dry_run:
@@ -537,7 +538,8 @@ def _install_download(args: Namespace) -> None:
         no_links=args.no_links,
         venv=args.venv,
         pipx=args.pipx,
-        pipx_name=args.name,
+        pipx_suffix=args.suffix,
+        ignore_platform=args.ignore_platform,
         update=args.update,
         install_id=args.id,
         choose=_asset_chooser(),
@@ -553,7 +555,8 @@ def _install_confirm(args: Namespace) -> None:
             ("-D/--download", args.download),
             ("--update", args.update),
             ("--pipx", args.pipx),
-            ("--name", args.name),
+            ("--suffix", args.suffix),
+            ("--ignore-platform", args.ignore_platform),
             ("--venv", args.venv),
             ("--link", args.link),
             ("--no-links", args.no_links),
@@ -618,8 +621,8 @@ def _install(args: Namespace) -> None:
         raise ValueError("--tag selects the installed record to replace and can only be used with --update")
     if args.id is not None and not args.update:
         raise ValueError("--id can only be used with --update")
-    if args.name is not None and not args.pipx:
-        raise ValueError("--name can only be used with --pipx")
+    if args.suffix is not None and not args.pipx:
+        raise ValueError("--suffix can only be used with --pipx")
 
     provider, owner, repo, from_tag = _untrusted_args(args)
     info = install(
@@ -634,7 +637,8 @@ def _install(args: Namespace) -> None:
         no_links=args.no_links,
         venv=args.venv,
         pipx=args.pipx,
-        pipx_name=args.name,
+        pipx_suffix=args.suffix,
+        ignore_platform=args.ignore_platform,
         update=args.update,
         new_tag=from_tag if args.update else None,
         install_id=args.id,
@@ -859,7 +863,10 @@ def _parser() -> ArgumentParser:
             "gtr downloads the asset for this machine into APP_DIR first, then installs it\n"
             "(see gtr download --help for targets).\n"
             "Archives are extracted; installer-like Windows files execute. Successful installs\n"
-            "normally remove disposable sources unless --keep-source is set.\n\n"
+            "normally remove disposable sources unless --keep-source is set.\n"
+            "Files whose names mark another OS, architecture, or libc (e.g. --os/--arch picks,\n"
+            "or a foreign-arch .deb) are refused before download or install; use gtr download\n"
+            "for them, or --ignore-platform to install anyway (Wine, emulation).\n\n"
             "System packages (.deb/.rpm) are never installed by gtr, and gtr never runs sudo.\n"
             "-D downloads them and prints 'sudo apt install PATH && gtr install --confirm PATH'\n"
             "(apt, dnf, or zypper; exit 0, no record); the confirm part adds --origin with\n"
@@ -938,7 +945,12 @@ def _parser() -> ArgumentParser:
     )
     install_parser.add_argument("--venv", metavar="PATH", help="existing venv root containing pyvenv.cfg for wheels; unavailable with --update")
     install_parser.add_argument("--pipx", action="store_true", help="install a Python app asset with pipx")
-    install_parser.add_argument("--name", help="pipx suffix name for --pipx installs")
+    install_parser.add_argument(
+        "--ignore-platform",
+        action="store_true",
+        help="install a file whose name marks another OS, architecture, or libc (Wine, emulation)",
+    )
+    install_parser.add_argument("--suffix", help="pipx --suffix for --pipx installs: the app becomes PACKAGE+SUFFIX, so a second copy can coexist")
     link_group = install_parser.add_mutually_exclusive_group()
     link_group.add_argument("-l", "--link", action="append", metavar="NAME:PATH", help="name a launcher for an installed executable; repeatable, skips auto-detection")
     link_group.add_argument("--no-links", action="store_true", help="skip command links and user-menu shortcuts")
@@ -953,7 +965,7 @@ def _parser() -> ArgumentParser:
         "uninstall", help="Remove an installed app and its metadata",
         description="Remove recorded launchers, metadata, and normally the whole repo/tag directory; "
         "launchers that no longer point to the app (e.g. replaced by another tool) are kept with a note; "
-        "attempt pipx uninstall when recorded. Windows system installers require manual system uninstall. "
+        "run pipx uninstall first when recorded (if it fails, nothing is removed). Windows system installers require manual system uninstall. "
         "For .deb/.rpm system packages, gtr prints 'sudo apt remove PKG && gtr uninstall --confirm "
         "PROVIDER/OWNER/REPO --id ID' "
         "(exit 0) and keeps the record; --confirm checks the package is gone, then removes the record.",
@@ -1027,6 +1039,25 @@ def _set_command_parsers(parser: ArgumentParser) -> None:
             _set_command_parsers(command_parser)
 
 
+def _error_message(error: Exception) -> str:
+    """Return the CLI text for ``error``; GitHub HTTP errors get the likely cause."""
+    message = str(error) or type(error).__name__
+    response = error.response if isinstance(error, requests.HTTPError) else None
+    if response is None:
+        return message
+    status = response.status_code
+    if status in {403, 429} and response.headers.get("X-RateLimit-Remaining") == "0":
+        return f"GitHub API rate limit exceeded ({message}). Set github.token with gtr config to raise the limit."
+    if status == 401:
+        return f"GitHub rejected the configured token ({message}). Check github.token with gtr config."
+    if status == 404:
+        return (
+            f"Not found on GitHub: {response.url or message}. Check the owner, repository, tag, or commit; "
+            "tags match exactly (v1.2.0 is not 1.2.0), and gtr tag list shows the existing ones."
+        )
+    return message
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = _parser()
     try:
@@ -1038,7 +1069,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.exit(130, "gtr: interrupted\n")
     except Exception as error:  # noqa: BLE001
         # The CLI owns presentation; library callers still receive the original exceptions.
-        message = str(error) or type(error).__name__
+        message = _error_message(error)
         notes = getattr(error, "__notes__", ())
         parser.exit(1, "\n".join((f"gtr: error: {message}", *notes)) + "\n")
 

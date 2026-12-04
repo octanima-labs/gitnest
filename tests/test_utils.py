@@ -39,9 +39,16 @@ def _isolated_providers(monkeypatch, tmp_path) -> None:
     # Launchers and shortcuts go under tmp_path, never the real ~/.local.
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_BIN_HOME", str(tmp_path / "bin"))
+    # install() refuses files built for another platform; pin the host so results never depend on it.
+    _pin_host(monkeypatch, "linux")
 
 
-def _tar_archive(path: Path, files: dict[str, bytes]) -> None:
+def _pin_host(monkeypatch, os_name: str) -> None:
+    host = Platform(os_name, "x86_64", "gnu" if os_name == "linux" else None)
+    monkeypatch.setattr(platforms, "detect_platform", lambda: host)
+
+
+def _tar_archive(path: Path, files: dict[str, bytes], modes: dict[str, int] | None = None) -> None:
     with tarfile.open(path, "w:gz") as archive:
         dirs = {str(Path(name).parent) for name in files if str(Path(name).parent) != "."}
         for directory in sorted(item for item in dirs if item):
@@ -51,13 +58,17 @@ def _tar_archive(path: Path, files: dict[str, bytes]) -> None:
         for name, content in files.items():
             info = tarfile.TarInfo(name)
             info.size = len(content)
+            info.mode = (modes or {}).get(name, 0o644)
             archive.addfile(info, io.BytesIO(content))
 
 
-def _zip_archive(path: Path, files: dict[str, bytes]) -> None:
+def _zip_archive(path: Path, files: dict[str, bytes], modes: dict[str, int] | None = None) -> None:
     with zipfile.ZipFile(path, "w") as archive:
         for name, content in files.items():
-            archive.writestr(name, content)
+            info = zipfile.ZipInfo(name)
+            info.create_system = 3
+            info.external_attr = (modes or {}).get(name, 0o644) << 16
+            archive.writestr(info, content)
 
 
 def _downloaded_path(app_dir: Path, filename: str) -> Path:
@@ -108,6 +119,7 @@ def _write_install_record(
     link_paths: tuple[Path, ...] = (),
     shortcut_paths: tuple[Path, ...] = (),
     pipx_name: str | None = None,
+    pipx_suffix: str | None = None,
     source_name: str = "tool.zip",
 ) -> Path:
     destination = app_dir / provider / owner / repo / tag
@@ -152,6 +164,7 @@ def _write_install_record(
             "link_paths": [str(path) for path in link_paths],
             "shortcut_paths": [str(path) for path in shortcut_paths],
             "pipx_name": pipx_name,
+            "pipx_suffix": pipx_suffix,
             "keep_source": False,
             "source_removed": False,
             "notes": [],
@@ -585,34 +598,54 @@ def test_uninstall_blocks_shared_tag_directory(monkeypatch, tmp_path) -> None:
     assert len(metadata["repos"]["github/apple/swift-protobuf"]["installs"]) == 2
 
 
-def test_uninstall_runs_pipx_best_effort_and_deletes_metadata(monkeypatch, tmp_path) -> None:
+def test_uninstall_runs_pipx_first_and_keeps_everything_on_failure(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
+    link = tmp_path / "bin" / "tool"
     destination = _write_install_record(
         app_dir,
         install_id="pipx-record",
         kind="pipx",
         pipx_name="tool",
+        link_paths=(link,),
     )
     called: dict[str, object] = {}
 
     def popen(command: list[str], **kwargs: object) -> _OutputProcess:
         called["command"] = command
         called["kwargs"] = kwargs
-        return _OutputProcess(pid=222, exit_code=1, stderr="not installed\n")
+        return _OutputProcess(pid=222, exit_code=1, stderr="venv is locked\n")
 
     monkeypatch.setattr(utils.subprocess, "Popen", popen)
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    result = uninstall("swift-protobuf")
+    with pytest.raises(RuntimeError, match="pipx uninstall tool exited with code 1; nothing was removed: venv is locked"):
+        uninstall("swift-protobuf")
 
     assert called == {
         "command": [sys.executable, "-m", "pipx", "uninstall", "tool"],
         "kwargs": {"stdout": utils.subprocess.PIPE, "stderr": utils.subprocess.PIPE, "text": True},
     }
+    assert destination.exists()
+    assert link.is_symlink()
+    assert len(_records(app_dir)) == 1
+
+
+def test_uninstall_treats_a_missing_pipx_app_as_removed(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    destination = _write_install_record(app_dir, install_id="pipx-record", kind="pipx", pipx_name="tool")
+    monkeypatch.setattr(
+        utils.subprocess,
+        "Popen",
+        lambda command, **kwargs: _OutputProcess(pid=222, exit_code=1, stderr="Nothing to uninstall for tool\n"),
+    )
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = uninstall("swift-protobuf")
+
     assert result.pipx_name == "tool"
     assert result.pipx_process_id == 222
     assert result.pipx_exit_code == 1
-    assert result.notes == ("pipx uninstall for tool exited with code 1.",)
+    assert result.notes == ("pipx app tool was already uninstalled.",)
     assert not destination.exists()
     assert yaml.safe_load((app_dir / "installs.yaml").read_text()) == {"version": 2, "repos": {}}
 
@@ -775,16 +808,83 @@ def test_update_explicit_links_replace_inferred_links(monkeypatch, tmp_path) -> 
     assert new_link.is_symlink()
 
 
-def test_update_reuses_old_pipx_name(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("recorded_venv", [True, False])
+def test_uninstall_wheel_says_how_to_remove_the_package(monkeypatch, tmp_path, recorded_venv) -> None:
     app_dir = tmp_path / "apps"
-    _write_install_record(app_dir, install_id="pipx-old", kind="pipx", pipx_name="tool")
+    destination = _write_install_record(app_dir, kind="python_wheel", source_name="my_tool-1.0-py3-none-any.whl")
+    venv = tmp_path / "venv"
+    if recorded_venv:
+        metadata_path = app_dir / "installs.yaml"
+        metadata = yaml.safe_load(metadata_path.read_text())
+        metadata["repos"]["github/apple/swift-protobuf"]["installs"][0]["venv"] = str(venv)
+        metadata_path.write_text(yaml.safe_dump(metadata))
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+
+    result = uninstall("swift-protobuf")
+
+    where = f" in {venv}. Remove it with {venv / 'bin' / 'python'}" if recorded_venv else ". Remove it with VENV/bin/python"
+    assert result.notes == (
+        (
+            f"gtr does not remove packages from virtual environments: my-tool is still installed{where} "
+            "-m pip uninstall my-tool."
+        ),
+    )
+    assert not destination.exists()
+    assert yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"] == {}
+
+
+def test_install_refuses_a_file_for_another_platform_unless_ignored(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool-aarch64-apple-darwin.tar.gz")
+    _tar_archive(archive_path, {"tool/bin/tool": b"mach-o"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(ValueError, match=r"built for macos, not for this machine \(linux/x86_64 \(gnu\)\).*--ignore-platform"):
+        install(archive_path)
+
+    assert [path.name for path in archive_path.parent.iterdir()] == [archive_path.name]
+    assert not (app_dir / "installs.yaml").exists()
+
+    result = install(archive_path, no_links=True, ignore_platform=True)
+
+    assert result.kind == "archive"
+    assert len(_records(app_dir)) == 1
+
+
+def test_update_refuses_a_foreign_source_before_uninstalling(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    old_destination = _write_install_record(app_dir)
+    new_archive = _downloaded_tag_path(app_dir, "v2.0.0", "tool-x86_64-pc-windows-msvc.zip")
+    _zip_archive(new_archive, {"tool/tool.exe": b"MZ"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(ValueError, match="built for windows"):
+        update(new_archive)
+
+    assert old_destination.exists()
+    assert [record["id"] for record in _records(app_dir)] == ["install-1"]
+
+
+@pytest.mark.parametrize(
+    ("old_name", "old_suffix", "install_args", "installed"),
+    [
+        # Without a suffix the app name must not become one (pipx would install "tooltool").
+        ("tool", None, [], "tool 2.0.0"),
+        ("toolx", "x", ["--suffix", "x"], "tool 2.0.0 (toolx)"),
+    ],
+)
+def test_update_reuses_old_pipx_suffix(monkeypatch, tmp_path, old_name, old_suffix, install_args, installed) -> None:
+    app_dir = tmp_path / "apps"
+    _write_install_record(app_dir, install_id="pipx-old", kind="pipx", pipx_name=old_name, pipx_suffix=old_suffix)
     new_archive = _downloaded_tag_path(app_dir, "v2.0.0", "tool.zip")
     new_archive.write_bytes(b"archive")
     calls: list[list[str]] = []
 
     def popen(command: list[str], **kwargs: object) -> _OutputProcess:
         calls.append(command)
-        return _OutputProcess(pid=123 + len(calls), exit_code=0)
+        stdout = f"installed package {installed}, installed using Python 3.12\n" if "install" in command else ""
+        return _OutputProcess(pid=123 + len(calls), exit_code=0, stdout=stdout)
 
     monkeypatch.setattr(utils.subprocess, "Popen", popen)
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
@@ -792,11 +892,13 @@ def test_update_reuses_old_pipx_name(monkeypatch, tmp_path) -> None:
     result = update(new_archive)
 
     assert calls == [
-        [sys.executable, "-m", "pipx", "uninstall", "tool"],
-        [sys.executable, "-m", "pipx", "install", "--suffix", "tool", str(new_archive)],
+        [sys.executable, "-m", "pipx", "uninstall", old_name],
+        [sys.executable, "-m", "pipx", "install", *install_args, str(new_archive)],
     ]
     assert result.install.kind == "pipx"
-    assert result.install.pipx_name == "tool"
+    assert (result.install.pipx_name, result.install.pipx_suffix) == (old_name, old_suffix)
+    [record] = _records(app_dir)
+    assert (record["pipx_name"], record["pipx_suffix"]) == (old_name, old_suffix)
 
 
 def test_update_rejects_unsupported_wheel_without_pipx(monkeypatch, tmp_path) -> None:
@@ -916,7 +1018,7 @@ def test_install_fails_if_target_exists(monkeypatch, tmp_path) -> None:
     _zip_archive(archive_path, {"tool/bin/run": b"new"})
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError, match=r"Install target already exists: .*run\. This tag may already be installed"):
         install(archive_path)
 
     assert archive_path.exists()
@@ -1100,6 +1202,7 @@ class _OutputProcess:
 
 
 def test_install_msi_deletes_when_registry_detects_new_program(monkeypatch, tmp_path) -> None:
+    _pin_host(monkeypatch, "windows")
     app_dir = tmp_path / "apps"
     path = _downloaded_path(app_dir, "tool.msi")
     path.write_bytes(b"msi")
@@ -1128,6 +1231,7 @@ def test_install_msi_deletes_when_registry_detects_new_program(monkeypatch, tmp_
 
 
 def test_install_msi_keeps_source_when_success_is_not_verified(monkeypatch, tmp_path) -> None:
+    _pin_host(monkeypatch, "windows")
     app_dir = tmp_path / "apps"
     path = _downloaded_path(app_dir, "tool.msi")
     path.write_bytes(b"msi")
@@ -1150,6 +1254,7 @@ def test_install_msi_keeps_source_when_success_is_not_verified(monkeypatch, tmp_
 
 
 def test_install_msi_raises_on_non_windows(monkeypatch, tmp_path) -> None:
+    _pin_host(monkeypatch, "windows")
     app_dir = tmp_path / "apps"
     path = _downloaded_path(app_dir, "tool.msi")
     path.write_bytes(b"msi")
@@ -1160,6 +1265,7 @@ def test_install_msi_raises_on_non_windows(monkeypatch, tmp_path) -> None:
 
 
 def test_install_setup_exe_executes_and_keeps_source_on_nonzero_exit(monkeypatch, tmp_path) -> None:
+    _pin_host(monkeypatch, "windows")
     app_dir = tmp_path / "apps"
     path = _downloaded_path(app_dir, "tool-setup.exe")
     path.write_bytes(b"exe")
@@ -1183,6 +1289,7 @@ def test_install_setup_exe_executes_and_keeps_source_on_nonzero_exit(monkeypatch
 
 
 def test_install_setup_exe_keep_source_prevents_delete_on_success(monkeypatch, tmp_path) -> None:
+    _pin_host(monkeypatch, "windows")
     app_dir = tmp_path / "apps"
     path = _downloaded_path(app_dir, "tool-setup.exe")
     path.write_bytes(b"exe")
@@ -1199,6 +1306,7 @@ def test_install_setup_exe_keep_source_prevents_delete_on_success(monkeypatch, t
 
 
 def test_install_setup_exe_deletes_when_expected_paths_exist(monkeypatch, tmp_path) -> None:
+    _pin_host(monkeypatch, "windows")
     app_dir = tmp_path / "apps"
     path = _downloaded_path(app_dir, "tool-setup.exe")
     path.write_bytes(b"exe")
@@ -1225,6 +1333,7 @@ def test_install_setup_exe_deletes_when_expected_paths_exist(monkeypatch, tmp_pa
 
 
 def test_install_classifies_exe_as_standalone_executable(monkeypatch, tmp_path) -> None:
+    _pin_host(monkeypatch, "windows")
     app_dir = tmp_path / "apps"
     path = _downloaded_path(app_dir, "tool.exe")
     path.write_bytes(b"exe")
@@ -1239,6 +1348,7 @@ def test_install_classifies_exe_as_standalone_executable(monkeypatch, tmp_path) 
 
 
 def test_install_untrusted_standalone_exe_moves_to_repo_tag_directory(monkeypatch, tmp_path) -> None:
+    _pin_host(monkeypatch, "windows")
     app_dir = tmp_path / "apps"
     path = tmp_path / "tool.exe"
     path.write_bytes(b"exe")
@@ -1256,6 +1366,7 @@ def test_install_untrusted_standalone_exe_moves_to_repo_tag_directory(monkeypatc
 
 
 def test_install_untrusted_standalone_exe_creates_windows_wrappers(monkeypatch, tmp_path) -> None:
+    _pin_host(monkeypatch, "windows")
     app_dir = tmp_path / "apps"
     appdata = tmp_path / "appdata"
     path = tmp_path / "tool.exe"
@@ -1509,6 +1620,16 @@ def test_install_wheel_rejects_invalid_venv(monkeypatch, tmp_path) -> None:
         install(path, venv=tmp_path / "venv")
 
 
+def test_run_process_keeps_stdout_for_gtr(capfd) -> None:
+    # pip's progress must not end up in gtr's stdout, where it would corrupt --yaml output.
+    _process_id, exit_code = utils._run_process([sys.executable, "-c", "print('pip progress')"])
+
+    out, err = capfd.readouterr()
+    assert exit_code == 0
+    assert out == ""
+    assert "pip progress" in err
+
+
 def test_install_wheel_runs_pip_and_deletes_on_success(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     path = _downloaded_path(app_dir, "tool-1.0.0-py3-none-any.whl")
@@ -1516,8 +1637,9 @@ def test_install_wheel_runs_pip_and_deletes_on_success(monkeypatch, tmp_path) ->
     venv = _venv_root(tmp_path / "venv")
     called: dict[str, object] = {}
 
-    def popen(command: list[str]) -> _Process:
+    def popen(command: list[str], **kwargs: object) -> _Process:
         called["command"] = command
+        called["kwargs"] = kwargs
         return _Process(pid=321, exit_code=0)
 
     monkeypatch.setattr(utils.subprocess, "Popen", popen)
@@ -1526,7 +1648,12 @@ def test_install_wheel_runs_pip_and_deletes_on_success(monkeypatch, tmp_path) ->
     result = install(path, venv=venv)
 
     assert result.kind == "python_wheel"
-    assert called == {"command": [str(venv / "bin" / "python"), "-m", "pip", "install", str(path)]}
+    assert called == {
+        "command": [str(venv / "bin" / "python"), "-m", "pip", "install", str(path)],
+        "kwargs": {"stdout": utils.STDERR_FD},
+    }
+    assert result.venv == venv
+    assert _records(app_dir)[0]["venv"] == str(venv)
     assert result.process_id == 321
     assert result.exit_code == 0
     assert result.source_removed is True
@@ -1538,7 +1665,7 @@ def test_install_wheel_keep_source_prevents_delete(monkeypatch, tmp_path) -> Non
     path = _downloaded_path(app_dir, "tool-1.0.0-py3-none-any.whl")
     path.write_bytes(b"wheel")
     venv = _venv_root(tmp_path / "venv")
-    monkeypatch.setattr(utils.subprocess, "Popen", lambda command: _Process(pid=321, exit_code=0))
+    monkeypatch.setattr(utils.subprocess, "Popen", lambda command, **kwargs: _Process(pid=321, exit_code=0))
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     result = install(path, keep_source=True, venv=venv)
@@ -1553,7 +1680,7 @@ def test_install_wheel_keeps_source_on_nonzero_exit(monkeypatch, tmp_path) -> No
     path = _downloaded_path(app_dir, "tool-1.0.0-py3-none-any.whl")
     path.write_bytes(b"wheel")
     venv = _venv_root(tmp_path / "venv")
-    monkeypatch.setattr(utils.subprocess, "Popen", lambda command: _Process(pid=321, exit_code=1))
+    monkeypatch.setattr(utils.subprocess, "Popen", lambda command, **kwargs: _Process(pid=321, exit_code=1))
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     result = install(path, venv=venv)
@@ -1594,7 +1721,7 @@ def test_install_pipx_archive_deletes_source_on_success(monkeypatch, tmp_path) -
     assert metadata["repos"]["github/apple/swift-protobuf"]["installs"][0]["pipx_name"] == "tool"
 
 
-def test_install_pipx_wheel_passes_suffix_name(monkeypatch, tmp_path) -> None:
+def test_install_pipx_wheel_passes_suffix_and_records_app_name(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     path = _downloaded_path(app_dir, "tool-1.0.0-py3-none-any.whl")
     path.write_bytes(b"wheel")
@@ -1603,19 +1730,24 @@ def test_install_pipx_wheel_passes_suffix_name(monkeypatch, tmp_path) -> None:
     def popen(command: list[str], **kwargs: object) -> _OutputProcess:
         called["command"] = command
         called["kwargs"] = kwargs
-        return _OutputProcess(pid=654, exit_code=0)
+        return _OutputProcess(
+            pid=654, exit_code=0, stdout="installed package tool 1.0.0 (toolx), installed using Python 3.12\n"
+        )
 
     monkeypatch.setattr(utils.subprocess, "Popen", popen)
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    result = install(path, pipx=True, pipx_name="tool")
+    result = install(path, pipx=True, pipx_suffix="x")
 
     assert result.kind == "pipx"
     assert called == {
-        "command": [sys.executable, "-m", "pipx", "install", "--suffix", "tool", str(path)],
+        "command": [sys.executable, "-m", "pipx", "install", "--suffix", "x", str(path)],
         "kwargs": {"stdout": utils.subprocess.PIPE, "stderr": utils.subprocess.PIPE, "text": True},
     }
-    assert result.pipx_name == "tool"
+    # pipx uninstall needs the app name pipx reports, not the suffix.
+    assert (result.pipx_name, result.pipx_suffix) == ("toolx", "x")
+    [record] = _records(app_dir)
+    assert (record["pipx_name"], record["pipx_suffix"]) == ("toolx", "x")
     assert result.source_removed is True
     assert not path.exists()
 
@@ -1672,7 +1804,7 @@ def test_install_pipx_keeps_source_on_nonzero_exit(monkeypatch, tmp_path) -> Non
     assert not (app_dir / "installs.yaml").exists()
 
 
-def test_install_pipx_requires_parseable_name_when_suffix_is_omitted(monkeypatch, tmp_path) -> None:
+def test_install_pipx_requires_parseable_app_name(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     path = _downloaded_path(app_dir, "tool.zip")
     path.write_bytes(b"archive")
@@ -1683,14 +1815,55 @@ def test_install_pipx_requires_parseable_name_when_suffix_is_omitted(monkeypatch
     )
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    with pytest.raises(ValueError, match="Could not determine pipx package name"):
+    with pytest.raises(ValueError, match="Could not determine the pipx app name"):
         install(path, pipx=True)
 
     assert path.exists()
     assert not (app_dir / "installs.yaml").exists()
 
 
+def test_install_pipx_rejects_an_app_pipx_already_has(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool-1.0.0-py3-none-any.whl")
+    path.write_bytes(b"wheel")
+    output = "'tool' (1.0.0) is already installed. Not\nmodifying existing installation in\n'/venvs/tool'.\n"
+    monkeypatch.setattr(
+        utils.subprocess,
+        "Popen",
+        lambda command, **kwargs: _OutputProcess(pid=654, exit_code=0, stdout=output),
+    )
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(ValueError, match="already installed.*--suffix"):
+        install(path, pipx=True)
+
+    assert path.exists()
+    assert not (app_dir / "installs.yaml").exists()
+
+
+@pytest.mark.parametrize("kind", ["tar", "zip"])
+def test_archive_extraction_keeps_executable_bits(monkeypatch, tmp_path, kind) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, f"tool.{'tar.gz' if kind == 'tar' else 'zip'}")
+    files = {"tool/bin/tool": b"\x7fELF binary", "tool/README.md": b"docs"}
+    modes = {"tool/bin/tool": 0o755, "tool/README.md": 0o644}
+    (_tar_archive if kind == "tar" else _zip_archive)(archive_path, files, modes)
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    monkeypatch.setattr("sys.stdin", _TTY("1\n"))
+
+    result = install(archive_path)
+
+    destination = archive_path.parent
+    binary = destination / "bin" / "tool"
+    assert os.access(binary, os.X_OK)
+    assert not os.access(destination / "README.md", os.X_OK)
+    # A binary without a shebang is detected only through its execute bit.
+    assert result.executable_paths == (binary,)
+
+
 def test_install_pipx_rejects_unsupported_extension(monkeypatch, tmp_path) -> None:
+    _pin_host(monkeypatch, "windows")
     app_dir = tmp_path / "apps"
     path = _downloaded_path(app_dir, "tool.exe")
     path.write_bytes(b"exe")
@@ -1737,6 +1910,7 @@ def test_install_app_bundle_classifies_directory(monkeypatch, tmp_path) -> None:
 
 
 def test_install_rejects_unsupported_files(monkeypatch, tmp_path) -> None:
+    _pin_host(monkeypatch, "macos")
     app_dir = tmp_path / "apps"
     path = _downloaded_path(app_dir, "tool.dmg")
     path.write_bytes(b"dmg")
@@ -2072,12 +2246,47 @@ def test_install_from_url_exact_asset_skips_detection(monkeypatch, tmp_path) -> 
     _serve_release("releases/tags/v1.0.0", "v1.0.0", _platform_assets(tmp_path))
 
     result = install_from_url(
-        "https://github.com/apple/swift-protobuf/releases/download/v1.0.0/tool-aarch64-apple-darwin.tar.gz",
+        "https://github.com/apple/swift-protobuf/releases/download/v1.0.0/tool-x86_64-unknown-linux-musl.tar.gz",
         no_links=True,
     )
 
-    assert result.download.filename == "tool-aarch64-apple-darwin.tar.gz"
+    assert result.download.filename == "tool-x86_64-unknown-linux-musl.tar.gz"
     assert _records(app_dir)[0]["selection"]["os"] is None
+
+
+@responses.activate
+def test_install_from_url_rejects_venv_wheel_updates_before_any_request(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _write_install_record(app_dir, kind="python_wheel", source_name="tool-1.0-py3-none-any.whl")
+
+    with pytest.raises(ValueError, match="Wheels installed with --venv cannot be updated"):
+        install_from_url("https://github.com/apple/swift-protobuf", update=True)
+
+    assert len(responses.calls) == 0
+
+
+@responses.activate
+def test_install_from_url_refuses_a_foreign_asset_before_downloading(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _serve_release("releases/tags/v1.0.0", "v1.0.0", _platform_assets(tmp_path))
+
+    with pytest.raises(ValueError, match=r"tool-aarch64-apple-darwin.tar.gz is built for macos, not for this machine"):
+        install_from_url("https://github.com/apple/swift-protobuf/tree/v1.0.0", target_os="macos", arch="arm64")
+
+    assert _download_calls() == []
+    assert not (app_dir / "installs.yaml").exists()
+
+    result = install_from_url(
+        "https://github.com/apple/swift-protobuf/tree/v1.0.0",
+        target_os="macos",
+        arch="arm64",
+        no_links=True,
+        ignore_platform=True,
+    )
+    assert result.install is not None
+    assert result.install.kind == "archive"
 
 
 @responses.activate

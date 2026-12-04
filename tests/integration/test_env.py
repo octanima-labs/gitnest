@@ -1,0 +1,39 @@
+"""User environment: launcher directory on PATH, config errors, and custom providers."""
+
+from __future__ import annotations
+
+from conftest import BIN_DIR, CONF_FILE, HOME, conf, gtr, gtr_yaml, run, write_conf
+
+
+def test_ensurepath_is_idempotent() -> None:
+    first = gtr_yaml("ensurepath")
+    assert (first["changed"], first["method"], first["modified_path"]) == (True, "shell_file", str(HOME / ".bashrc"))
+    assert BIN_DIR.is_dir()
+    second = gtr_yaml("ensurepath")
+    assert (second["changed"], second["already_configured"]) == (False, True)
+    assert (HOME / ".bashrc").read_text().count(str(BIN_DIR)) == 1
+    path = run("bash", "-ic", "echo $PATH").stdout.strip()
+    assert str(BIN_DIR) in path.split(":")
+
+
+def test_malformed_config_names_the_file() -> None:
+    CONF_FILE.write_text("github: [unclosed\n")
+    try:
+        result = gtr("download", "--dry-run", "github/sharkdp/fd/v10.5.2", expect=1)
+    finally:
+        write_conf()
+    assert str(CONF_FILE) in result.stderr
+
+
+def test_help_works_with_a_malformed_config() -> None:
+    CONF_FILE.write_text("github: [unclosed\n")
+    try:
+        assert "usage: gtr" in gtr("--help").stdout
+    finally:
+        write_conf()
+
+
+def test_custom_provider_is_listed_but_not_operable() -> None:
+    with conf({"corp": {"url": "https://git.example.org", "provider": "github"}}):
+        result = gtr("download", "--dry-run", "corp/team/app/v1", expect=1)
+    assert "not implemented for provider" in result.stderr

@@ -85,6 +85,41 @@ def test_command_failures_use_stderr_and_nonzero_exit(monkeypatch, capsys, error
     assert "Traceback" not in captured.err
 
 
+def _http_error(status: int, headers: dict[str, str] | None = None) -> requests.HTTPError:
+    response = requests.Response()
+    response.status_code = status
+    response.url = "https://api.github.com/repos/frida/frida/releases/tags/nope"
+    response.headers.update(headers or {})
+    return requests.HTTPError(f"{status} Client Error", response=response)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            _http_error(404),
+            (
+                "Not found on GitHub: https://api.github.com/repos/frida/frida/releases/tags/nope. Check the owner, "
+                "repository, tag, or commit; tags match exactly"
+            ),
+        ),
+        (_http_error(403, {"X-RateLimit-Remaining": "0"}), "GitHub API rate limit exceeded (403 Client Error)"),
+        (_http_error(401), "GitHub rejected the configured token (401 Client Error)"),
+        (_http_error(403), "gtr: error: 403 Client Error\n"),
+    ],
+)
+def test_github_http_errors_explain_the_likely_cause(monkeypatch, capsys, error, expected) -> None:
+    def fail(args):
+        raise error
+
+    monkeypatch.setattr(cli, "_list_apps", fail)
+
+    with pytest.raises(SystemExit):
+        cli.main(["list"])
+
+    assert expected in capsys.readouterr().err
+
+
 def test_command_failure_preserves_recovery_notes(monkeypatch, capsys) -> None:
     def fail(args):
         error = OSError("Could not save configuration")
@@ -509,7 +544,8 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         no_links: bool,
         venv: str | None,
         pipx: bool,
-        pipx_name: str | None,
+        pipx_suffix: str | None,
+        ignore_platform: bool,
         update: bool,
         new_tag: str | None,
         install_id: str | None,
@@ -526,7 +562,8 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         called["no_links"] = no_links
         called["venv"] = venv
         called["pipx"] = pipx
-        called["pipx_name"] = pipx_name
+        called["pipx_suffix"] = pipx_suffix
+        called["ignore_platform"] = ignore_platform
         called["update"] = update
         called["new_tag"] = new_tag
         called["install_id"] = install_id
@@ -555,7 +592,8 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         "no_links": False,
         "venv": None,
         "pipx": False,
-        "pipx_name": None,
+        "pipx_suffix": None,
+        "ignore_platform": False,
         "update": False,
         "new_tag": None,
         "install_id": None,
@@ -581,7 +619,8 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
         no_links: bool,
         venv: str | None,
         pipx: bool,
-        pipx_name: str | None,
+        pipx_suffix: str | None,
+        ignore_platform: bool,
         update: bool,
         new_tag: str | None,
         install_id: str | None,
@@ -600,7 +639,8 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
                 "no_links": no_links,
                 "venv": venv,
                 "pipx": pipx,
-                "pipx_name": pipx_name,
+                "pipx_suffix": pipx_suffix,
+                "ignore_platform": ignore_platform,
                 "update": update,
                 "new_tag": new_tag,
                 "install_id": install_id,
@@ -637,7 +677,8 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
         "no_links": False,
         "venv": None,
         "pipx": False,
-        "pipx_name": None,
+        "pipx_suffix": None,
+        "ignore_platform": False,
         "update": False,
         "new_tag": None,
         "install_id": None,
@@ -660,7 +701,8 @@ def test_install_command_passes_link_specs(monkeypatch, tmp_path) -> None:
         no_links: bool,
         venv: str | None,
         pipx: bool,
-        pipx_name: str | None,
+        pipx_suffix: str | None,
+        ignore_platform: bool,
         update: bool,
         new_tag: str | None,
         install_id: str | None,
@@ -673,7 +715,8 @@ def test_install_command_passes_link_specs(monkeypatch, tmp_path) -> None:
                 "no_links": no_links,
                 "venv": venv,
                 "pipx": pipx,
-                "pipx_name": pipx_name,
+                "pipx_suffix": pipx_suffix,
+                "ignore_platform": ignore_platform,
                 "update": update,
                 "new_tag": new_tag,
                 "install_id": install_id,
@@ -706,7 +749,8 @@ def test_install_command_passes_link_specs(monkeypatch, tmp_path) -> None:
         "no_links": False,
         "venv": None,
         "pipx": False,
-        "pipx_name": None,
+        "pipx_suffix": None,
+        "ignore_platform": False,
         "update": False,
         "new_tag": None,
         "install_id": None,
@@ -729,7 +773,8 @@ def test_install_command_passes_no_links(monkeypatch, tmp_path) -> None:
         no_links: bool,
         venv: str | None,
         pipx: bool,
-        pipx_name: str | None,
+        pipx_suffix: str | None,
+        ignore_platform: bool,
         update: bool,
         new_tag: str | None,
         install_id: str | None,
@@ -742,7 +787,8 @@ def test_install_command_passes_no_links(monkeypatch, tmp_path) -> None:
                 "no_links": no_links,
                 "venv": venv,
                 "pipx": pipx,
-                "pipx_name": pipx_name,
+                "pipx_suffix": pipx_suffix,
+                "ignore_platform": ignore_platform,
                 "update": update,
                 "new_tag": new_tag,
                 "install_id": install_id,
@@ -766,7 +812,8 @@ def test_install_command_passes_no_links(monkeypatch, tmp_path) -> None:
         "no_links": True,
         "venv": None,
         "pipx": False,
-        "pipx_name": None,
+        "pipx_suffix": None,
+        "ignore_platform": False,
         "update": False,
         "new_tag": None,
         "install_id": None,
@@ -789,7 +836,8 @@ def test_install_command_passes_venv(monkeypatch, tmp_path) -> None:
         no_links: bool,
         venv: str | None,
         pipx: bool,
-        pipx_name: str | None,
+        pipx_suffix: str | None,
+        ignore_platform: bool,
         update: bool,
         new_tag: str | None,
         install_id: str | None,
@@ -800,7 +848,8 @@ def test_install_command_passes_venv(monkeypatch, tmp_path) -> None:
                 "path": path,
                 "venv": venv,
                 "pipx": pipx,
-                "pipx_name": pipx_name,
+                "pipx_suffix": pipx_suffix,
+                "ignore_platform": ignore_platform,
                 "update": update,
                 "new_tag": new_tag,
                 "install_id": install_id,
@@ -822,7 +871,8 @@ def test_install_command_passes_venv(monkeypatch, tmp_path) -> None:
         "path": "tool.whl",
         "venv": "venv",
         "pipx": False,
-        "pipx_name": None,
+        "pipx_suffix": None,
+        "ignore_platform": False,
         "update": False,
         "new_tag": None,
         "install_id": None,
@@ -845,7 +895,8 @@ def test_install_command_passes_pipx_options(monkeypatch, tmp_path) -> None:
         no_links: bool,
         venv: str | None,
         pipx: bool,
-        pipx_name: str | None,
+        pipx_suffix: str | None,
+        ignore_platform: bool,
         update: bool,
         new_tag: str | None,
         install_id: str | None,
@@ -855,7 +906,8 @@ def test_install_command_passes_pipx_options(monkeypatch, tmp_path) -> None:
             {
                 "path": path,
                 "pipx": pipx,
-                "pipx_name": pipx_name,
+                "pipx_suffix": pipx_suffix,
+                "ignore_platform": ignore_platform,
                 "update": update,
                 "new_tag": new_tag,
                 "install_id": install_id,
@@ -871,12 +923,13 @@ def test_install_command_passes_pipx_options(monkeypatch, tmp_path) -> None:
 
     monkeypatch.setattr(cli, "install", fake_install)
 
-    cli.main(["install", "--pipx", "--name", "tool", "tool.tar.gz"])
+    cli.main(["install", "--pipx", "--suffix", "tool", "tool.tar.gz"])
 
     assert called == {
         "path": "tool.tar.gz",
         "pipx": True,
-        "pipx_name": "tool",
+        "pipx_suffix": "tool",
+        "ignore_platform": False,
         "update": False,
         "new_tag": None,
         "install_id": None,
@@ -951,7 +1004,8 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
         no_links: bool,
         venv: str | None,
         pipx: bool,
-        pipx_name: str | None,
+        pipx_suffix: str | None,
+        ignore_platform: bool,
         update: bool,
         new_tag: str | None,
         install_id: str | None,
@@ -970,7 +1024,8 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
                 "no_links": no_links,
                 "venv": venv,
                 "pipx": pipx,
-                "pipx_name": pipx_name,
+                "pipx_suffix": pipx_suffix,
+                "ignore_platform": ignore_platform,
                 "update": update,
                 "new_tag": new_tag,
                 "install_id": install_id,
@@ -1032,7 +1087,8 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
         "no_links": False,
         "venv": None,
         "pipx": False,
-        "pipx_name": None,
+        "pipx_suffix": None,
+        "ignore_platform": False,
         "update": True,
         "new_tag": None,
         "install_id": "old-id",

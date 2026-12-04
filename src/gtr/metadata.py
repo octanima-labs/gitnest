@@ -38,6 +38,9 @@ class InstallMetadata:
     link_paths: tuple[Path, ...]
     shortcut_paths: tuple[Path, ...]
     pipx_name: str | None = None
+    """pipx app (venv) name used by ``pipx uninstall``: the package name plus ``pipx_suffix``."""
+    pipx_suffix: str | None = None
+    """``pipx install --suffix`` value, reused by updates. Records without the key load with ``None``."""
     keep_source: bool = False
     source_removed: bool = False
     notes: tuple[str, ...] = ()
@@ -52,6 +55,8 @@ class InstallMetadata:
     package_version: str | None = None
     package_manager: str | None = None
     """System package fields, set only for confirmed ``system_package`` records."""
+    venv: Path | None = None
+    """Virtual environment root of a ``python_wheel`` install; records without the key load with ``None``."""
     origin: str | None = None
     """Where the installed file came from: a URL or free text, for display only.
 
@@ -250,6 +255,7 @@ def _install_metadata_model(metadata: InstallMetadata) -> dict[str, Any]:
         "link_paths": _paths(metadata.link_paths),
         "shortcut_paths": _paths(metadata.shortcut_paths),
         "pipx_name": metadata.pipx_name,
+        "pipx_suffix": metadata.pipx_suffix,
         "keep_source": metadata.keep_source,
         "source_removed": metadata.source_removed,
         "notes": list(metadata.notes),
@@ -262,5 +268,6 @@ def _install_metadata_model(metadata: InstallMetadata) -> dict[str, Any]:
         "package_name": metadata.package_name,
         "package_version": metadata.package_version,
         "package_manager": metadata.package_manager,
+        "venv": str(metadata.venv) if metadata.venv is not None else None,
         "origin": metadata.origin,
     }

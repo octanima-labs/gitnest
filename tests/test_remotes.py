@@ -902,7 +902,7 @@ def test_download_asset_fails_if_destination_exists(monkeypatch, tmp_path) -> No
         status=200,
     )
 
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError, match=r"Download destination already exists: .*tool\.tar\.gz\. Install it with"):
         Github(owner="apple", repo="swift-protobuf").download_asset(None, ".tar.gz")
 
 
