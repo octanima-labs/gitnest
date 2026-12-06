@@ -35,6 +35,7 @@ from .remotes import (
 )
 from .utils import (
     AppListInfo,
+    CleanInfo,
     DownloadInstallInfo,
     EnsurePathInfo,
     InstallInfo,
@@ -43,12 +44,14 @@ from .utils import (
     UninstallInfo,
     UpdateInfo,
     ask_launchers,
+    clean_downloads,
     confirm_system_package,
     ensure_path,
     install,
     install_from_url,
     installed_versions,
     list_apps,
+    plan_clean,
     resolve_install_url,
     switch,
     uninstall,
@@ -399,6 +402,56 @@ def _print_app_list(info: AppListInfo, *, yaml_output: bool) -> None:
             owner_panels.append(Panel(Group(*repo_panels), title=escape(owner.name)))
         provider_panels.append(Panel(Group(*owner_panels), title=escape(provider.name)))
     console.print(Group(*provider_panels))
+
+
+def _format_size(size: int) -> str:
+    """Return ``size`` bytes as a short human-readable string, such as ``4.0 KiB``."""
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if value < 1024 or unit == "GiB":
+            return f"{size} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size} B"
+
+
+def _clean_lines(info: CleanInfo) -> list[str]:
+    total = sum(item.size for item in info.paths)
+    lines = [f"  {_format_size(item.size):>10}  {item.path}" for item in info.paths]
+    lines.append(f"  {_format_size(total):>10}  total, {len(info.paths)} path(s)")
+    return lines
+
+
+def _print_clean(info: CleanInfo, *, yaml_output: bool) -> None:
+    if yaml_output:
+        _print_yaml(info)
+        return
+    if not info.paths:
+        _log_notes(info.notes)
+        return
+    if info.dry_run:
+        # Like other dry-run reports, the list is data on stdout.
+        ui.out("Would delete:")
+        for line in _clean_lines(info):
+            ui.out(line)
+        return
+    for item in info.paths:
+        log.info("Deleted %s (%s)", item.path, _format_size(item.size))
+    log.log(ui.SUCCESS, "Freed %s in %d path(s)", _format_size(info.freed), len(info.paths))
+    _log_notes(info.notes)
+
+
+def _clean(args: Namespace) -> None:
+    if args.dry_run:
+        _print_clean(clean_downloads(args.name, tag=args.tag, dry_run=True), yaml_output=args.yaml)
+        return
+    yes = args.yes
+    if not yes and sys.stdin.isatty():
+        plan = plan_clean(args.name, tag=args.tag)
+        if plan.paths:
+            if not ui.confirm("Delete these unused downloads?", ["Unused downloads:", *_clean_lines(plan)]):
+                raise ValueError("Clean cancelled; nothing was deleted")
+            yes = True
+    _print_clean(clean_downloads(args.name, tag=args.tag, yes=yes), yaml_output=args.yaml)
 
 
 def _print_ensure_path(info: EnsurePathInfo, *, yaml_output: bool) -> None:
@@ -1225,6 +1278,35 @@ def _parser() -> ArgumentParser:
     list_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     list_parser.add_argument("-i", "--installed", action="store_true", help="show metadata-installed records only, including missing destinations")
     list_parser.set_defaults(func=_list_apps)
+
+    clean_parser = subparsers.add_parser(
+        "clean", help="Delete downloads that no installed version uses",
+        description="Delete unused downloads: tag directories APP_DIR/PROVIDER/OWNER/REPO/TAG that no install\n"
+        "record uses, and partial downloads (*.part). Installed versions, active or not, are never\n"
+        "deleted, nor is anything inside them except partial downloads; use gtr uninstall for them.\n"
+        "Directories outside the provider layout are ignored. Repository, owner, and provider\n"
+        "directories left empty are removed.\n\n"
+        "gtr lists the paths with their sizes and asks on an interactive terminal; -y/--yes skips\n"
+        "the question. Without a terminal and without -y, nothing is deleted and the command\n"
+        "fails. --dry-run only lists the paths. Do not run it while a download is in progress.",
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog="Examples:\n"
+        "  gtr clean --dry-run\n"
+        "  gtr clean NAME -y\n"
+        "  gtr clean github/OWNER/REPO --tag v1.0.0",
+    )
+    clean_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
+    clean_parser.add_argument("--tag", help="clean only this tag directory; requires NAME")
+    clean_parser.add_argument("--dry-run", action="store_true", help="list what would be deleted, without asking or deleting")
+    clean_parser.add_argument("-y", "--yes", action="store_true", help="delete without asking")
+    clean_parser.add_argument(
+        "name",
+        metavar="NAME",
+        nargs="?",
+        help="PROVIDER/OWNER/REPO, or any trailing part of whole segments, of a downloaded or installed "
+        "repository; default: every repository",
+    )
+    clean_parser.set_defaults(func=_clean)
 
     ensurepath = subparsers.add_parser(
         "ensurepath", help="Add the launcher directory to your user PATH",

@@ -26,6 +26,7 @@ from .metadata import (
     installed_records,
     load_metadata,
     make_repo_key,
+    match_repo_key,
     new_install_id,
     record_install,
     resolve_repo_key,
@@ -296,6 +297,33 @@ class AppListInfo:
     providers: tuple[ProviderListInfo, ...]
     notes: tuple[str, ...] = ()
     """Warnings such as launchers left behind by an interrupted switch; informational."""
+
+
+@dataclass(frozen=True)
+class CleanPath:
+    """A download :func:`clean_downloads` deletes (or, in a dry run, would delete)."""
+
+    path: Path
+    """An unused tag directory, or a partial download (``*.part``) file."""
+    size: int
+    """Bytes of the regular files it holds; symbolic links are not followed."""
+
+
+@dataclass(frozen=True)
+class CleanInfo:
+    """Result of :func:`plan_clean` and :func:`clean_downloads`.
+
+    ``dry_run``, ``paths`` (with ``path`` and ``size``), and ``freed`` belong to the CLI ``--yaml``
+    contract (the "Clean result" mapping); ``notes`` is informational.
+    """
+
+    dry_run: bool
+    """``True`` when nothing was deleted and ``paths`` lists what would be."""
+    paths: tuple[CleanPath, ...] = ()
+    """Deleted paths, or with ``dry_run`` the paths that would be deleted."""
+    freed: int = 0
+    """Total bytes deleted; ``0`` for a dry run."""
+    notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1041,6 +1069,145 @@ def list_apps(*, installed: bool = False) -> AppListInfo:
     _scan_installs(groups, data)
     info = _list_info_from_groups(app_dir, installed, groups)
     return replace(info, notes=_interrupted_switch_notes(data))
+
+
+def _tree_size(path: Path) -> int:
+    """Return the bytes of the regular files in ``path`` (a file or directory), without following links."""
+    if not path.is_dir() or path.is_symlink():
+        return path.lstat().st_size if path.is_file() and not path.is_symlink() else 0
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            child = Path(root, name)
+            if child.is_file() and not child.is_symlink():
+                total += child.lstat().st_size
+    return total
+
+
+def _resolved(path: Path) -> Path:
+    return path.resolve(strict=False)
+
+
+def _used_destinations(data: dict[str, Any]) -> set[Path]:
+    return {_resolved(record.destination) for record in installed_records(data)}
+
+
+def _downloaded_repos(app_dir: Path) -> dict[str, Path]:
+    """Map the ``provider/owner/repo`` key of every repository directory under known providers to it."""
+    repos: dict[str, Path] = {}
+    for provider in sorted(providers()):
+        provider_path = app_dir.joinpath(provider)
+        if not provider_path.is_dir():
+            continue
+        for owner_path in _visible_dirs(provider_path):
+            for repo_path in _visible_dirs(owner_path):
+                repos[make_repo_key(provider, owner_from_dir(owner_path.name), repo_path.name)] = repo_path
+    return repos
+
+
+def _partial_downloads(directory: Path) -> list[Path]:
+    return sorted(path for path in directory.rglob(f"*{PARTIAL_SUFFIX}") if path.is_file() and not path.is_symlink())
+
+
+def plan_clean(name: str | None = None, *, tag: str | None = None) -> CleanInfo:
+    """Return what :func:`clean_downloads` would delete, as a dry-run :class:`CleanInfo`, changing nothing.
+
+    Unused downloads are tag directories ``APP_DIR/PROVIDER/OWNER/REPO/TAG`` of known providers
+    that no install record uses as its destination (active and inactive installed versions are
+    always kept, with everything inside them), plus partial downloads (``*.part``) inside directories
+    that records use. Directories outside the provider layout are ignored.
+
+    ``name`` limits the plan to one repository: a ``provider/owner/repo`` key or any trailing part
+    of whole segments, matched against downloaded and installed repositories. ``tag`` limits it to
+    that tag directory and needs ``name``.
+
+    :raises ValueError: for ``tag`` without ``name``, or a ``name`` that matches no repository or
+        several.
+    """
+    if tag is not None and name is None:
+        raise ValueError("--tag needs NAME: gtr clean NAME --tag TAG")
+    app_dir = _app_dir()
+    data = load_metadata(_metadata_file())
+    repos = _downloaded_repos(app_dir)
+    if name is not None:
+        known = [*repos, *(record.repo_key for record in installed_records(data))]
+        repo_key = match_repo_key(known, name, kind="downloaded or installed repo")
+        repos = {repo_key: repos[repo_key]} if repo_key in repos else {}
+    used = _used_destinations(data)
+    paths: list[CleanPath] = []
+    for repo_path in repos.values():
+        for tag_path in _visible_dirs(repo_path):
+            if tag is not None and tag_path.name != _tag_path_segment(tag):
+                continue
+            if _resolved(tag_path) not in used:
+                paths.append(CleanPath(tag_path, _tree_size(tag_path)))
+                continue
+            paths.extend(CleanPath(path, _tree_size(path)) for path in _partial_downloads(tag_path))
+    notes = () if paths else ("Nothing to clean.",)
+    return CleanInfo(dry_run=True, paths=tuple(paths), notes=notes)
+
+
+def _prune_empty_parents(tag_path: Path, app_dir: Path) -> None:
+    """Remove the repository, owner, and provider directories of ``tag_path`` while they are empty."""
+    stop = _resolved(app_dir)
+    for parent in (tag_path.parent, tag_path.parent.parent, tag_path.parent.parent.parent):
+        if _resolved(parent) == stop or not parent.is_dir() or any(parent.iterdir()):
+            return
+        parent.rmdir()
+        log.debug("Removed empty directory %s", parent)
+
+
+def clean_downloads(
+    name: str | None = None,
+    *,
+    tag: str | None = None,
+    dry_run: bool = False,
+    yes: bool = False,
+) -> CleanInfo:
+    """Delete downloads no installed version uses, as planned by :func:`plan_clean`.
+
+    ``name`` and ``tag`` scope the cleaning as in :func:`plan_clean`. With ``dry_run`` the plan is
+    returned and nothing changes. Otherwise deleting needs ``yes=True`` (callers list the plan and
+    ask first); without it ``ValueError`` is raised before anything is deleted. An empty plan
+    succeeds either way with a "Nothing to clean." note.
+
+    Each planned path is checked again right before deletion: a tag directory that an install
+    record started using meanwhile is kept and named in ``notes``. Repository, owner, and provider
+    directories left empty are removed; ``installs.yaml`` is never changed. Do not run it while a
+    download is in progress: its partial file would be deleted and that download fails.
+    """
+    plan = plan_clean(name, tag=tag)
+    if dry_run or not plan.paths:
+        return plan
+    if not yes:
+        raise ValueError(
+            f"gtr clean would delete {len(plan.paths)} path(s). Pass -y/--yes to delete them, "
+            "or --dry-run to list them."
+        )
+    app_dir = _app_dir()
+    used = _used_destinations(load_metadata(_metadata_file()))
+    deleted: list[CleanPath] = []
+    notes: list[str] = []
+    with ui.spinner("Removing unused downloads"):
+        for item in plan.paths:
+            path = item.path
+            if not (path.exists() or path.is_symlink()):
+                continue
+            if path.is_dir() and _resolved(path) in used:
+                notes.append(f"Kept {path}: an installed version uses it now.")
+                continue
+            removed, _missing = _remove_paths((path,))
+            if not removed:
+                continue
+            deleted.append(item)
+            if not path.name.endswith(PARTIAL_SUFFIX):
+                _prune_empty_parents(path, app_dir)
+    return CleanInfo(
+        dry_run=False,
+        paths=tuple(deleted),
+        freed=sum(item.size for item in deleted),
+        notes=tuple(notes),
+    )
 
 
 def _registry_string(key: Any, name: str, registry: Any) -> str | None:

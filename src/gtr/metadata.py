@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -198,10 +199,24 @@ def resolve_repo_key(data: dict[str, Any], name: str) -> str:
     if name in repos:
         return name
     keys = [repo_key for repo_key, repo_data in repos.items() if isinstance(repo_key, str) and isinstance(repo_data, dict)]
+    return match_repo_key(keys, name)
+
+
+def match_repo_key(keys: Iterable[str], name: str, *, kind: str = "installed repo") -> str:
+    """Return the key among ``keys`` that ``name`` identifies, with the :func:`resolve_repo_key` rules.
+
+    ``name`` is a full ``provider/owner/repo`` key or any trailing part of one made of whole
+    ``/``-separated segments. ``kind`` names the searched repositories in error messages.
+
+    :raises ValueError: when nothing matches or several repositories match.
+    """
+    candidates = list(dict.fromkeys(keys))
+    if name in candidates:
+        return name
     wanted = name.split("/")
-    matches = [repo_key for repo_key in keys if repo_key.split("/")[-len(wanted) :] == wanted]
+    matches = [repo_key for repo_key in candidates if repo_key.split("/")[-len(wanted) :] == wanted]
     if not matches:
-        raise ValueError(f"No installed repo matches: {name}")
+        raise ValueError(f"No {kind} matches: {name}")
     if len(matches) > 1:
         choices = ", ".join(sorted(matches))
         raise ValueError(f"Repo name is ambiguous: {name}. Matches: {choices}")
