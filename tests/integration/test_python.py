@@ -58,11 +58,12 @@ class TestPipxLifecycle:
         info = gtr_yaml("install", "--update", "-D", f"{HATCH}/{HATCHLING_NEW}")
         assert info["download"]["filename"] == "hatchling-1.33.0-py3-none-any.whl"
         assert info["update"]["install"]["kind"] == "pipx"
+        assert (info["update"]["switch"], [item["tag"] for item in info["update"]["removed"]]) == (None, [HATCHLING_OLD])
         assert pipx_apps() == ["hatchling 1.33.0"]
         assert [record["tag"] for record in records(HATCH)] == [HATCHLING_NEW]
 
     def test_uninstall_removes_the_pipx_app(self) -> None:
-        info = gtr_yaml("uninstall", HATCH)
+        [info] = gtr_yaml("uninstall", HATCH)["removed"]
         assert (info["pipx_name"], info["pipx_exit_code"]) == ("hatchling", 0)
         assert pipx_apps() == []
         assert not (BIN_DIR / "hatchling").exists()
@@ -89,7 +90,7 @@ class TestPipxSuffix:
         assert pipx_apps() == ["hatchling 1.32.4", "hatchlingx 1.33.0"]
 
     def test_uninstall_removes_only_the_suffixed_app(self) -> None:
-        info = gtr_yaml("uninstall", HATCH)
+        [info] = gtr_yaml("uninstall", HATCH)["removed"]
         assert (info["pipx_name"], info["pipx_exit_code"]) == ("hatchlingx", 0)
         assert pipx_apps() == ["hatchling 1.32.4"]
         assert records(HATCH) == []
@@ -129,7 +130,7 @@ class TestVenvWheel:
         assert not tag_dir(HATCH, HATCHLING_NEW).exists()
 
     def test_uninstall_leaves_the_package_and_says_how_to_remove_it(self, venv: Path) -> None:
-        info = gtr_yaml("uninstall", HATCH)
+        [info] = gtr_yaml("uninstall", HATCH)["removed"]
         assert info["notes"] == [
             (
                 f"gtr does not remove packages from virtual environments: hatchling is still installed in {venv}. "

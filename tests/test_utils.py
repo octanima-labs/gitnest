@@ -122,6 +122,7 @@ def _write_install_record(
     pipx_name: str | None = None,
     pipx_suffix: str | None = None,
     source_name: str = "tool.zip",
+    installed_at: str = "2026-07-06T00:00:00+00:00",
 ) -> Path:
     destination = app_dir / provider / owner / repo / tag
     destination.mkdir(parents=True, exist_ok=True)
@@ -156,7 +157,7 @@ def _write_install_record(
             "owner": owner,
             "repo": repo,
             "tag": tag,
-            "installed_at": "2026-07-06T00:00:00+00:00",
+            "installed_at": installed_at,
             "source_path": str(source_path),
             "destination": str(destination),
             "kind": kind,
@@ -540,9 +541,11 @@ def test_uninstall_removes_launchers_destination_and_metadata(monkeypatch, tmp_p
 
     assert result.owner == "apple"
     assert result.repo == "swift-protobuf"
-    assert result.install_id == "install-1"
-    assert result.removed_paths == (link, shortcut, destination)
-    assert result.metadata_removed is True
+    [removed] = result.removed
+    assert removed.install_id == "install-1"
+    assert removed.removed_paths == (link, shortcut, destination)
+    assert removed.metadata_removed is True
+    assert result.promoted is None
     assert not link.exists()
     assert not shortcut.exists()
     assert not destination.exists()
@@ -557,46 +560,59 @@ def test_uninstall_keep_source_keeps_destination_files(monkeypatch, tmp_path) ->
 
     result = uninstall("apple/swift-protobuf", keep_source=True)
 
-    assert result.removed_paths == (link,)
-    assert result.kept_paths == (destination,)
+    assert result.removed[0].removed_paths == (link,)
+    assert result.removed[0].kept_paths == (destination,)
     assert destination.exists()
     assert not link.exists()
     assert yaml.safe_load((app_dir / "installs.yaml").read_text()) == {"version": 2, "repos": {}}
 
 
-def test_uninstall_fails_with_choices_when_multiple_records_are_noninteractive(
-    monkeypatch,
-    tmp_path,
-) -> None:
+def test_uninstall_of_several_versions_needs_yes(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     _write_install_record(app_dir, tag="v1.0.0", install_id="first")
     _write_install_record(app_dir, tag="v2.0.0", install_id="second")
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    # Even on a terminal the library never asks; the CLI does.
+    monkeypatch.setattr("sys.stdin", _TTY(""))
 
-    with pytest.raises(ValueError, match="Multiple install records match") as exc_info:
+    with pytest.raises(ValueError, match=r"2 installed versions .*\(v1.0.0, v2.0.0\).*-y/--yes"):
         uninstall("swift-protobuf")
 
-    assert "first" in str(exc_info.value)
-    assert "second" in str(exc_info.value)
     assert (app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0").exists()
     assert (app_dir / "github" / "apple" / "swift-protobuf" / "v2.0.0").exists()
+    assert len(_records(app_dir)) == 2
 
 
-def test_uninstall_prompts_when_multiple_records_match(monkeypatch, tmp_path) -> None:
+def test_uninstall_with_yes_removes_every_version(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
-    first = _write_install_record(app_dir, tag="v1.0.0", install_id="first")
+    link = tmp_path / "bin" / "tool"
+    first = _write_install_record(app_dir, tag="v1.0.0", install_id="first", link_paths=(link,))
     second = _write_install_record(app_dir, tag="v2.0.0", install_id="second")
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
-    monkeypatch.setattr("sys.stdin", _TTY("2\n"))
 
-    result = uninstall("swift-protobuf")
+    result = uninstall("swift-protobuf", yes=True)
 
-    assert result.install_id == "second"
-    assert first.exists()
+    # Inactive versions go first, the active one last, and nothing is promoted.
+    assert [item.tag for item in result.removed] == ["v2.0.0", "v1.0.0"]
+    assert result.promoted is None
+    assert not first.exists()
     assert not second.exists()
-    metadata = yaml.safe_load((app_dir / "installs.yaml").read_text())
-    installs = metadata["repos"]["github/apple/swift-protobuf"]["installs"]
-    assert [record["id"] for record in installs] == ["first"]
+    assert not link.is_symlink()
+    assert yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"] == {}
+
+
+def test_uninstall_stops_at_the_first_failure_and_names_removed_versions(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _write_install_record(app_dir, tag="v1.0.0", install_id="first")
+    _write_install_record(app_dir, tag="v2.0.0", install_id="second", kind="pipx", pipx_name="tool")
+    monkeypatch.setattr(utils.subprocess, "Popen", lambda command, **kwargs: _OutputProcess(pid=1, exit_code=1, stderr="locked\n"))
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(RuntimeError, match="pipx uninstall tool") as excinfo:
+        uninstall("swift-protobuf", yes=True)
+
+    assert "Already uninstalled: v1.0.0" in getattr(excinfo.value, "__notes__", [])
+    assert [record["tag"] for record in _records(app_dir)] == ["v2.0.0"]
 
 
 def test_uninstall_selectors_must_match_same_record(monkeypatch, tmp_path) -> None:
@@ -616,7 +632,7 @@ def test_uninstall_by_tag_and_id(monkeypatch, tmp_path) -> None:
 
     result = uninstall("swift-protobuf", tag="v2.0.0", install_id="second")
 
-    assert result.install_id == "second"
+    assert result.removed[0].install_id == "second"
     assert first.exists()
     assert not second.exists()
 
@@ -677,7 +693,7 @@ def test_uninstall_treats_a_missing_pipx_app_as_removed(monkeypatch, tmp_path) -
     )
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    result = uninstall("swift-protobuf")
+    [result] = uninstall("swift-protobuf").removed
 
     assert result.pipx_name == "tool"
     assert result.pipx_process_id == 222
@@ -696,7 +712,7 @@ def test_uninstall_windows_installer_removes_source_only_and_notes_manual_uninst
     source_path = destination / "tool.zip"
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    result = uninstall("swift-protobuf")
+    [result] = uninstall("swift-protobuf").removed
 
     assert result.removed_paths == (source_path,)
     assert destination.exists()
@@ -704,7 +720,7 @@ def test_uninstall_windows_installer_removes_source_only_and_notes_manual_uninst
     assert result.notes == ("System uninstall for Windows installer records is not supported yet.",)
 
 
-def test_update_trusted_archive_replaces_old_record_and_infers_links(monkeypatch, tmp_path) -> None:
+def test_update_keeps_the_old_version_and_moves_its_launchers(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     home = tmp_path / "home"
     old_link = tmp_path / "bin" / "Toolbox"
@@ -720,17 +736,20 @@ def test_update_trusted_archive_replaces_old_record_and_infers_links(monkeypatch
     result = update(new_archive)
 
     new_destination = app_dir / "github" / "apple" / "swift-protobuf" / "v2.0.0"
-    assert result.old_tag == "v1.0.0"
     assert result.new_tag == "v2.0.0"
-    assert result.uninstall.removed_paths == (old_link, old_destination)
-    assert result.install.link_paths == (old_link,)
-    assert not old_destination.exists()
+    assert result.switch is not None
+    assert (result.switch.previous_tag, result.switch.tag) == ("v1.0.0", "v2.0.0")
+    assert result.switch.link_paths == (old_link,)
+    assert result.removed == ()
+    assert old_destination.joinpath("bin", "tool").exists()
     assert (new_destination / "bin" / "tool").exists()
     assert old_link.is_symlink()
     assert old_link.resolve() == new_destination / "bin" / "tool"
-    metadata = yaml.safe_load((app_dir / "installs.yaml").read_text())
-    installs = metadata["repos"]["github/apple/swift-protobuf"]["installs"]
-    assert [record["tag"] for record in installs] == ["v2.0.0"]
+    assert not new_archive.exists()
+    old, new = _records(app_dir)
+    assert (old["tag"], old["link_paths"], old["executable_paths"]) == ("v1.0.0", [], [])
+    assert (new["tag"], new["link_paths"]) == ("v2.0.0", [str(old_link)])
+    assert (new["keep_source"], new["source_removed"]) == (False, True)
 
 
 def test_install_update_delegates_to_update(monkeypatch, tmp_path) -> None:
@@ -742,7 +761,7 @@ def test_install_update_delegates_to_update(monkeypatch, tmp_path) -> None:
 
     result = install(new_archive, update=True)
 
-    assert not old_destination.exists()
+    assert old_destination.exists()
     assert result.new_tag == "v2.0.0"
 
 
@@ -764,9 +783,8 @@ def test_update_untrusted_archive_uses_new_tag_context(monkeypatch, tmp_path) ->
     )
 
     new_destination = app_dir / "github" / "apple" / "swift-protobuf" / "v2.0.0"
-    assert result.old_tag == "v1.0.0"
     assert result.new_tag == "v2.0.0"
-    assert not old_destination.exists()
+    assert old_destination.exists()
     assert (new_destination / "bin" / "tool").exists()
     assert not new_archive.exists()
 
@@ -778,9 +796,8 @@ def test_update_keep_source_keeps_old_destination_and_new_source(monkeypatch, tm
     _zip_archive(new_archive, {"tool/bin/tool": b"run"})
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    result = update(new_archive, keep_source=True)
+    update(new_archive, keep_source=True)
 
-    assert result.uninstall.kept_paths == (old_destination,)
     assert old_destination.exists()
     assert new_archive.exists()
     assert (new_archive.parent / "bin" / "tool").exists()
@@ -811,21 +828,38 @@ def test_update_uses_selectors_for_old_record(monkeypatch, tmp_path) -> None:
 
     result = update(new_archive, tag="v1.1.0", install_id="second")
 
-    assert result.old_install_id == "second"
+    assert result.new_tag == "v2.0.0"
     assert first.exists()
-    assert not second.exists()
+    assert second.exists()
+    assert [record["tag"] for record in _records(app_dir)] == ["v1.0.0", "v1.1.0", "v2.0.0"]
 
 
-def test_update_fails_on_ambiguous_old_record_without_tty(monkeypatch, tmp_path) -> None:
+def test_update_moves_the_active_versions_launchers_by_default(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
-    _write_install_record(app_dir, tag="v1.0.0", install_id="first")
-    _write_install_record(app_dir, tag="v1.1.0", install_id="second")
+    link = tmp_path / "bin" / "tool"
+    _write_install_record(app_dir, tag="v1.0.0", install_id="first", link_paths=(link,))
+    _write_install_record(app_dir, tag="v1.1.0", install_id="second", installed_at="2026-08-01T00:00:00+00:00")
+    new_archive = _downloaded_tag_path(app_dir, "v2.0.0", "tool.zip")
+    _zip_archive(new_archive, {"tool/bin/tool": b"run"})
+    _linux_launcher_env(monkeypatch, app_dir)
+
+    result = update(new_archive)
+
+    assert result.switch is not None
+    assert (result.switch.previous_install_id, result.switch.tag) == ("first", "v2.0.0")
+    assert link.resolve() == app_dir / "github" / "apple" / "swift-protobuf" / "v2.0.0" / "bin" / "tool"
+
+
+def test_update_with_several_records_of_one_tag_needs_an_id(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _write_install_record(app_dir, tag="v1.0.0", install_id="first", source_name="a.zip")
+    _write_install_record(app_dir, tag="v1.0.0", install_id="second", source_name="b.zip")
     new_archive = _downloaded_tag_path(app_dir, "v2.0.0", "tool.zip")
     _zip_archive(new_archive, {"tool/bin/tool": b"run"})
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
     with pytest.raises(ValueError, match="Multiple install records match"):
-        update(new_archive)
+        update(new_archive, tag="v1.0.0")
 
 
 def test_update_explicit_links_replace_inferred_links(monkeypatch, tmp_path) -> None:
@@ -842,7 +876,8 @@ def test_update_explicit_links_replace_inferred_links(monkeypatch, tmp_path) -> 
     result = update(new_archive, links=(("Other", "bin/tool"),))
 
     new_link = tmp_path / "bin" / "Other"
-    assert result.install.link_paths == (new_link,)
+    assert result.switch is not None
+    assert result.switch.link_paths == (new_link,)
     assert not old_link.exists()
     assert new_link.is_symlink()
 
@@ -860,7 +895,7 @@ def test_uninstall_wheel_says_how_to_remove_the_package(monkeypatch, tmp_path, r
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
     monkeypatch.setattr(utils.sys, "platform", "linux")
 
-    result = uninstall("swift-protobuf")
+    [result] = uninstall("swift-protobuf").removed
 
     where = f" in {venv}. Remove it with {venv / 'bin' / 'python'}" if recorded_venv else ". Remove it with VENV/bin/python"
     assert result.notes == (
@@ -1598,13 +1633,14 @@ def test_direct_provider_install_update_list_and_uninstall(monkeypatch, tmp_path
     updated = update(second, untrusted=True, provider="direct", owner="acme", repo="tool", new_tag="1.3", no_links=True)
 
     new_destination = app_dir.joinpath("direct", "acme", "tool", "1.3")
-    assert (updated.old_tag, updated.new_tag) == ("1.2", "1.3")
-    assert not old_destination.exists()
+    assert (updated.new_tag, updated.switch) == ("1.3", None)
+    assert old_destination.exists()
     assert new_destination.joinpath("tool-1.3.AppImage").exists()
 
-    removed = uninstall("tool")
+    removed = uninstall("tool", yes=True)
 
-    assert removed.metadata_removed is True
+    assert [item.tag for item in removed.removed] == ["1.2", "1.3"]
+    assert not old_destination.exists()
     assert not new_destination.exists()
     assert yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"] == {}
 
@@ -1630,7 +1666,7 @@ def test_install_records_origin_and_update_never_inherits_it(monkeypatch, tmp_pa
     second.write_bytes(b"appimage-2")
     update(second, untrusted=True, provider="direct", owner="acme", repo="tool", new_tag="1.3", no_links=True)
 
-    [record] = _direct_records(app_dir)
+    record = _direct_records(app_dir)[-1]
     assert (record["tag"], record["origin"]) == ("1.3", None)
 
     third = tmp_path / "tool-1.4.AppImage"
@@ -1640,7 +1676,7 @@ def test_install_records_origin_and_update_never_inherits_it(monkeypatch, tmp_pa
         update=True, new_tag="1.4", origin="USB stick",
     )
 
-    [record] = _direct_records(app_dir)
+    record = _direct_records(app_dir)[-1]
     assert (record["tag"], record["origin"]) == ("1.4", "USB stick")
 
 
@@ -2226,14 +2262,13 @@ def test_install_from_url_update_reuses_recorded_selection(monkeypatch, tmp_path
     result = install_from_url("https://github.com/apple/swift-protobuf", update=True, no_links=True)
 
     assert result.update is not None
-    assert result.update.old_tag == "v1.0.0"
     assert result.update.new_tag == "v1.1.0"
     assert result.download.filename == "tool-x86_64-unknown-linux-musl.tar.gz"
-    [record] = _records(app_dir)
+    record = _records(app_dir)[-1]
     assert record["tag"] == "v1.1.0"
     assert record["selection"]["filters"] == ["musl"]
     assert record["origin"] == "https://example.test/v1.1.0/tool-x86_64-unknown-linux-musl.tar.gz"
-    assert not (app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0").exists()
+    assert (app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0").exists()
 
 
 @responses.activate
@@ -2265,7 +2300,7 @@ def test_install_from_url_update_reuses_recorded_pattern(monkeypatch, tmp_path) 
     result = install_from_url("github/apple/swift-protobuf", update=True, no_links=True)
 
     assert result.download.filename == "tool-x86_64-unknown-linux-musl.tar.gz"
-    assert _records(app_dir)[0]["selection"]["pattern"] == "*musl*.tar.gz"
+    assert _records(app_dir)[-1]["selection"]["pattern"] == "*musl*.tar.gz"
 
 
 @responses.activate
@@ -2274,14 +2309,16 @@ def test_install_from_url_update_selects_old_record_by_tag(monkeypatch, tmp_path
     _url_env(monkeypatch, app_dir)
     _write_install_record(app_dir, tag="v0.9.0", install_id="old-1", source_name=TARBALL)
     _write_install_record(app_dir, tag="v1.0.0", install_id="old-2", source_name=TARBALL)
+    _set_record_selection(app_dir, {"os": "linux", "arch": "x86_64", "libc": "gnu", "filters": ["musl"]})
     _serve_release("releases/latest", "v1.1.0", _platform_assets(tmp_path))
 
-    with pytest.raises(ValueError, match="Multiple install records match"):
-        resolve_install_url("github/apple/swift-protobuf", update=True)
-    result = install_from_url("github/apple/swift-protobuf", update=True, tag="v1.0.0", no_links=True)
+    # Without --tag the newest version (v1.0.0, no recorded selection) carries over.
+    report = resolve_install_url("github/apple/swift-protobuf", update=True).report()
+    assert report["selected"] == "tool-x86_64-unknown-linux-gnu.tar.gz"
+    result = install_from_url("github/apple/swift-protobuf", update=True, tag="v0.9.0", no_links=True)
 
     assert result.update is not None
-    assert (result.update.old_tag, result.update.old_install_id) == ("v1.0.0", "old-2")
+    assert result.download.filename == "tool-x86_64-unknown-linux-musl.tar.gz"
 
 
 @pytest.mark.parametrize(
@@ -2761,7 +2798,7 @@ def test_uninstall_system_package_hands_off_then_confirms(monkeypatch, tmp_path)
     confirm_system_package(_package_file(app_dir, "v1.2.0", "1.2.0"))
     record_id = _records(app_dir)[0]["id"]
 
-    handoff = uninstall("apple/swift-protobuf")
+    [handoff] = uninstall("apple/swift-protobuf").removed
 
     assert handoff.metadata_removed is False
     confirm = f"gtr uninstall --confirm github/apple/swift-protobuf --id {shlex.quote(record_id)}"
@@ -2778,7 +2815,7 @@ def test_uninstall_system_package_hands_off_then_confirms(monkeypatch, tmp_path)
     assert len(_records(app_dir)) == 1
 
     state["app"] = ()
-    removed = uninstall("apple/swift-protobuf", install_id=record_id, confirm=True)
+    [removed] = uninstall("apple/swift-protobuf", install_id=record_id, confirm=True).removed
 
     assert removed.metadata_removed is True
     assert "github/apple/swift-protobuf" not in yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"]
@@ -2943,7 +2980,7 @@ def test_uninstall_keeps_launchers_replaced_by_another_tool(monkeypatch, tmp_pat
     link.write_text("#!/bin/sh\nexec /opt/other/tool\n")
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    result = uninstall("swift-protobuf")
+    [result] = uninstall("swift-protobuf").removed
 
     assert link.read_text() == "#!/bin/sh\nexec /opt/other/tool\n"
     assert not shortcut.exists()
@@ -2962,7 +2999,7 @@ def test_uninstall_keeps_symlink_retargeted_elsewhere(monkeypatch, tmp_path) -> 
     link.symlink_to(other)
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    result = uninstall("swift-protobuf")
+    [result] = uninstall("swift-protobuf").removed
 
     assert link.is_symlink()
     assert result.kept_paths == (link,)
@@ -2975,7 +3012,7 @@ def test_uninstall_reports_missing_launchers(monkeypatch, tmp_path) -> None:
     link.unlink()
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    result = uninstall("swift-protobuf")
+    [result] = uninstall("swift-protobuf").removed
 
     assert result.missing_paths == (link,)
     assert result.kept_paths == ()
@@ -3044,9 +3081,9 @@ def test_nested_direct_owner_install_list_update_and_uninstall(monkeypatch, tmp_
     _zip_archive(second, {"cli/bin/cli": b"run-2"})
     updated = update(second, new_tag="2.0", no_links=True, **context)
 
-    assert (updated.owner, updated.old_tag, updated.new_tag) == ("acme/tools", "1.0", "2.0")
+    assert (updated.owner, updated.new_tag) == ("acme/tools", "2.0")
     assert app_dir.joinpath("direct", "acme~tools", "cli", "2.0", "bin", "cli").exists()
-    assert uninstall("tools/cli").metadata_removed is True
+    assert [item.tag for item in uninstall("tools/cli", yes=True).removed] == ["1.0", "2.0"]
     assert yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"] == {}
 
 
@@ -3058,7 +3095,7 @@ def test_nested_apps_are_named_by_trailing_segments(monkeypatch, tmp_path, name:
     path.write_bytes(b"app")
     install(path, untrusted=True, provider="direct", owner="acme/tools", repo="cli", tag="1.0", no_links=True)
 
-    assert uninstall(name).metadata_removed is True
+    assert uninstall(name).removed[0].metadata_removed is True
 
 
 @pytest.mark.parametrize("name", ["ols/cli", "acme/cli", "x/acme/tools/cli"])
@@ -3156,7 +3193,7 @@ def test_update_keeps_or_switches_the_channel(monkeypatch, tmp_path, channel, pr
     result = install_from_url("github/apple/swift-protobuf", update=True, prerelease=prerelease, no_links=True)
 
     assert result.update is not None and result.update.new_tag == expected
-    [record] = _records(app_dir)
+    record = _records(app_dir)[-1]
     assert record["selection"]["channel"] == ("prerelease" if expected == "v2.0.0-rc1" else "stable")
 
 

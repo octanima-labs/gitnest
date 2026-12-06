@@ -197,6 +197,25 @@ def choose(title: str, options: Sequence[str], *, question: str = "Selection") -
     return ask(question)
 
 
+_YES = {"y", "yes"}
+_NO = {"", "n", "no"}
+
+
+def confirm(message: str, details: Sequence[str] = ()) -> bool:
+    """Show ``details`` (one line each) on stderr, ask ``message`` as a yes/no question, and return the answer.
+
+    An empty answer means no. Other answers than yes or no are asked again. The details are shown at
+    every verbosity, since the user must see them to answer.
+    """
+    for line in details:
+        CONSOLE.print(Text(line))
+
+    def problem(answer: str) -> str | None:
+        return None if answer.lower() in _YES | _NO else "Answer y or n."
+
+    return ask(f"{message} [y/N]", validate=problem).lower() in _YES
+
+
 def out(text: str = "") -> None:
     """Write ``text`` and a newline to stdout, the stream that carries command data."""
     sys.stdout.write(f"{text}\n")

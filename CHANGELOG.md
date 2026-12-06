@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- YAML schema 2 (`gtr --yaml --version` reports `yaml_schema: 2`). The Update result replaces `old_tag`, `old_install_id`, and `uninstall` with `switch` (a Switch result, or `null`) and `removed` (a list of Removed version mappings). The Uninstall result reports `removed` (one Removed version per version, each with its own `handoff` for system packages) and `promoted` instead of the single record's fields. In the Python API, `UninstallInfo` and `UpdateInfo` have the same new shape, and the per-version fields moved to `RemovedVersionInfo`.
+- `gtr install --update` of archives, AppImages, and standalone `.exe` files keeps the old version installed: the new version is installed beside it and becomes active, and `KEEP_VERSIONS` (default `3`) removes the oldest inactive versions. Set `KEEP_VERSIONS: 1` for the previous footprint.
+- `gtr uninstall NAME` without `--tag` or `--id` removes every installed version of the app instead of prompting or failing on ambiguity; removing more than one version asks on a terminal and needs `-y/--yes` otherwise. `uninstall()` takes `yes=True` for that and no longer prompts.
+- Installing another version of an app that has an active version installs it inactive, without launchers or launcher questions, instead of asking for new launcher names.
+- `--tag`/`--id` with `--update` select the version whose settings carry over; without them gtr uses the active version instead of prompting or failing when several versions are installed.
+
+### Added
+
+- `gtr switch NAME TAG [--id ID] [-l NAME:PATH ...]` (`gtr.switch()`) makes another installed version active by moving the launchers and shortcuts to it, for instant rollback. AppImages and standalone executables switch even when their file names carry the version.
+- `KEEP_VERSIONS` setting: how many versions of an app stay installed (`null` keeps all); the active version is never removed.
+- Uninstalling the active version with `--tag`/`--id` promotes the most recently installed remaining version and reports it.
+- `gtr list` marks the active version (`active` in `--yaml` list items) and warns about an interrupted switch with the `gtr switch` command that completes it.
+- A failed switch during an update removes the new version again, leaving the old one active.
+- `gtr.installed_versions()` and `gtr.ask_launchers()` for callers that confirm removals or pick launchers themselves.
+
 ## [0.3.0] - 2026-12-06
 
 ### Breaking Changes

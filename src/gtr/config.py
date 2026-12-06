@@ -8,6 +8,7 @@ from confease import Confease
 
 APP_NAME = "gtr"
 DEFAULT_APP_DIR = "~/.gtr"
+DEFAULT_KEEP_VERSIONS = 3
 
 # Confease resolves the platform user file (e.g. ~/.config/gtr/conf.yaml) and read-only system files.
 CONF = Confease.for_app(
@@ -18,6 +19,8 @@ CONF = Confease.for_app(
         "APP_DIR": DEFAULT_APP_DIR,
         # Launcher directory; unset means $XDG_BIN_HOME, else ~/.local/bin.
         "BIN_DIR": None,
+        # Installed versions kept per app (switchable kinds); null keeps every version.
+        "KEEP_VERSIONS": DEFAULT_KEEP_VERSIONS,
         "github": {"token": None},
         "gitlab": {"token": None},
         "gitea": {"token": None},
@@ -41,6 +44,22 @@ def app_dir(conf: _ConfigReader) -> Path:
     Callers pass their own module-level ``CONF`` so tests can replace it per module.
     """
     return Path(str(conf.get("APP_DIR") or DEFAULT_APP_DIR)).expanduser()
+
+
+def keep_versions(conf: _ConfigReader) -> int | None:
+    """Return ``KEEP_VERSIONS`` from ``conf``: how many versions of an app stay installed, ``None`` for all.
+
+    :raises ValueError: naming the setting when it is not a whole number of at least 1 or null.
+    """
+    value = conf.get("KEEP_VERSIONS")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(
+            f"Invalid KEEP_VERSIONS setting: {value!r}. Use a whole number of at least 1, or null to keep "
+            "every installed version (gtr config)."
+        )
+    return value
 
 
 def bin_dir(conf: _ConfigReader) -> Path:

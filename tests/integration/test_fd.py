@@ -47,39 +47,54 @@ class TestLinksLifecycle:
         assert version(BIN_DIR / "fd-musl") == "fd 10.5.0"
         assert sorted(record["tag"] for record in records(FD)) == [self.musl, self.old]
 
-    def test_ambiguous_uninstall_fails_without_a_terminal(self) -> None:
+    def test_uninstalling_several_versions_needs_yes_without_a_terminal(self) -> None:
         result = gtr("uninstall", "fd", expect=1)
-        assert "Multiple install records match" in result.stderr
+        assert "Pass -y/--yes" in result.stderr
         assert len(records(FD)) == 2
 
-    def test_uninstall_one_record(self) -> None:
+    def test_uninstall_one_version_while_another_stays_active(self) -> None:
         info = gtr_yaml("uninstall", "sharkdp/fd", "--tag", self.musl)
-        assert str(BIN_DIR / "fd-musl") in info["removed_paths"]
+        [removed] = info["removed"]
+        assert str(BIN_DIR / "fd-musl") in removed["removed_paths"]
+        assert info["promoted"] is None
         assert not (BIN_DIR / "fd-musl").exists()
         assert not tag_dir(FD, self.musl).exists()
         assert version(BIN_DIR / "fd") == "fd 10.5.1"
 
-    def test_update_reuses_links_and_selection(self) -> None:
+    def test_update_keeps_the_old_version_and_moves_the_launcher(self) -> None:
         info = gtr_yaml("install", "--update", "-D", f"{FD}/{self.new}")
         assert info["download"]["filename"] == f"fd-{self.new}-x86_64-unknown-linux-gnu.tar.gz"
-        assert info["update"]["install"]["link_paths"] == [str(BIN_DIR / "fd")]
+        switch = info["update"]["switch"]
+        assert (switch["previous_tag"], switch["tag"], switch["link_paths"]) == (self.old, self.new, [str(BIN_DIR / "fd")])
         assert version(BIN_DIR / "fd") == "fd 10.5.2"
-        assert not tag_dir(FD, self.old).exists()
-        [record] = records(FD)
-        assert record["tag"] == self.new
-        assert record["selection"]["source_url"] == f"{FD}/{self.new}"
+        assert (tag_dir(FD, self.old) / "fd").is_file()
+        old, new = records(FD)
+        assert (old["tag"], old["link_paths"], new["tag"]) == (self.old, [], self.new)
+        assert new["selection"]["source_url"] == f"{FD}/{self.new}"
+        assert "active" in gtr("list", "--installed").stdout
 
     def test_update_to_the_installed_tag_fails(self) -> None:
         result = gtr("install", "--update", "-D", f"{FD}/{self.new}", expect=1)
         assert f"Target tag is already installed: {self.new}" in result.stderr
 
+    def test_switch_rolls_back_and_forward(self) -> None:
+        info = gtr_yaml("switch", "fd", self.old)
+        assert (info["tag"], info["previous_tag"]) == (self.old, self.new)
+        assert version(BIN_DIR / "fd") == "fd 10.5.1"
+        assert str(tag_dir(FD, self.old) / "fd") in (SHORTCUTS / "gtr-fd.desktop").read_text()
+        gtr("switch", FD, self.new)
+        assert version(BIN_DIR / "fd") == "fd 10.5.2"
+
     def test_uninstall_keeps_a_launcher_it_no_longer_owns(self) -> None:
         launcher = BIN_DIR / "fd"
         launcher.unlink()
         launcher.write_text("#!/bin/sh\necho mine\n")
-        info = gtr_yaml("uninstall", FD)
-        assert info["kept_paths"] == [str(launcher)]
-        assert str(SHORTCUTS / "gtr-fd.desktop") in info["removed_paths"]
+        info = gtr_yaml("uninstall", "-y", FD)
+        assert [item["tag"] for item in info["removed"]] == [self.old, self.new]
+        kept = [path for item in info["removed"] for path in item["kept_paths"]]
+        removed = [path for item in info["removed"] for path in item["removed_paths"]]
+        assert kept == [str(launcher)]
+        assert str(SHORTCUTS / "gtr-fd.desktop") in removed
         assert launcher.read_text() == "#!/bin/sh\necho mine\n"
         assert records(FD) == []
         launcher.unlink()

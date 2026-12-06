@@ -12,6 +12,7 @@ from gtr import config
 DEFAULTS = {
     "APP_DIR": "~/.gtr",
     "BIN_DIR": None,
+    "KEEP_VERSIONS": 3,
     "github": {"token": None},
     "gitlab": {"token": None},
     "gitea": {"token": None},
@@ -215,3 +216,22 @@ def test_bin_dir_resolution_order(monkeypatch, tmp_path, bin_dir, xdg_bin_home, 
     conf = SimpleNamespace(get=lambda key: bin_dir if key == "BIN_DIR" else None)
 
     assert config.bin_dir(conf) == tmp_path.joinpath(*expected)
+
+
+def test_keep_versions_defaults_to_three(user_config) -> None:
+    assert config.keep_versions(_fresh_conf()) == 3
+
+
+@pytest.mark.parametrize(("value", "expected"), [(1, 1), (5, 5), (None, None)])
+def test_keep_versions_accepts_positive_numbers_and_null(value, expected) -> None:
+    conf = SimpleNamespace(get=lambda key: value if key == "KEEP_VERSIONS" else None)
+
+    assert config.keep_versions(conf) == expected
+
+
+@pytest.mark.parametrize("value", [0, -2, True, "3", 2.5])
+def test_keep_versions_rejects_invalid_values_naming_the_setting(value) -> None:
+    conf = SimpleNamespace(get=lambda key: value if key == "KEEP_VERSIONS" else None)
+
+    with pytest.raises(ValueError, match="KEEP_VERSIONS"):
+        config.keep_versions(conf)
