@@ -28,6 +28,7 @@ KEYS: tuple[tuple[str, str], ...] = (
     ("U", "Uninstall the app (every installed version)"),
     ("x", "Delete the selected downloaded-only version"),
     ("c", "Clean the app's unused downloads"),
+    ("i", "Open the install panel (prefilled with the selected app)"),
     ("/", "Filter apps by PROVIDER/OWNER/REPO (Escape clears)"),
     ("r", "Refresh from APP_DIR"),
     ("?", "Show this help"),
@@ -36,6 +37,14 @@ KEYS: tuple[tuple[str, str], ...] = (
 """Every key of the main screen and its action, as the help dialog lists them."""
 
 Answer = TypeVar("Answer")
+
+
+class Toggle(Checkbox):
+    """A checkbox that shows ``X`` only when checked, so its state never depends on color alone."""
+
+    @property
+    def BUTTON_INNER(self) -> str:  # type: ignore[override]
+        return "X" if self.value else " "
 
 DIALOG_CSS = """
 Dialog {
@@ -141,19 +150,28 @@ class LaunchersDialog(Dialog[tuple[tuple[str, Path], ...] | None]):
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self, label: str, destination: Path, candidates: Sequence[Path], repo: str) -> None:
+    def __init__(
+        self, label: str, destination: Path, candidates: Sequence[Path], repo: str, *, install: bool = False
+    ) -> None:
         super().__init__()
         self.label = label
         self.destination = destination
         self.candidates = tuple(candidates)
         self.repo = repo
+        self.install = install
+        """For a new install: choosing none (or Escape) installs without launchers."""
         self._proposals: dict[int, str] = {}
         self._edited: set[int] = set()
 
     def compose(self) -> ComposeResult:
         with Vertical():
             yield Label(Text(f"Launchers for {self.label}"), classes="title")
-            if self.candidates:
+            if self.candidates and self.install:
+                intro = (
+                    f"Choose the executables that get launchers in {_bin_dir()} and user-menu shortcuts, "
+                    "and their names. Choose none to install without launchers."
+                )
+            elif self.candidates:
                 intro = (
                     f"No version is active. Choose the executables that get launchers in {_bin_dir()} "
                     "and user-menu shortcuts, and their names."
@@ -164,7 +182,7 @@ class LaunchersDialog(Dialog[tuple[tuple[str, Path], ...] | None]):
             with VerticalScroll():
                 for index, candidate in enumerate(self.candidates):
                     with Horizontal(classes="candidate"):
-                        yield Checkbox(
+                        yield Toggle(
                             Text(self._relative(candidate)),
                             value=len(self.candidates) == 1,
                             id=f"use-{index}",
@@ -172,8 +190,8 @@ class LaunchersDialog(Dialog[tuple[tuple[str, Path], ...] | None]):
                         yield Input(id=f"name-{index}", placeholder="launcher name")
             yield Static("", classes="problem", id="problem")
             with Horizontal(classes="buttons"):
-                yield Button("Cancel (Esc)", id="cancel")
-                yield Button("Switch", id="ok", variant="primary", disabled=not self.candidates)
+                yield Button("No launchers (Esc)" if self.install else "Cancel (Esc)", id="cancel")
+                yield Button("Install" if self.install else "Switch", id="ok", variant="primary", disabled=not self.candidates)
 
     def _relative(self, candidate: Path) -> str:
         try:
@@ -227,6 +245,9 @@ class LaunchersDialog(Dialog[tuple[tuple[str, Path], ...] | None]):
         problem = self.query_one("#problem", Static)
         selected = self._selected()
         if not selected:
+            if self.install:
+                self.dismiss(())
+                return
             problem.update("Select at least one executable, or press Escape to cancel.")
             return
         names: list[str] = []
@@ -322,12 +343,15 @@ class HelpDialog(Dialog[None]):
         width = max(len(key) for key, _action in KEYS)
         lines = [f"{key:<{width}}  {action}" for key, action in KEYS]
         lines.append("")
+        lines.append("Install panel: Enter in a field checks, Tab reaches the actions, Escape")
+        lines.append("  cancels a download or closes the panel.")
         lines.append("Dialogs: Tab moves between buttons, Enter presses one, Escape cancels.")
         lines.append("Confirmations: y confirms, n cancels. The mouse works too.")
         lines.append("Scripts keep using the CLI: gtr --help lists its commands.")
         with Vertical():
             yield Label("gtr keys", classes="title")
-            yield Static(Text("\n".join(lines)), id="keys")
+            with VerticalScroll():
+                yield Static(Text("\n".join(lines)), id="keys")
             with Horizontal(classes="buttons"):
                 yield Button("Close (Esc)", id="close")
 

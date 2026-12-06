@@ -25,4 +25,5 @@ def _restore_ui_state():
     ui._State.configured = False
     ui._State.indicators = False
     ui._State.attached = False
+    ui._State.reporter = None
     ui._State.active.clear()

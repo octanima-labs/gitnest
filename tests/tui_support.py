@@ -8,6 +8,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+import responses
 import yaml
 
 from gtr import install, platforms, remotes, switch, utils
@@ -41,6 +42,7 @@ def isolate(monkeypatch: Any, tmp_path: Path) -> Path:
     monkeypatch.setattr(utils.sys, "platform", "linux")
     monkeypatch.setattr(platforms, "detect_platform", lambda: Platform("linux", "x86_64", "gnu"))
     monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    monkeypatch.setattr(remotes, "host_package_kinds", lambda: frozenset())
     return app_dir
 
 
@@ -111,3 +113,66 @@ def add_record(app_dir: Path, repo_key: str, tag: str, kind: str, install_id: st
     )
     path.write_text(yaml.safe_dump(data, sort_keys=False))
     return destination
+
+
+def api(repo_key: str) -> str:
+    """GitHub API root of ``github/OWNER/REPO``."""
+    _provider, owner, repo = repo_key.split("/")
+    return f"https://api.github.com/repos/{owner}/{repo}"
+
+
+def zip_bytes(tmp_path: Path, tag: str, executable: str = "bin/tool") -> bytes:
+    """Bytes of a zip archive like :func:`archive` writes, built under ``tmp_path/build``."""
+    build = tmp_path / "build"
+    build.mkdir(exist_ok=True)
+    path = build / f"{len(list(build.iterdir()))}.zip"
+    with zipfile.ZipFile(path, "w") as file:
+        info = zipfile.ZipInfo(f"app/{executable}")
+        info.create_system = 3
+        info.external_attr = 0o755 << 16
+        file.writestr(info, f"#!/bin/sh\necho {tag}\n")
+    return path.read_bytes()
+
+
+def release_json(repo_key: str, tag: str, assets: dict[str, bytes]) -> dict[str, Any]:
+    _provider, owner, repo = repo_key.split("/")
+    return {
+        "id": 1,
+        "tag_name": tag,
+        "name": tag,
+        "url": f"{api(repo_key)}/releases/1",
+        "html_url": f"https://github.com/{owner}/{repo}/releases/tag/{tag}",
+        "created_at": None,
+        "published_at": None,
+        "draft": False,
+        "prerelease": False,
+        "assets": [
+            {
+                "id": index,
+                "name": name,
+                "size": len(content),
+                "browser_download_url": f"https://github.com/{owner}/{repo}/releases/download/{tag}/{name}",
+                "url": f"{api(repo_key)}/releases/assets/{tag}/{name}",
+                "content_type": "application/octet-stream",
+                "created_at": None,
+                "updated_at": None,
+            }
+            for index, (name, content) in enumerate(assets.items(), 1)
+        ],
+    }
+
+
+def serve_release(repo_key: str, tag: str, assets: dict[str, bytes], *, latest: bool = True) -> None:
+    """Serve ``tag`` (and, with ``latest``, the latest release) and its asset downloads with ``responses``."""
+    payload = release_json(repo_key, tag, assets)
+    responses.get(f"{api(repo_key)}/releases/tags/{tag}", json=payload, status=200)
+    if latest:
+        responses.get(f"{api(repo_key)}/releases/latest", json=payload, status=200)
+    for name, content in assets.items():
+        responses.get(f"{api(repo_key)}/releases/assets/{tag}/{name}", body=content, status=200)
+
+
+def download_calls(repo_key: str) -> list[str]:
+    """URLs of the asset downloads made so far."""
+    prefix = f"{api(repo_key)}/releases/assets/"
+    return [call.request.url for call in responses.calls if call.request.url.startswith(prefix)]

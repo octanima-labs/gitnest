@@ -7,6 +7,10 @@ records render above a live progress bar instead of breaking it.
 Library modules log through ``logging.getLogger(__name__)`` and call :func:`progress_bytes`,
 :func:`spinner`, :func:`choose`, and :func:`ask` freely: until :func:`configure` runs (the CLI calls
 it once per command), indicators do nothing and questions use a plain console prompt.
+
+A front end that owns the terminal (such as the terminal UI) installs a :class:`Reporter` with
+:func:`use_reporter`: progress, spinners, and the output of processes gtr starts then go to it
+instead of stderr, and questions on the terminal raise instead of reading stdin.
 """
 
 from __future__ import annotations
@@ -14,8 +18,8 @@ from __future__ import annotations
 import logging
 import sys
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
-from typing import Any, ClassVar
+from contextlib import AbstractContextManager, contextmanager
+from typing import Any, ClassVar, Protocol
 
 import tuning
 from rich.console import Console
@@ -46,10 +50,39 @@ _DESCRIPTION_WIDTH = 32
 _LEVELS = {QUIET: logging.WARNING, NORMAL: logging.INFO, VERBOSE: logging.DEBUG}
 
 
+class Cancelled(Exception):
+    """Raised inside a cancellable progress (see :func:`progress_bytes`) once the front end cancels it."""
+
+
+class ProgressHandle(Protocol):
+    """One progress display of a :class:`Reporter`."""
+
+    def advance(self, count: int) -> None:
+        """Add ``count`` bytes (or units) of progress."""
+
+    @property
+    def cancelled(self) -> bool:
+        """Whether the user asked to cancel; read only for cancellable progress."""
+
+
+class Reporter(Protocol):
+    """Receives gtr's progress, spinners, and child process output instead of the terminal."""
+
+    def progress(self, description: str, total: int | None, cancellable: bool) -> AbstractContextManager[ProgressHandle]:
+        """Show a progress for the duration of the returned context; ``total`` may be unknown."""
+
+    def spinner(self, description: str) -> AbstractContextManager[object]:
+        """Show that ``description`` is running for the duration of the returned context."""
+
+    def process_output(self, line: str) -> None:
+        """Show one line of output of a process gtr started (pip, pipx, an installer)."""
+
+
 class _State:
     configured = False
     indicators = False
     attached = False
+    reporter: Reporter | None = None
     active: ClassVar[list[Any]] = []
 
 
@@ -98,9 +131,32 @@ def attach_handler(handler: logging.Handler) -> None:
     _State.attached = True
 
 
-def _check_terminal_free() -> None:
-    if _State.attached:
-        raise RuntimeError("gtr cannot ask on the terminal while another program owns it")
+def _check_terminal_free(question: str) -> None:
+    if _State.attached or _State.reporter is not None:
+        raise RuntimeError(f"gtr cannot ask on the terminal while another program owns it: {question}")
+
+
+@contextmanager
+def use_reporter(reporter: Reporter) -> Iterator[Reporter]:
+    """Send progress, spinners, and process output to ``reporter`` while the block runs.
+
+    The reporter is process-wide, so install it around work that runs one operation at a time.
+    :func:`progress_bytes` and :func:`spinner` delegate to it whether or not :func:`configure` ran,
+    processes gtr starts get their output read line by line and passed to
+    :meth:`Reporter.process_output` (with stdin closed), and :func:`ask`, :func:`choose`, and
+    :func:`confirm` raise ``RuntimeError`` naming the question instead of reading stdin.
+    """
+    previous = _State.reporter
+    _State.reporter = reporter
+    try:
+        yield reporter
+    finally:
+        _State.reporter = previous
+
+
+def current_reporter() -> Reporter | None:
+    """Return the reporter installed with :func:`use_reporter`, or ``None``."""
+    return _State.reporter
 
 
 def cli_logger() -> Any:
@@ -124,12 +180,28 @@ def _live(display: Any) -> Iterator[None]:
 
 
 @contextmanager
-def progress_bytes(description: str, total: int | None) -> Iterator[Callable[[int], None]]:
+def progress_bytes(
+    description: str, total: int | None, *, cancellable: bool = False
+) -> Iterator[Callable[[int], None]]:
     """Show a byte progress bar while the block runs and yield its ``advance(count)`` callable.
 
     ``total`` may be ``None`` when the size is unknown. The bar disappears when the block ends.
-    Without indicators (or inside another indicator) the yielded callable does nothing.
+    Without indicators (or inside another indicator) the yielded callable does nothing. With a
+    reporter installed (see :func:`use_reporter`) the reporter shows the progress; when
+    ``cancellable`` and the reporter's handle reports a cancel request, ``advance()`` raises
+    :class:`Cancelled`.
     """
+    reporter = _State.reporter
+    if reporter is not None:
+        with reporter.progress(description, total, cancellable) as handle:
+
+            def advance(count: int) -> None:
+                handle.advance(count)
+                if cancellable and handle.cancelled:
+                    raise Cancelled(f"Cancelled {description}")
+
+            yield advance
+        return
     if not _State.indicators or _State.active:
         yield _ignore
         return
@@ -153,7 +225,12 @@ def progress_bytes(description: str, total: int | None) -> Iterator[Callable[[in
 
 @contextmanager
 def spinner(description: str) -> Iterator[None]:
-    """Show a spinner naming the operation while the block runs."""
+    """Show a spinner naming the operation while the block runs (through the reporter, if installed)."""
+    reporter = _State.reporter
+    if reporter is not None:
+        with reporter.spinner(description):
+            yield
+        return
     if not _State.indicators or _State.active:
         yield
         return
@@ -177,7 +254,7 @@ def ask(
     with that reason and the question is asked again. Any active progress display pauses while
     waiting. Answers are read through ``input()``, so ``EOFError`` ends a closed input.
     """
-    _check_terminal_free()
+    _check_terminal_free(message)
     prompt = f"{message} [{default}]:" if default is not None else f"{message}:"
     display = _State.active[-1] if _State.active else None
     if display is not None:
@@ -214,7 +291,7 @@ def choose(title: str, options: Sequence[str], *, question: str = "Selection") -
 
     The list is shown at every verbosity, since the user must see it to answer.
     """
-    _check_terminal_free()
+    _check_terminal_free(title)
     CONSOLE.print(Text(title))
     for index, option in enumerate(options, start=1):
         CONSOLE.print(Text(f"{index}. {option}"))
@@ -231,7 +308,7 @@ def confirm(message: str, details: Sequence[str] = ()) -> bool:
     An empty answer means no. Other answers than yes or no are asked again. The details are shown at
     every verbosity, since the user must see them to answer.
     """
-    _check_terminal_free()
+    _check_terminal_free(message)
     for line in details:
         CONSOLE.print(Text(line))
 

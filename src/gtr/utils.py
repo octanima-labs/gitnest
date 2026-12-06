@@ -7,6 +7,7 @@ import shlex
 import tarfile
 import zipfile
 from collections.abc import Callable, Iterable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -48,6 +49,7 @@ from .remotes import (
     PARTIAL_SUFFIX,
     ReleaseRemote,
     Remote,
+    RemoteURLTarget,
     check_owner,
     format_target,
     owner_from_dir,
@@ -327,6 +329,32 @@ class CleanInfo:
 
 
 @dataclass(frozen=True)
+class InstallSource:
+    """What :func:`install` would do with a local file, from :func:`check_install_source`."""
+
+    path: Path
+    """The file, as an absolute path."""
+    provider: str
+    owner: str
+    repo: str
+    tag: str
+    destination: Path
+    """``APP_DIR/PROVIDER/OWNER/REPO/TAG``, where the install goes."""
+    kind: str
+    """The install kind it would get: ``archive``, ``appimage``, ``pipx``, ``system_package``, ..."""
+
+    @property
+    def repo_key(self) -> str:
+        """``PROVIDER/OWNER/REPO``."""
+        return make_repo_key(self.provider, self.owner, self.repo)
+
+    @property
+    def system_package(self) -> bool:
+        """``True`` for ``.deb``/``.rpm`` files, which install through a handoff and ``--confirm``."""
+        return self.kind == INSTALL_SYSTEM_PACKAGE
+
+
+@dataclass(frozen=True)
 class EnsurePathInfo:
     target_path: Path
     changed: bool
@@ -479,29 +507,63 @@ def _delete_source(path: Path, *, keep_source: bool) -> bool:
     return True
 
 
+def _run_reported(command: list[str], reporter: ui.Reporter) -> tuple[int, int]:
+    """Run ``command`` with stdin closed, passing each output line (stdout and stderr) to ``reporter``."""
+    with ui.spinner(f"Running {shlex.join([Path(command[0]).name, *command[1:]])}"):
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        assert process.stdout is not None
+        with process.stdout:
+            for line in process.stdout:
+                reporter.process_output(line.rstrip("\r\n"))
+        return process.pid, process.wait()
+
+
 def _run_installer(command: list[str]) -> tuple[int, int]:
+    """Run an installer on the terminal, or with its output sent to the reporter when one is installed."""
+    reporter = ui.current_reporter()
+    if reporter is not None:
+        return _run_reported(command, reporter)
     process = subprocess.Popen(command)
     return process.pid, process.wait()
 
 
 def _run_process(command: list[str]) -> tuple[int, int]:
-    """Run ``command`` with its stdout streamed to stderr.
+    """Run ``command`` with its stdout streamed to stderr, or to the reporter when one is installed.
 
     Progress stays visible, while gtr's own stdout (for example ``--yaml``) stays parseable.
     """
+    reporter = ui.current_reporter()
+    if reporter is not None:
+        return _run_reported(command, reporter)
     process = subprocess.Popen(command, stdout=STDERR_FD)
     return process.pid, process.wait()
 
 
 def _run_process_output(command: list[str]) -> tuple[int, int, str]:
+    """Run ``command`` and return its process ID, exit code, and output; the reporter also gets the lines."""
+    reporter = ui.current_reporter()
+    # Under a front end the child must not read the terminal; the CLI call stays as it was.
+    closed_stdin: dict[str, Any] = {"stdin": subprocess.DEVNULL} if reporter is not None else {}
     process = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        **closed_stdin,
     )
     stdout, stderr = process.communicate()
-    return process.pid, process.returncode, f"{stdout or ''}{stderr or ''}"
+    output = f"{stdout or ''}{stderr or ''}"
+    if reporter is not None:
+        for line in output.splitlines():
+            reporter.process_output(line)
+    return process.pid, process.returncode, output
 
 
 def _parse_pipx_name(output: str) -> str | None:
@@ -626,6 +688,9 @@ SWITCHABLE_KINDS = frozenset({INSTALL_ARCHIVE, INSTALL_APPIMAGE, INSTALL_WINDOWS
 LaunchersChooser = Callable[[Path, Sequence[Path], str], Sequence[tuple[str, Path]]]
 """Picks launcher names for a version without launchers: ``(destination, executables, repo)``
 to ``(name, executable)`` pairs. :func:`ask_launchers` asks on the terminal."""
+
+_LINK_CHOOSER: ContextVar[LaunchersChooser | None] = ContextVar("gtr_link_chooser", default=None)
+"""The ``choose_links`` callback of the install running in this thread (see :func:`_install_local`)."""
 
 
 def _is_switchable(record: InstallRecord) -> bool:
@@ -1442,7 +1507,16 @@ def _select_links(
 ) -> tuple[tuple[str, Path], ...]:
     if links is not None:
         return _resolve_links(destination, links)
-    if no_links or not candidates or not sys.stdin.isatty():
+    if no_links or not candidates:
+        return ()
+    chooser = _LINK_CHOOSER.get()
+    if chooser is not None:
+        # A front end asks instead of the terminal; its names are checked like --link names.
+        return tuple(
+            (_path_segment(name, "launcher name"), Path(executable))
+            for name, executable in chooser(destination, candidates, repo)
+        )
+    if not sys.stdin.isatty():
         return ()
 
     selection = ui.choose(
@@ -2454,6 +2528,7 @@ def update(
     selection: SelectionInputs | None = None,
     origin: str | None = None,
     ignore_platform: bool = False,
+    choose_links: LaunchersChooser | None = None,
 ) -> UpdateInfo:
     """Install ``source`` as the new version of an installed app.
 
@@ -2478,6 +2553,9 @@ def update(
     A source built for another platform, an invalid ``KEEP_VERSIONS`` setting, an already installed
     target tag, or a launcher name held by a file that is not a launcher of this app raises before
     anything changes (``ignore_platform`` skips the platform check, see :func:`install`).
+
+    ``choose_links`` answers the launcher question when the new version gets launchers of its own
+    (no version is active), as in :func:`install`; moved launchers are never asked about.
     """
     path = _install_path(source)
     _check_origin(origin)
@@ -2520,6 +2598,7 @@ def update(
         "selection": selection,
         "origin": origin,
         "ignore_platform": ignore_platform,
+        "choose_links": choose_links,
     }
     if update_pipx or old_kind not in SWITCHABLE_KINDS:
         return _replace_version(
@@ -2661,6 +2740,7 @@ def install(
     selection: SelectionInputs | None = None,
     origin: str | None = None,
     ignore_platform: bool = False,
+    choose_links: LaunchersChooser | None = None,
 ) -> InstallInfo | UpdateInfo:
     """Install a local release file and record it in ``APP_DIR/installs.yaml``.
 
@@ -2693,6 +2773,12 @@ def install(
     After an archive, AppImage, or standalone executable install, version retention
     (``KEEP_VERSIONS``, default 3) uninstalls the oldest inactive versions of the
     app beyond that count; an invalid setting raises before anything changes.
+
+    Without ``links`` or ``no_links``, the executables that get launchers are asked on an
+    interactive terminal. ``choose_links`` (see :data:`LaunchersChooser`) is asked instead,
+    with the destination, the detected executables, and the repository name, and stdin is
+    never read; the names it returns are checked like ``links`` names (a taken name raises
+    ``FileExistsError``), and returning none installs without launchers.
     """
     path = _install_path(source)
     _check_origin(origin)
@@ -2716,6 +2802,7 @@ def install(
             selection=selection,
             origin=origin,
             ignore_platform=ignore_platform,
+            choose_links=choose_links,
         )
     if new_tag is not None or install_id is not None:
         raise ValueError("new_tag and install_id can only be used with update=True")
@@ -2736,8 +2823,68 @@ def install(
         selection=selection,
         origin=origin,
         ignore_platform=ignore_platform,
+        choose_links=choose_links,
     )
     return info
+
+
+def _source_kind(path: Path, *, pipx: bool) -> str:
+    """Return the install kind :func:`install` gives ``path``; raise like it for unsupported files."""
+    if syspkg.package_kind(path) is not None:
+        return INSTALL_SYSTEM_PACKAGE
+    if pipx:
+        if not _check_file_ext(path, PIPX_EXTENSIONS):
+            raise ValueError(f"Unsupported pipx install source: {path.name}")
+        return INSTALL_PIPX
+    if _is_archive_path(path):
+        return INSTALL_ARCHIVE
+    if _check_file_ext(path, ".whl"):
+        raise ValueError(f"{path.name} is a wheel: install it with pipx, or with gtr install --venv PATH")
+    if _check_file_ext(path, [".exe", ".msi"]):
+        return _windows_kind(path)
+    if _check_file_ext(path, [".appimage", ".AppImage"]):
+        return INSTALL_APPIMAGE
+    if _check_file_ext(path, ".app") and path.is_dir():
+        return INSTALL_APP_BUNDLE
+    raise ValueError(f"Unsupported install archive: {path.name}")
+
+
+def check_install_source(
+    path: str | Path,
+    *,
+    untrusted: bool = False,
+    provider: str | None = None,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+    pipx: bool = False,
+    ignore_platform: bool = False,
+) -> InstallSource:
+    """Check a local file as :func:`install` would, without changing anything.
+
+    The file must exist. Trusted files take their release from ``APP_DIR/PROVIDER/OWNER/REPO/TAG/``;
+    with ``untrusted=True``, ``provider``, ``owner``, ``repo``, and ``tag`` give it (see
+    :func:`gtr.remotes.parse_from_target` for ``--from`` text). The file name must fit this
+    machine unless ``ignore_platform``. ``.deb``/``.rpm`` files report the ``system_package``
+    kind: they are recorded with :func:`confirm_system_package` after the package manager
+    installed them.
+
+    :raises ValueError: with the message :func:`install` would raise.
+    """
+    source = _install_path(path)
+    if not source.exists():
+        raise ValueError(f"File not found: {source}")
+    _check_platform(source.name, ignore_platform=ignore_platform)
+    context = _install_context(source, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
+    return InstallSource(
+        path=source,
+        provider=context.provider,
+        owner=context.owner,
+        repo=context.repo,
+        tag=context.tag,
+        destination=context.destination,
+        kind=_source_kind(source, pipx=pipx),
+    )
 
 
 def _switchable_source(path: Path) -> bool:
@@ -2766,12 +2913,61 @@ def _install_local(
     ignore_platform: bool = False,
     side_by_side: bool = True,
     retain: bool = True,
+    choose_links: LaunchersChooser | None = None,
 ) -> tuple[InstallInfo, str | None]:
     """Install ``path`` (see :func:`install`) and return the result and the new record ID, if recorded.
 
     ``side_by_side`` installs another version of an app with an active version without launchers;
     ``retain`` applies version retention afterwards. Updates turn both off and handle them.
+    ``choose_links`` answers the launcher question of this install instead of the terminal.
     """
+    token = _LINK_CHOOSER.set(choose_links)
+    try:
+        return _install_local_with(
+            path,
+            keep_source=keep_source,
+            untrusted=untrusted,
+            provider=provider,
+            owner=owner,
+            repo=repo,
+            tag=tag,
+            links=links,
+            no_links=no_links,
+            expected_paths=expected_paths,
+            venv=venv,
+            pipx=pipx,
+            pipx_suffix=pipx_suffix,
+            selection=selection,
+            origin=origin,
+            ignore_platform=ignore_platform,
+            side_by_side=side_by_side,
+            retain=retain,
+        )
+    finally:
+        _LINK_CHOOSER.reset(token)
+
+
+def _install_local_with(
+    path: Path,
+    *,
+    keep_source: bool,
+    untrusted: bool,
+    provider: str | None,
+    owner: str | None,
+    repo: str | None,
+    tag: str | None,
+    links: Sequence[tuple[str, str]] | None,
+    no_links: bool,
+    expected_paths: Sequence[str | Path] | None,
+    venv: str | Path | None,
+    pipx: bool,
+    pipx_suffix: str | None,
+    selection: SelectionInputs | None,
+    origin: str | None,
+    ignore_platform: bool,
+    side_by_side: bool,
+    retain: bool,
+) -> tuple[InstallInfo, str | None]:
     keep = config_keep_versions(CONF)
     _check_platform(path.name, ignore_platform=ignore_platform)
     if syspkg.package_kind(path) is not None:
@@ -2884,6 +3080,39 @@ def _selection_requested(
     return bool(target_os or arch or ext or filters)
 
 
+def _check_target_selection(url: str, target: RemoteURLTarget, *, ext: str | None, requested: bool) -> None:
+    """Raise for selection options a target rejects: commits, files named by URL, selector plus kind."""
+    if target.kind == "commit":
+        raise ValueError(
+            f"Commit URLs cannot be installed: {url}. Use a repository, release, tag, or release asset URL."
+        )
+    names_file = target.kind in {"asset", "archive"}
+    if names_file and requested:
+        raise ValueError("--ext, --os, --arch, and --asset-name cannot be used with a URL that names a file")
+    if not names_file and (target.ext or target.pattern) and ext:
+        raise ValueError(f"--ext cannot be used with {url}: its selector already sets the asset kind")
+
+
+def check_install_options(
+    target: str | None = None,
+    *,
+    ext: str | None = None,
+    filters: Sequence[str] = (),
+    pipx: bool = False,
+    pipx_suffix: str | None = None,
+) -> None:
+    """Raise ``ValueError`` with the CLI's message for install options that do not go together.
+
+    Checks a pipx suffix without pipx and, for a release ``target`` or URL, a commit URL, selection
+    options with a URL that names a file, and an asset kind next to a target selector. Nothing is
+    requested from the network.
+    """
+    if pipx_suffix is not None and not pipx:
+        raise ValueError("--suffix can only be used with --pipx")
+    if target is not None:
+        _check_target_selection(target, Remote.parse_target(target), ext=ext, requested=bool(ext or filters))
+
+
 def _plan_url_install(
     url: str,
     *,
@@ -2898,17 +3127,10 @@ def _plan_url_install(
 ) -> _UrlPlan:
     target = Remote.parse_target(url)
     remote = require_release_support(target.remote, "Install from URL")
-    if target.kind == "commit":
-        raise ValueError(
-            f"Commit URLs cannot be installed: {url}. Use a repository, release, tag, or release asset URL."
-        )
+    _check_target_selection(url, target, ext=ext, requested=_selection_requested(target_os, arch, ext, filters))
     names_file = target.kind in {"asset", "archive"}
-    if names_file and _selection_requested(target_os, arch, ext, filters):
-        raise ValueError("--ext, --os, --arch, and --asset-name cannot be used with a URL that names a file")
     selector_ext = None if names_file else target.ext
     pattern = target.pattern
-    if (selector_ext or pattern) and ext:
-        raise ValueError(f"--ext cannot be used with {url}: its selector already sets the asset kind")
     if install_id is not None and not update:
         raise ValueError("install_id can only be used with update=True")
     if tag is not None and not update:
@@ -3002,6 +3224,34 @@ def resolve_install_url(
     return _resolve_plan(plan)
 
 
+def resolution_names(resolution: AssetResolution) -> tuple[str, ...]:
+    """Return the file names a download of ``resolution`` may fetch: one, or several tied assets.
+
+    An exact asset gives its name, a source archive its file name, and platform selection its
+    candidates (none when nothing fits).
+    """
+    if resolution.asset is not None:
+        return (resolution.asset.name,)
+    if resolution.source_url is not None:
+        return (ReleaseRemote._filename_from_url(resolution.source_url),)
+    if resolution.selection is not None:
+        return tuple(asset.name for asset in resolution.selection.candidates)
+    return ()
+
+
+def _expect_asset_chooser(
+    plan: _UrlPlan, resolution: AssetResolution, expected: str
+) -> Callable[[Sequence[AssetInfo]], AssetInfo]:
+    """Return a tie chooser that picks ``expected``; raise when the resolution no longer offers it."""
+    if expected not in resolution_names(resolution):
+        offered = ", ".join(resolution_names(resolution)) or "no asset"
+        raise ValueError(
+            f"The release selection of {plan.remote.name}/{'/'.join(plan.remote._repo_path())} changed since the "
+            f"check: {expected} is no longer offered ({resolution.release.tag_name} offers {offered}). Check again."
+        )
+    return lambda candidates: next(asset for asset in candidates if asset.name == expected)
+
+
 def install_from_url(
     url: str,
     *,
@@ -3021,6 +3271,8 @@ def install_from_url(
     tag: str | None = None,
     ignore_platform: bool = False,
     prerelease: bool = False,
+    choose_links: LaunchersChooser | None = None,
+    expect_asset: str | None = None,
 ) -> DownloadInstallInfo:
     """Download a GitHub release asset into the trusted layout, then install or update it.
 
@@ -3049,6 +3301,11 @@ def install_from_url(
         latest release. The record stores the channel (``stable`` or ``prerelease``);
         updates keep the recorded channel and ``prerelease=True`` switches it to
         ``prerelease``. Only a new install without ``prerelease`` returns it to stable.
+    :param choose_links: asked for the launchers instead of the terminal (see :func:`install`).
+    :param expect_asset: the asset name (or source archive file name) a previous
+        :func:`resolve_install_url` showed. It settles a tie as ``choose`` would, and when the
+        resolution no longer offers it (a new latest release, replaced assets) ``ValueError`` is
+        raised before anything is downloaded.
 
     The install record's ``origin`` is the URL of the downloaded (or reused) asset or
     source archive, not ``url``.
@@ -3089,6 +3346,8 @@ def install_from_url(
         candidate_names = [asset.name for asset in resolution.selection.candidates]
     else:
         candidate_names = []
+    if expect_asset is not None:
+        choose = _expect_asset_chooser(plan, resolution, expect_asset)
     problems = [_platform_problem(name, ignore_platform=ignore_platform) for name in candidate_names]
     if problems and all(problems):
         raise ValueError(problems[0])
@@ -3145,6 +3404,7 @@ def install_from_url(
             selection=inputs,
             origin=download.source_url,
             ignore_platform=ignore_platform,
+            choose_links=choose_links,
         )
     except Exception as exc:
         if download.path.exists():
