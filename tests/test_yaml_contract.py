@@ -36,6 +36,8 @@ from gtr.remotes import (
 )
 from gtr.utils import (
     AppListInfo,
+    CleanInfo,
+    CleanPath,
     DownloadInstallInfo,
     EnsurePathInfo,
     HandoffInfo,
@@ -232,6 +234,7 @@ SECTIONS: dict[str, list[Entry]] = {
         "origin",
         "active",
     ],
+    "Clean result": ["dry_run", "paths", "paths[].path", "paths[].size", "freed"],
     "PATH setup": ["target_path", "changed", "already_configured", "method", "modified_path", "registry_key", "notes"],
     "Config path": ["path"],
 }
@@ -454,6 +457,15 @@ CASES: list[tuple[str, list[str], Callable[[Path], dict[tuple[object, str], obje
         lambda tmp: {(cli, "uninstall"): _returning(_uninstall(tmp, handoff=_handoff()))},
     ),
     ("App list", ["list", "--yaml"], lambda tmp: {(cli, "list_apps"): _returning(_app_list(tmp))}),
+    (
+        "Clean result",
+        ["clean", "--yaml", "--dry-run"],
+        lambda tmp: {
+            (cli, "clean_downloads"): _returning(
+                CleanInfo(dry_run=True, paths=(CleanPath(tmp.joinpath("apps", "github", "o", "r", "v0.9.0"), 12),))
+            )
+        },
+    ),
     (
         "PATH setup",
         ["ensurepath", "--yaml"],

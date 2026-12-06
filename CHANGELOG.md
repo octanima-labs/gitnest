@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `gtr list` marks the active version (`active` in `--yaml` list items) and warns about an interrupted switch with the `gtr switch` command that completes it.
 - A failed switch during an update removes the new version again, leaving the old one active.
 - `gtr.installed_versions()` and `gtr.ask_launchers()` for callers that confirm removals or pick launchers themselves.
+- `gtr clean [NAME] [--tag TAG] [--dry-run] [-y]` (`gtr.clean_downloads()`, `gtr.plan_clean()`) deletes downloads that no installed version uses and partial downloads, after listing them and asking on a terminal; `--yaml` reports `dry_run`, `paths`, and `freed` (YAML schema 2, new document).
 
 ## [0.3.0] - 2026-12-06
 

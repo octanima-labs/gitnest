@@ -107,6 +107,7 @@ gtr install --confirm [-k|--keep-source] [--untrusted --from PROVIDER/OWNER/REPO
 gtr uninstall [-k|--keep-source] [-y|--yes] [--tag TAG] [--id ID] [--confirm] NAME
 gtr switch [--id ID] [-l|--link NAME:PATH ...] NAME TAG
 gtr list [-i|--installed]
+gtr clean [--dry-run] [-y|--yes] [NAME [--tag TAG]]
 
 gtr ensurepath
 gtr config
@@ -492,6 +493,18 @@ A downloaded tag directory, or an installed record.
 | `origin` | string or null | Where the installed file came from |
 | `active` | boolean | `true` for an installed version that owns launchers or shortcuts; `false` for downloads |
 
+#### Clean result
+
+`gtr clean --yaml` (also with `--dry-run`): a mapping.
+
+| Key | Type | Description |
+|---|---|---|
+| `dry_run` | boolean | `true` with `--dry-run`: nothing was deleted |
+| `paths` | list | Deleted paths, or with `--dry-run` the paths that would be deleted |
+| `paths[].path` | path | An unused tag directory or a partial download (`*.part`) |
+| `paths[].size` | integer | Bytes of the regular files it holds |
+| `freed` | integer | Total bytes deleted; `0` with `--dry-run` |
+
 #### PATH setup
 
 `gtr ensurepath --yaml`: a mapping.
@@ -680,6 +693,21 @@ Use `gtr install --update PATH` or `gtr.update(PATH)` to update from an explicit
 Use `gtr list` or `gtr.list_apps()` to inspect downloaded and installed apps under `APP_DIR`. The default view scans `APP_DIR/{provider}/{owner}/{repo}/{tag}` for known providers (other directories in `APP_DIR`, such as software gtr did not download, are ignored) and overlays install metadata; each tag directory is one downloaded item with top-level content counts, and each installed metadata record is shown as a separate starred row; `active` marks the version whose launchers are in use, and a warning names the `gtr switch` command that completes an interrupted switch. Use `gtr list --installed` to show metadata-installed records only, including records whose destination is missing. Human output uses Rich panels grouped by provider, owner, and repo; add `--yaml` for the same grouped structure as data (a `providers` list, each with `name` and `owners`).
 
 Use `gtr install --untrusted --from PROVIDER/OWNER/REPO/TAG PATH` to install a local file outside the downloaded layout. `--from` is a release target with a tag and no selector; it determines the destination `APP_DIR/{provider}/{owner}/{repo}/{tag}`, and slash-containing tags replace `/` with `-` only for the directory name. Nested owners are stored in one directory with `~` between their groups, so `--from direct/acme/tools/cli/-/1.0` installs into `APP_DIR/direct/acme~tools/cli/1.0`; records, `gtr list`, and messages show the owner as `acme/tools`, and `gtr install APP_DIR/direct/acme~tools/cli/1.0/FILE` reads it back. Owners cannot contain `~`.
+
+#### Cleaning downloads
+
+`gtr download`, failed installs, and installs of other kinds leave release files in `APP_DIR` that no installed version uses. `gtr clean` deletes them:
+
+```sh
+gtr clean --dry-run                          # list unused downloads and their sizes
+gtr clean fd -y                              # delete fd's unused downloads without asking
+gtr clean github/sharkdp/fd --tag v10.2.0    # one tag directory
+```
+
+- An unused download is a tag directory `APP_DIR/{provider}/{owner}/{repo}/{tag}` of a known provider that no install record uses, or a partial download (`*.part`) anywhere in that layout. Installed versions, active or inactive, are never deleted, nor is anything inside them except partial downloads; remove them with `gtr uninstall`. Directories outside the provider layout are ignored, as in `gtr list`.
+- Without `NAME`, every provider is cleaned. `NAME` follows the `gtr uninstall` naming rules but also matches apps that were only downloaded; `--tag TAG` needs `NAME`.
+- gtr lists the paths with their sizes and the total and asks on an interactive terminal; `-y/--yes` skips the question. Without a terminal and without `-y`, nothing is deleted and the command fails (exit `1`). `--dry-run` lists the paths on stdout without asking. Repository, owner, and provider directories left empty are removed.
+- Do not run `gtr clean` while a download is in progress in another terminal: its partial file would be deleted and that download fails (run it again).
 
 #### Installed versions
 
