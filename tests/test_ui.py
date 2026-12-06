@@ -175,3 +175,63 @@ def test_confirm_on_closed_input_raises_eof(monkeypatch) -> None:
 
     with pytest.raises(EOFError):
         ui.confirm("Remove them?")
+
+
+class _Collect(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def test_attach_handler_routes_records_to_the_handler_alone(capsys, monkeypatch) -> None:
+    _terminal(monkeypatch)
+    ui.configure(ui.NORMAL)
+    handler = _Collect()
+
+    ui.attach_handler(handler)
+    log.debug("hidden detail")
+    log.info("Downloaded file")
+    log.log(ui.SUCCESS, "Installed app")
+    logging.getLogger("urllib3").info("third-party detail")
+    logging.getLogger("urllib3").warning("third-party warning")
+    with ui.progress_bytes("file", 10) as advance:
+        advance(5)
+    with ui.spinner("working"):
+        pass
+
+    assert [record.getMessage() for record in handler.records] == [
+        "Downloaded file",
+        "Installed app",
+        "third-party warning",
+    ]
+    assert ui.indicators_enabled() is False
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        lambda: ui.ask("Name"),
+        lambda: ui.choose("Pick one", ["a", "b"]),
+        lambda: ui.confirm("Delete?", ["details"]),
+    ],
+)
+def test_attached_handler_refuses_terminal_questions(capsys, monkeypatch, question) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO("1\n"))
+    ui.attach_handler(_Collect())
+
+    with pytest.raises(RuntimeError, match="cannot ask on the terminal"):
+        question()
+
+    assert capsys.readouterr() == ("", "")
+
+
+def test_configure_after_attach_allows_questions_again(monkeypatch) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO("tool\n"))
+    ui.attach_handler(_Collect())
+    ui.configure(ui.NORMAL)
+
+    assert ui.ask("Name") == "tool"

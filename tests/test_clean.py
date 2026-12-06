@@ -10,7 +10,7 @@ import pytest
 import yaml
 
 from gtr import __main__ as cli
-from gtr import clean_downloads, plan_clean, remotes, utils
+from gtr import clean_downloads, plan_clean, remotes, ui, utils
 from gtr.metadata import match_repo_key, resolve_repo_key
 
 
@@ -353,6 +353,6 @@ def test_cli_tag_needs_a_name(app_dir, capsys) -> None:
 
 
 def test_format_size() -> None:
-    assert [cli._format_size(size) for size in (0, 1023, 1024, 5 * 1024**2, 3 * 1024**3)] == [
+    assert [ui.format_size(size) for size in (0, 1023, 1024, 5 * 1024**2, 3 * 1024**3)] == [
         "0 B", "1023 B", "1.0 KiB", "5.0 MiB", "3.0 GiB",
     ]

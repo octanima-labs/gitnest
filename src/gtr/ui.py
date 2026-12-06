@@ -49,6 +49,7 @@ _LEVELS = {QUIET: logging.WARNING, NORMAL: logging.INFO, VERBOSE: logging.DEBUG}
 class _State:
     configured = False
     indicators = False
+    attached = False
     active: ClassVar[list[Any]] = []
 
 
@@ -79,6 +80,27 @@ def configure(verbosity: int = NORMAL) -> None:
     logging.getLogger("gtr").setLevel(_LEVELS[verbosity])
     _State.configured = True
     _State.indicators = terminal and verbosity != QUIET
+    _State.attached = False
+
+
+def attach_handler(handler: logging.Handler) -> None:
+    """Send gtr log records to ``handler`` alone, for a program that owns the whole terminal.
+
+    gtr records from information level up reach ``handler``, and other libraries' records from
+    warning level up. Progress indicators are off and nothing is written to stderr. Until
+    :func:`configure` runs again, :func:`ask`, :func:`choose`, and :func:`confirm` raise
+    ``RuntimeError`` instead of reading the terminal.
+    """
+    tuning.basicConfig(handlers=[handler], level=logging.WARNING, force=True)
+    logging.getLogger("gtr").setLevel(logging.INFO)
+    _State.configured = False
+    _State.indicators = False
+    _State.attached = True
+
+
+def _check_terminal_free() -> None:
+    if _State.attached:
+        raise RuntimeError("gtr cannot ask on the terminal while another program owns it")
 
 
 def cli_logger() -> Any:
@@ -155,6 +177,7 @@ def ask(
     with that reason and the question is asked again. Any active progress display pauses while
     waiting. Answers are read through ``input()``, so ``EOFError`` ends a closed input.
     """
+    _check_terminal_free()
     prompt = f"{message} [{default}]:" if default is not None else f"{message}:"
     display = _State.active[-1] if _State.active else None
     if display is not None:
@@ -191,6 +214,7 @@ def choose(title: str, options: Sequence[str], *, question: str = "Selection") -
 
     The list is shown at every verbosity, since the user must see it to answer.
     """
+    _check_terminal_free()
     CONSOLE.print(Text(title))
     for index, option in enumerate(options, start=1):
         CONSOLE.print(Text(f"{index}. {option}"))
@@ -207,6 +231,7 @@ def confirm(message: str, details: Sequence[str] = ()) -> bool:
     An empty answer means no. Other answers than yes or no are asked again. The details are shown at
     every verbosity, since the user must see them to answer.
     """
+    _check_terminal_free()
     for line in details:
         CONSOLE.print(Text(line))
 
@@ -214,6 +239,16 @@ def confirm(message: str, details: Sequence[str] = ()) -> bool:
         return None if answer.lower() in _YES | _NO else "Answer y or n."
 
     return ask(f"{message} [y/N]", validate=problem).lower() in _YES
+
+
+def format_size(size: int) -> str:
+    """Return ``size`` bytes as a short human-readable string, such as ``4.0 KiB``."""
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if value < 1024 or unit == "GiB":
+            return f"{size} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size} B"
 
 
 def out(text: str = "") -> None:

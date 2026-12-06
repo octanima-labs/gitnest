@@ -112,6 +112,7 @@ gtr clean [--dry-run] [-y|--yes] [NAME [--tag TAG]]
 gtr ensurepath
 gtr config
 gtr [--yaml] --version
+gtr                     (interactive interface; terminal only)
 
 SELECTION: [--ext EXT] [--os OS] [--arch ARCH] [--asset-name SUBSTR ...] [--dry-run]
 ```
@@ -139,6 +140,51 @@ URLs, or commit IDs with `--repo PROVIDER/OWNER/REPO`.
 documented fields of every YAML document, their stability rule, and the exit
 statuses are in [YAML output](#yaml-output).
 `track --output PATH` writes CSV **and** prints results; an existing CSV is overwritten.
+
+### Interactive interface
+
+Run `gtr` without a command in a terminal to open the interactive interface:
+
+```sh
+gtr
+```
+
+It lists the apps in `APP_DIR`, installed or downloaded only, grouped by provider
+and owner as `gtr list` groups them. For the selected app it shows every version,
+newest installed first and then downloaded-only versions, with its state
+(`● active`, `○ installed`, `↓ downloaded`, or `✗ missing` when the install
+directory is gone), kind, release channel, and origin; the details below the
+table add the launchers, path, and install ID. Warnings such as an interrupted
+switch appear on top with the `gtr switch` command that completes it.
+
+| Key | Action |
+| --- | --- |
+| ↑ ↓, Tab | Move in the app tree or version table; Tab changes pane |
+| Enter or `s` | Switch to the selected version (`gtr switch`) |
+| `u` | Uninstall the selected version (`gtr uninstall NAME --id ID`) |
+| `U` | Uninstall the app, every installed version (`gtr uninstall NAME -y`) |
+| `x` | Delete the selected downloaded-only version (`gtr clean NAME --tag TAG -y`) |
+| `c` | Clean the app's unused downloads (`gtr clean NAME -y`) |
+| `/` | Filter apps by any part of `PROVIDER/OWNER/REPO`; Escape clears it |
+| `r` | Refresh from `APP_DIR` |
+| `?` | Show every key |
+| `q` | Quit |
+
+Every action follows the rules of the matching command and reports the same
+result. Uninstalling and deleting ask for confirmation first, listing the
+versions or the paths and sizes they remove. Switching when no version is active
+asks which executables get launchers and their names. A system package version
+shows its remove-and-confirm command, which you can copy (through the terminal
+clipboard, OSC 52) and run in a shell, and a confirm action that checks the
+package is gone. Operations run in the background: the interface stays
+responsive, shows the running operation, and starts no other until it ends.
+gtr's messages appear in the Messages pane; failures show the error and its
+notes and leave the interface open.
+
+The interface needs stdin and stdout on a terminal, works in 80×24, and honors
+`NO_COLOR`. Without a terminal, or with `--yaml`, `gtr` without a command stays
+a usage error (exit status 2), so scripts and programs keep using the commands.
+Installing and updating are done with `gtr install`.
 
 ### Output, progress, and verbosity
 

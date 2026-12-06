@@ -2288,7 +2288,27 @@ def test_yaml_version_reports_the_schema_in_any_flag_order(argv, capsys) -> None
     assert payload["yaml_schema"] == 2
 
 
-def test_bare_gtr_is_a_usage_error(capsys) -> None:
+class _Terminal(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def _patch_tui(monkeypatch) -> list[str]:
+    import gtr.tui
+
+    opened: list[str] = []
+    monkeypatch.setattr(gtr.tui, "run", lambda: opened.append("tui"))
+    return opened
+
+
+@pytest.mark.parametrize(
+    ("stdin_terminal", "stdout_terminal"),
+    [(False, False), (True, False), (False, True)],
+)
+def test_bare_gtr_without_a_terminal_is_a_usage_error(capsys, monkeypatch, stdin_terminal, stdout_terminal) -> None:
+    opened = _patch_tui(monkeypatch)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: stdin_terminal and stdout_terminal)
+
     with pytest.raises(SystemExit) as exc:
         cli.main([])
 
@@ -2297,6 +2317,63 @@ def test_bare_gtr_is_a_usage_error(capsys) -> None:
     assert captured.out == ""
     assert "usage: gtr" in captured.err
     assert "a command is required" in captured.err
+    assert opened == []
+
+
+def test_interactive_terminal_needs_stdin_and_stdout(monkeypatch) -> None:
+    monkeypatch.setattr("sys.stdin", _Terminal())
+    monkeypatch.setattr("sys.stdout", io.StringIO())
+    assert cli._interactive_terminal() is False
+
+    monkeypatch.setattr("sys.stdout", _Terminal())
+    assert cli._interactive_terminal() is True
+
+    monkeypatch.setattr("sys.stdin", io.StringIO())
+    assert cli._interactive_terminal() is False
+
+
+def test_bare_gtr_on_a_terminal_opens_the_ui_and_exits_0(capsys, monkeypatch) -> None:
+    opened = _patch_tui(monkeypatch)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
+
+    cli.main([])
+
+    assert opened == ["tui"]
+    assert capsys.readouterr() == ("", "")
+
+
+def test_yaml_without_a_command_on_a_terminal_is_a_usage_error(capsys, monkeypatch) -> None:
+    opened = _patch_tui(monkeypatch)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--yaml"])
+
+    assert exc.value.code == 2
+    assert opened == []
+    assert "a command is required" in capsys.readouterr().err
+
+
+def test_version_and_commands_on_a_terminal_do_not_open_the_ui(capsys, monkeypatch) -> None:
+    opened = _patch_tui(monkeypatch)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
+    monkeypatch.setattr(cli, "list_apps", lambda installed=False: cli.AppListInfo(Path("apps"), installed, ()))
+
+    cli.main(["--version"])
+    cli.main(["list", "--yaml"])
+
+    assert opened == []
+    out = capsys.readouterr().out
+    assert out.startswith("gtr ")
+    assert "providers: []" in out
+
+
+def test_help_mentions_the_interactive_interface(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert "Run gtr without a command on an interactive terminal to open the interactive interface" in out
 
 
 def test_help_lists_version(capsys) -> None:

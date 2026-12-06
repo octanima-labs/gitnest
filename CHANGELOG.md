@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- `gtr` without a command on an interactive terminal opens an interactive interface: browse installed and downloaded apps by provider and owner, see each version's state (active, installed, downloaded only, missing), kind, channel, origin, and launchers, and switch (`s`/Enter), uninstall a version (`u`) or the app (`U`), delete a downloaded-only version (`x`), or clean the app's unused downloads (`c`) with the same rules and results as the CLI. Destructive actions ask for confirmation; system package versions show the removal command with copy and confirm actions. Without a terminal, or with `--yaml`, bare `gtr` stays a usage error (exit 2).
+- Textual is a direct dependency (`textual>=8,<9`); it was already installed through Confease.
+
 ## [0.4.0] - 2026-12-06
 
 ### Breaking Changes

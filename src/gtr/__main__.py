@@ -404,20 +404,10 @@ def _print_app_list(info: AppListInfo, *, yaml_output: bool) -> None:
     console.print(Group(*provider_panels))
 
 
-def _format_size(size: int) -> str:
-    """Return ``size`` bytes as a short human-readable string, such as ``4.0 KiB``."""
-    value = float(size)
-    for unit in ("B", "KiB", "MiB", "GiB"):
-        if value < 1024 or unit == "GiB":
-            return f"{size} B" if unit == "B" else f"{value:.1f} {unit}"
-        value /= 1024
-    return f"{size} B"
-
-
 def _clean_lines(info: CleanInfo) -> list[str]:
     total = sum(item.size for item in info.paths)
-    lines = [f"  {_format_size(item.size):>10}  {item.path}" for item in info.paths]
-    lines.append(f"  {_format_size(total):>10}  total, {len(info.paths)} path(s)")
+    lines = [f"  {ui.format_size(item.size):>10}  {item.path}" for item in info.paths]
+    lines.append(f"  {ui.format_size(total):>10}  total, {len(info.paths)} path(s)")
     return lines
 
 
@@ -435,8 +425,8 @@ def _print_clean(info: CleanInfo, *, yaml_output: bool) -> None:
             ui.out(line)
         return
     for item in info.paths:
-        log.info("Deleted %s (%s)", item.path, _format_size(item.size))
-    log.log(ui.SUCCESS, "Freed %s in %d path(s)", _format_size(info.freed), len(info.paths))
+        log.info("Deleted %s (%s)", item.path, ui.format_size(item.size))
+    log.log(ui.SUCCESS, "Freed %s in %d path(s)", ui.format_size(info.freed), len(info.paths))
     _log_notes(info.notes)
 
 
@@ -899,7 +889,11 @@ def _parser() -> ArgumentParser:
         ),
         formatter_class=RawDescriptionHelpFormatter,
         epilog=(
+            "Run gtr without a command on an interactive terminal to open the interactive\n"
+            "interface: browse installed and downloaded apps and switch, uninstall, or clean\n"
+            "them. Scripts keep using the commands below.\n\n"
             "Examples:\n"
+            "  gtr\n"
             "  gtr install -D github/astral-sh/uv\n"
             "  gtr release latest github/astral-sh/uv\n"
             "  gtr list --installed\n"
@@ -1377,6 +1371,11 @@ def _error_message(error: Exception) -> str:
     return message
 
 
+def _interactive_terminal() -> bool:
+    """Return whether stdin and stdout are both terminals, so the terminal UI may open."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
 def _verbosity(args: Namespace, parser: ArgumentParser) -> int:
     """Return the ui verbosity; -q and -v may come before and after the command name, but not both."""
     if args.quiet and args.verbose:
@@ -1387,7 +1386,11 @@ def _verbosity(args: Namespace, parser: ArgumentParser) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Run the gtr CLI: status on stderr, data on stdout, exit 1 on errors, 2 on usage, 130 on Ctrl-C."""
+    """Run the gtr CLI: status on stderr, data on stdout, exit 1 on errors, 2 on usage, 130 on Ctrl-C.
+
+    Without a command, ``--yaml``, or ``--version``, and with stdin and stdout on a terminal, it opens
+    the terminal UI (:func:`gtr.tui.run`) and returns when the user quits it.
+    """
     parser = _parser()
     ui.configure(ui.NORMAL)
     try:
@@ -1399,6 +1402,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             _print_version(yaml_output=args.yaml)
             return
         if args.command is None:
+            if not args.yaml and _interactive_terminal():
+                from . import tui
+
+                tui.run()
+                return
             parser.error("a command is required (or --version)")
         args.func(args)
     except KeyboardInterrupt:
