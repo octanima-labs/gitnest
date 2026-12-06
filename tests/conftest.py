@@ -24,4 +24,5 @@ def _restore_ui_state():
     ui.CONSOLE._width = width
     ui._State.configured = False
     ui._State.indicators = False
+    ui._State.attached = False
     ui._State.active.clear()

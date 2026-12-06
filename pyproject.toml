@@ -30,6 +30,7 @@ dependencies = [
   "requests",
   "rich",
   "confease==7.0.0",
+  "textual>=8,<9",
 ]
 
 
@@ -47,6 +48,7 @@ dev = [
   "build",
   "mypy",
   "pytest",
+  "pytest-asyncio",
   "responses",
   "ruff",
   "types-PyYAML",
@@ -78,6 +80,7 @@ dependencies = [
   "build",
   "mypy",
   "pytest",
+  "pytest-asyncio",
   "responses",
   "ruff",
   "types-PyYAML",
@@ -100,4 +103,6 @@ packages = ["src/gtr"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["src"]
