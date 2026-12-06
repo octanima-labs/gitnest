@@ -4,6 +4,7 @@ import io
 import subprocess
 import zipfile
 import sys
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,11 +12,12 @@ import pytest
 import requests
 import yaml
 
+from gtr import YAML_SCHEMA
 from gtr import __main__ as cli
 from gtr import platforms
 from gtr.platforms import Platform, SelectionInputs, select_assets
 from gtr.remotes import AssetInfo, AssetResolution, CommitInfo, DownloadInfo, Github, ReleaseInfo, TagInfo
-from gtr.utils import DownloadInstallInfo, EnsurePathInfo, InstallInfo, UninstallInfo, UpdateInfo
+from gtr.utils import DownloadInstallInfo, EnsurePathInfo, HandoffInfo, InstallInfo, UninstallInfo, UpdateInfo
 from gtr.utils import AppListInfo, ListItemInfo, OwnerListInfo, ProviderListInfo, RepoListInfo, TagListInfo
 
 # Level prefixes of status messages on stderr (tuning's default symbols).
@@ -1308,7 +1310,7 @@ def test_uninstall_command_prints_yaml(monkeypatch, capsys, tmp_path) -> None:
         "pipx_exit_code": 0,
         "metadata_removed": True,
         "notes": [],
-        "handoff_command": None,
+        "handoff": None,
     }
 
 
@@ -1692,8 +1694,6 @@ def test_download_dry_run_names_deciding_and_ignored_preferences(monkeypatch, ca
 
 
 def _handoff_info(tmp_path: Path) -> DownloadInstallInfo:
-    from gtr.utils import HandoffInfo
-
     info = _download_install_info(tmp_path)
     path = tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.2.0" / "app_1.2.0_amd64.deb"
     download = DownloadInfo(
@@ -1733,6 +1733,7 @@ def test_install_download_handoff_yaml(monkeypatch, capsys, tmp_path) -> None:
         "package_manager": "apt",
         "command": info.handoff.command,
         "confirm_command": info.handoff.confirm_command,
+        "package_name": None,
     }
 
 
@@ -1801,7 +1802,11 @@ def test_uninstall_system_package_prints_handoff_and_exits_0(monkeypatch, capsys
     command = "sudo apt remove app && gtr uninstall --confirm github/apple/swift-protobuf --id x"
     info = UninstallInfo(
         name="apple/swift-protobuf", provider="github", owner="apple", repo="swift-protobuf", tag="v1.2.0", install_id="x",
-        destination=tmp_path, handoff_command=command,
+        destination=tmp_path,
+        handoff=HandoffInfo(
+            package_manager="apt", command=command, package_name="app",
+            confirm_command="gtr uninstall --confirm github/apple/swift-protobuf --id x",
+        ),
     )
     monkeypatch.setattr(cli, "uninstall", lambda name, **kwargs: info)
 
@@ -1841,7 +1846,9 @@ def test_help_describes_system_package_handoff(capsys) -> None:
     assert "never runs sudo" in install_help
     with pytest.raises(SystemExit):
         cli.main(["uninstall", "--help"])
-    assert "--confirm" in capsys.readouterr().out
+    uninstall_help = " ".join(capsys.readouterr().out.split())
+    assert "--confirm" in uninstall_help
+    assert "'handoff' mapping with package_manager, package_name, command, and confirm_command" in uninstall_help
 
 
 # --- release targets ------------------------------------------------------------
@@ -2259,6 +2266,44 @@ def test_error_notes_follow_the_error_on_stderr(monkeypatch, capsys, tmp_path) -
     assert lines[0].rstrip() == f"{ERROR} Install target already exists"
     assert lines[1].strip() == f"Downloaded file kept at {tmp_path / 'tool.zip'}"
     assert lines[2].strip() == "Retry with: gtr install PATH"
+
+
+def test_version_prints_the_installed_version(capsys) -> None:
+    cli.main(["--version"])
+
+    captured = capsys.readouterr()
+    assert captured.out == f"gtr {version('gtr')}\n"
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize("argv", [["--yaml", "--version"], ["--version", "--yaml"]])
+def test_yaml_version_reports_the_schema_in_any_flag_order(argv, capsys) -> None:
+    cli.main(argv)
+
+    payload = yaml.safe_load(capsys.readouterr().out)
+    assert payload == {"version": version("gtr"), "yaml_schema": YAML_SCHEMA}
+    assert isinstance(payload["version"], str)
+    assert payload["yaml_schema"] == 1
+
+
+def test_bare_gtr_is_a_usage_error(capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main([])
+
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "usage: gtr" in captured.err
+    assert "a command is required" in captured.err
+
+
+def test_help_lists_version(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert "--version" in out
+    assert "yaml_schema" in out
 
 
 def test_help_describes_output_streams_and_verbosity(capsys) -> None:

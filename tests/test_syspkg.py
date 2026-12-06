@@ -112,6 +112,13 @@ def test_uninstall_handoff_command() -> None:
     )
 
 
+def test_confirm_uninstall_command_quotes_and_closes_the_handoff() -> None:
+    confirm = syspkg.confirm_uninstall_command("gitlab/g1/g2/my app", "v1:app.deb:t")
+    assert confirm == "gtr uninstall --confirm 'gitlab/g1/g2/my app' --id v1:app.deb:t"
+    handoff = syspkg.uninstall_handoff_command("apt", "app", "gitlab/g1/g2/my app", "v1:app.deb:t")
+    assert handoff == f"sudo apt remove app && {confirm}"
+
+
 @pytest.mark.parametrize(
     ("family", "kind", "manager"),
     [("debian", ".deb", "apt"), ("fedora", ".rpm", "dnf"), ("suse", ".rpm", "zypper")],

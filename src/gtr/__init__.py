@@ -43,6 +43,14 @@ from .utils import (
 # Library callers see no gtr messages unless they configure logging; the CLI configures it in gtr.ui.
 logging.getLogger(__name__).addHandler(logging.NullHandler())
 
+YAML_SCHEMA = 1
+"""Schema number of every CLI ``--yaml`` document, reported by ``gtr --yaml --version``.
+
+Fields documented for a schema keep their name, nesting, type, and meaning. Adding
+fields keeps the number; renaming, removing, retyping, or changing the meaning of a
+documented field raises it, and that release is marked as breaking in the changelog.
+"""
+
 __all__ = [
     "AssetInfo",
     "AssetResolution",
@@ -72,6 +80,7 @@ __all__ = [
     "TagListInfo",
     "UninstallInfo",
     "UpdateInfo",
+    "YAML_SCHEMA",
     "confirm_system_package",
     "detect_platform",
     "ensure_path",

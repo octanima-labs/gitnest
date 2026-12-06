@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
+### Breaking Changes
+
+- `gtr uninstall --yaml` for a system package record reports a `handoff` mapping (`package_manager`, `package_name`, `command`, `confirm_command`) instead of the flat `handoff_command` string; read `handoff.command` where you read `handoff_command`. In the Python API, `UninstallInfo.handoff_command` is replaced by `UninstallInfo.handoff` (a `HandoffInfo`).
+
+### Added
+
+- `gtr --version` prints the gtr version; `gtr --yaml --version` prints a mapping with `version` and `yaml_schema`, the number of the YAML schema (`gtr.YAML_SCHEMA`, now `1`).
+- A documented YAML contract: the README's "YAML output" reference lists the fields of every `--yaml` document, which stay stable within a schema number, and the exit statuses programs can rely on (`0` success including handoffs, `1` failure with empty stdout, `2` usage error, `130` interrupted).
+- `HandoffInfo.package_name`, set in uninstall handoffs, so a program can remove the package with its own tooling and then run `handoff.confirm_command`; install handoffs report it as `null`.
+
 ## [0.2.0] - 2026-12-04
 
 ### Breaking Changes

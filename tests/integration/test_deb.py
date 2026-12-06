@@ -61,10 +61,17 @@ class TestDebHandoff:
     def test_uninstall_prints_the_handoff_and_keeps_the_record(self) -> None:
         [record] = records(FD)
         info = gtr_yaml("uninstall", FD)
-        assert info["handoff_command"] == f"sudo apt remove fd && gtr uninstall --confirm {FD} --id {record['id']}"
+        confirm = f"gtr uninstall --confirm {FD} --id {record['id']}"
+        assert info["handoff"] == {
+            "package_manager": "apt",
+            "command": f"sudo apt remove fd && {confirm}",
+            "confirm_command": confirm,
+            "package_name": "fd",
+        }
+        assert "handoff_command" not in info
         assert info["metadata_removed"] is False
         assert len(records(FD)) == 1
-        type(self).remove_command = info["handoff_command"]
+        type(self).remove_command = info["handoff"]["command"]
 
     def test_uninstall_confirm_requires_removal(self) -> None:
         result = gtr("uninstall", "--confirm", FD, expect=1)

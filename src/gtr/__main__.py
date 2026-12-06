@@ -5,6 +5,7 @@ import sys
 from argparse import SUPPRESS, ArgumentParser, Namespace, RawDescriptionHelpFormatter
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
+from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -15,7 +16,7 @@ from rich.console import Console, Group
 from rich.markup import escape
 from rich.panel import Panel
 
-from . import ui
+from . import YAML_SCHEMA, ui
 from .config import CONF
 from .platforms import SELECTION_HINT, Platform, resolve_platform
 from .remotes import (
@@ -278,12 +279,21 @@ def _print_update(info: UpdateInfo, *, yaml_output: bool) -> None:
     _log_notes((*info.uninstall.notes, *info.notes))
 
 
+def _print_version(*, yaml_output: bool) -> None:
+    """Print the gtr version, or with ``yaml_output`` a mapping with the version and the YAML schema."""
+    current = package_version("gtr")
+    if yaml_output:
+        _print_yaml({"version": current, "yaml_schema": YAML_SCHEMA})
+        return
+    ui.out(f"gtr {current}")
+
+
 def _print_uninstall(info: UninstallInfo, *, yaml_output: bool) -> None:
     if yaml_output:
         _print_yaml(info)
         return
-    if info.handoff_command is not None:
-        log.warning("gtr does not remove system packages. Run:\n  %s", info.handoff_command)
+    if info.handoff is not None:
+        log.warning("gtr does not remove system packages. Run:\n  %s", info.handoff.command)
         return
     log.log(
         ui.SUCCESS,
@@ -775,13 +785,23 @@ def _parser() -> ArgumentParser:
             "Use gtr COMMAND --help for command details.\n"
             "For tag/release YAML output, place --yaml before the action:\n"
             "  gtr tag --yaml latest github/astral-sh/uv\n"
+            "Every --yaml document follows a numbered schema whose documented fields stay\n"
+            "stable; gtr --yaml --version reports the gtr version and that schema number.\n"
+            "Exit status: 0 success (also a .deb/.rpm handoff, recognized by its handoff key),\n"
+            "1 failure (stdout stays empty), 2 usage error, 130 interrupted.\n"
             "Remote operations support github.com, gitlab.com, and custom GitHub Enterprise\n"
             "and GitLab providers."
         ),
     )
     parser.add_argument("--yaml", action="store_true", help="print structured YAML output")
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        help="print 'gtr VERSION' and exit; with --yaml (before or after), a mapping with version and yaml_schema",
+    )
     _add_verbosity_args(parser, default=False)
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    # Optional so that --version needs no command; main() rejects a missing command otherwise.
+    subparsers = parser.add_subparsers(dest="command")
 
     track = subparsers.add_parser(
         "track", help="Show commit summaries and optionally export CSV",
@@ -1046,7 +1066,9 @@ def _parser() -> ArgumentParser:
         "run pipx uninstall first when recorded (if it fails, nothing is removed). Windows system installers require manual system uninstall. "
         "For .deb/.rpm system packages, gtr prints 'sudo apt remove PKG && gtr uninstall --confirm "
         "PROVIDER/OWNER/REPO --id ID' "
-        "(exit 0) and keeps the record; --confirm checks the package is gone, then removes the record.",
+        "(exit 0) and keeps the record; --confirm checks the package is gone, then removes the record. "
+        "With --yaml the handoff is a 'handoff' mapping with package_manager, package_name, command, and "
+        "confirm_command (the gtr uninstall --confirm part alone).",
         epilog="Example: gtr uninstall github/OWNER/REPO --tag v1.0.0. "
         "Ambiguity prompts on interactive stdin; otherwise select with --tag and/or --id.",
     )
@@ -1170,6 +1192,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         if extras:
             getattr(args, "command_parser", parser).error(f"unrecognized arguments: {' '.join(extras)}")
         ui.configure(_verbosity(args, parser))
+        if args.version:
+            _print_version(yaml_output=args.yaml)
+            return
+        if args.command is None:
+            parser.error("a command is required (or --version)")
         args.func(args)
     except KeyboardInterrupt:
         log.error("Interrupted")
