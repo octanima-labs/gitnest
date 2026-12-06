@@ -18,6 +18,7 @@ from gtr import platforms
 from gtr.platforms import Platform, SelectionInputs, select_assets
 from gtr.remotes import AssetInfo, AssetResolution, CommitInfo, DownloadInfo, Github, ReleaseInfo, TagInfo
 from gtr.utils import DownloadInstallInfo, EnsurePathInfo, HandoffInfo, InstallInfo, UninstallInfo, UpdateInfo
+from gtr.utils import RemovedVersionInfo, SwitchInfo
 from gtr.utils import AppListInfo, ListItemInfo, OwnerListInfo, ProviderListInfo, RepoListInfo, TagListInfo
 
 # Level prefixes of status messages on stderr (tuning's default symbols).
@@ -206,8 +207,9 @@ def _release() -> ReleaseInfo:
         (["release", "latest"], "not the latest repository tag"),
         (["release", "get"], "github/astral-sh/uv/0.5.0"),
         (["download"], "Release asset URLs download that exact file"),
-        (["install"], "no automatic rollback"),
+        (["install"], "the old version stays installed, inactive, for rollback"),
         (["uninstall"], "whole repo/tag directory"),
+        (["switch"], "roll back to v9.0.0"),
         (["list"], "including missing destinations"),
         (["ensurepath"], "Open a new shell"),
         (["config"], "not configuration values"),
@@ -1137,16 +1139,6 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
                 "install_id": install_id,
             }
         )
-        uninstall_info = UninstallInfo(
-            name="apple/swift-protobuf",
-            provider="github",
-            owner="apple",
-            repo="swift-protobuf",
-            tag="v1.0.0",
-            install_id="old-id",
-            destination=tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",
-            metadata_removed=True,
-        )
         install_info = InstallInfo(
             source_path=Path(path),
             destination=tmp_path / "apps" / "apple" / "swift-protobuf" / "v2.0.0",
@@ -1157,11 +1149,12 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
             provider="github",
             owner="apple",
             repo="swift-protobuf",
-            old_tag="v1.0.0",
             new_tag="v2.0.0",
-            old_install_id="old-id",
-            uninstall=uninstall_info,
             install=install_info,
+            switch=SwitchInfo(
+                provider="github", owner="apple", repo="swift-protobuf", tag="v2.0.0", install_id="new-id",
+                previous_tag="v1.0.0", previous_install_id="old-id", link_paths=(tmp_path / "bin" / "Toolbox",),
+            ),
         )
 
     monkeypatch.setattr(cli, "install", fake_install)
@@ -1201,7 +1194,9 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
     }
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err.startswith(f"{SUCCESS} Updated github/apple/swift-protobuf v1.0.0 -> v2.0.0 as archive into ")
+    assert captured.err.startswith(f"{SUCCESS} Updated github/apple/swift-protobuf to v2.0.0 as archive into ")
+    assert f"{INFO} github/apple/swift-protobuf v2.0.0 is now active (was v1.0.0)\n" in captured.err
+    assert f"{INFO} Launcher {tmp_path / 'bin' / 'Toolbox'}\n" in captured.err
 
 
 def test_install_update_command_requires_new_tag_for_untrusted(capsys) -> None:
@@ -1237,6 +1232,8 @@ def test_uninstall_command_passes_selectors(monkeypatch, capsys, tmp_path) -> No
         keep_source: bool,
         tag: str | None,
         install_id: str | None,
+        confirm: bool,
+        yes: bool,
     ) -> UninstallInfo:
         called.update(
             {
@@ -1244,6 +1241,8 @@ def test_uninstall_command_passes_selectors(monkeypatch, capsys, tmp_path) -> No
                 "keep_source": keep_source,
                 "tag": tag,
                 "install_id": install_id,
+                "confirm": confirm,
+                "yes": yes,
             }
         )
         return UninstallInfo(
@@ -1251,11 +1250,15 @@ def test_uninstall_command_passes_selectors(monkeypatch, capsys, tmp_path) -> No
             provider="github",
             owner="apple",
             repo="swift-protobuf",
-            tag="v1.0.0",
-            install_id="record-1",
-            destination=tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",
-            removed_paths=(tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",),
-            metadata_removed=True,
+            removed=(
+                RemovedVersionInfo(
+                    tag="v1.0.0",
+                    install_id="record-1",
+                    destination=tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",
+                    removed_paths=(tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",),
+                    metadata_removed=True,
+                ),
+            ),
         )
 
     monkeypatch.setattr(cli, "uninstall", fake_uninstall)
@@ -1267,6 +1270,8 @@ def test_uninstall_command_passes_selectors(monkeypatch, capsys, tmp_path) -> No
         "keep_source": True,
         "tag": "v1.0.0",
         "install_id": "record-1",
+        "confirm": False,
+        "yes": False,
     }
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -1274,20 +1279,25 @@ def test_uninstall_command_passes_selectors(monkeypatch, capsys, tmp_path) -> No
 
 
 def test_uninstall_command_prints_yaml(monkeypatch, capsys, tmp_path) -> None:
+    destination = tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0"
     info = UninstallInfo(
         name="swift-protobuf",
         provider="github",
         owner="apple",
         repo="swift-protobuf",
-        tag="v1.0.0",
-        install_id="record-1",
-        destination=tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",
-        keep_source=True,
-        kept_paths=(tmp_path / "apps" / "apple" / "swift-protobuf" / "v1.0.0",),
-        pipx_name="tool",
-        pipx_process_id=123,
-        pipx_exit_code=0,
-        metadata_removed=True,
+        removed=(
+            RemovedVersionInfo(
+                tag="v1.0.0",
+                install_id="record-1",
+                destination=destination,
+                keep_source=True,
+                kept_paths=(destination,),
+                pipx_name="tool",
+                pipx_process_id=123,
+                pipx_exit_code=0,
+                metadata_removed=True,
+            ),
+        ),
     )
     monkeypatch.setattr(cli, "uninstall", lambda name, **kwargs: info)
 
@@ -1298,19 +1308,25 @@ def test_uninstall_command_prints_yaml(monkeypatch, capsys, tmp_path) -> None:
         "provider": "github",
         "owner": "apple",
         "repo": "swift-protobuf",
-        "tag": "v1.0.0",
-        "install_id": "record-1",
-        "destination": str(info.destination),
-        "keep_source": True,
-        "removed_paths": [],
-        "kept_paths": [str(info.destination)],
-        "missing_paths": [],
-        "pipx_name": "tool",
-        "pipx_process_id": 123,
-        "pipx_exit_code": 0,
-        "metadata_removed": True,
+        "removed": [
+            {
+                "tag": "v1.0.0",
+                "install_id": "record-1",
+                "destination": str(destination),
+                "keep_source": True,
+                "removed_paths": [],
+                "kept_paths": [str(destination)],
+                "missing_paths": [],
+                "pipx_name": "tool",
+                "pipx_process_id": 123,
+                "pipx_exit_code": 0,
+                "metadata_removed": True,
+                "notes": [],
+                "handoff": None,
+            }
+        ],
+        "promoted": None,
         "notes": [],
-        "handoff": None,
     }
 
 
@@ -1416,6 +1432,7 @@ def test_list_command_prints_grouped_yaml(monkeypatch, capsys, tmp_path) -> None
                                                 "package_version": None,
                                                 "package_manager": None,
                                                 "origin": "https://sourceforge.net/projects/tool/files/tool.zip",
+                                                "active": False,
                                             }
                                         ],
                                     }
@@ -1426,6 +1443,7 @@ def test_list_command_prints_grouped_yaml(monkeypatch, capsys, tmp_path) -> None
                 ],
             }
         ],
+        "notes": [],
     }
 
 
@@ -1537,19 +1555,9 @@ def _download_install_info(tmp_path: Path, *, reused: bool = False, update: bool
             provider="github",
             owner="apple",
             repo="swift-protobuf",
-            old_tag="v0.9.0",
             new_tag="v1.0.0",
-            old_install_id="old",
-            uninstall=UninstallInfo(
-                name="apple/swift-protobuf",
-                provider="github",
-                owner="apple",
-                repo="swift-protobuf",
-                tag="v0.9.0",
-                install_id="old",
-                destination=path.parent,
-            ),
             install=installed,
+            removed=(RemovedVersionInfo(tag="v0.9.0", install_id="old", destination=path.parent, metadata_removed=True),),
         )
         return DownloadInstallInfo(download=download, update=updated)
     return DownloadInstallInfo(download=download, install=installed)
@@ -1594,7 +1602,8 @@ def test_install_download_reports_reuse_and_update(monkeypatch, capsys, tmp_path
     assert called["install_id"] == "old"
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert f"{SUCCESS} Updated github/apple/swift-protobuf v0.9.0 -> v1.0.0 as archive into" in captured.err
+    assert f"{SUCCESS} Updated github/apple/swift-protobuf to v1.0.0 as archive into" in captured.err
+    assert f"{INFO} Removed github/apple/swift-protobuf v0.9.0 (id old)\n" in captured.err
 
 
 def test_install_download_yaml_has_download_and_install_keys(monkeypatch, capsys, tmp_path) -> None:
@@ -1801,11 +1810,15 @@ def test_install_confirm_conflicts(argv, message, capsys) -> None:
 def test_uninstall_system_package_prints_handoff_and_exits_0(monkeypatch, capsys, tmp_path) -> None:
     command = "sudo apt remove app && gtr uninstall --confirm github/apple/swift-protobuf --id x"
     info = UninstallInfo(
-        name="apple/swift-protobuf", provider="github", owner="apple", repo="swift-protobuf", tag="v1.2.0", install_id="x",
-        destination=tmp_path,
-        handoff=HandoffInfo(
-            package_manager="apt", command=command, package_name="app",
-            confirm_command="gtr uninstall --confirm github/apple/swift-protobuf --id x",
+        name="apple/swift-protobuf", provider="github", owner="apple", repo="swift-protobuf",
+        removed=(
+            RemovedVersionInfo(
+                tag="v1.2.0", install_id="x", destination=tmp_path,
+                handoff=HandoffInfo(
+                    package_manager="apt", command=command, package_name="app",
+                    confirm_command="gtr uninstall --confirm github/apple/swift-protobuf --id x",
+                ),
+            ),
         ),
     )
     monkeypatch.setattr(cli, "uninstall", lambda name, **kwargs: info)
@@ -1823,11 +1836,7 @@ def test_uninstall_confirm_passes_flag(monkeypatch, tmp_path) -> None:
 
     def fake_uninstall(name: str, **kwargs: object) -> UninstallInfo:
         called.update(kwargs)
-        return UninstallInfo(
-            name=name, provider="github", owner="apple", repo="swift-protobuf", tag="v1.2.0", install_id="x",
-            destination=tmp_path,
-            metadata_removed=True,
-        )
+        return UninstallInfo(name=name, provider="github", owner="apple", repo="swift-protobuf")
 
     monkeypatch.setattr(cli, "uninstall", fake_uninstall)
 
@@ -1952,14 +1961,7 @@ def test_install_command_passes_origin(argv, expected, monkeypatch, tmp_path) ->
         called.update(kwargs)
         info = InstallInfo(source_path=Path(path), destination=tmp_path, extracted_paths=(), kind="appimage")
         if kwargs["update"]:
-            return UpdateInfo(
-                provider="direct", owner="acme", repo="tool", old_tag="1.2", new_tag="1.3", old_install_id="old",
-                uninstall=UninstallInfo(
-                    name="tool", provider="direct", owner="acme", repo="tool", tag="1.2", install_id="old",
-                    destination=tmp_path,
-                ),
-                install=info,
-            )
+            return UpdateInfo(provider="direct", owner="acme", repo="tool", new_tag="1.3", install=info)
         return info
 
     monkeypatch.setattr(cli, "install", fake_install)
@@ -2283,7 +2285,7 @@ def test_yaml_version_reports_the_schema_in_any_flag_order(argv, capsys) -> None
     payload = yaml.safe_load(capsys.readouterr().out)
     assert payload == {"version": version("gtr"), "yaml_schema": YAML_SCHEMA}
     assert isinstance(payload["version"], str)
-    assert payload["yaml_schema"] == 1
+    assert payload["yaml_schema"] == 2
 
 
 def test_bare_gtr_is_a_usage_error(capsys) -> None:
@@ -2425,3 +2427,180 @@ def test_help_describes_channels(capsys) -> None:
 
     out = " ".join(capsys.readouterr().out.split())
     assert "--pre" in out and "uninstall" in out and "without --pre" in out
+
+
+# --- installed versions -----------------------------------------------------------
+
+
+def _switch_info(tmp_path: Path, *, previous: str | None = "v1.0.0", notes: tuple[str, ...] = ()) -> SwitchInfo:
+    return SwitchInfo(
+        provider="github", owner="apple", repo="swift-protobuf", tag="v2.0.0", install_id="new",
+        previous_tag=previous, previous_install_id="old" if previous else None,
+        link_paths=(tmp_path / "bin" / "tool",), shortcut_paths=(tmp_path / "tool.desktop",), notes=notes,
+    )
+
+
+def test_switch_command_passes_options_and_reports_the_active_version(monkeypatch, capsys, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_switch(name: str, tag: str, **kwargs: object) -> SwitchInfo:
+        called.update({"name": name, "tag": tag, **kwargs})
+        return _switch_info(tmp_path)
+
+    monkeypatch.setattr(cli, "switch", fake_switch)
+
+    cli.main(["switch", "--id", "new", "-l", "tool:bin/tool", "swift-protobuf", "v2.0.0"])
+
+    assert called == {
+        "name": "swift-protobuf", "tag": "v2.0.0", "install_id": "new", "links": (("tool", "bin/tool"),),
+        "choose_links": None,
+    }
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(f"{SUCCESS} github/apple/swift-protobuf v2.0.0 is now active (was v1.0.0)\n")
+    assert f"{INFO} Launcher {tmp_path / 'bin' / 'tool'}\n" in captured.err
+
+
+def test_switch_command_asks_for_launchers_only_on_a_terminal(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+    monkeypatch.setattr(cli, "switch", lambda name, tag, **kwargs: called.update(kwargs) or _switch_info(tmp_path))
+    monkeypatch.setattr("sys.stdin", _TTY(""))
+
+    cli.main(["switch", "swift-protobuf", "v2.0.0"])
+
+    assert called["choose_links"] is cli.ask_launchers
+    assert called["links"] is None
+
+
+def test_switch_command_prints_yaml(monkeypatch, capsys, tmp_path) -> None:
+    monkeypatch.setattr(cli, "switch", lambda name, tag, **kwargs: _switch_info(tmp_path))
+
+    cli.main(["switch", "--yaml", "swift-protobuf", "v2.0.0"])
+
+    assert yaml.safe_load(capsys.readouterr().out) == {
+        "provider": "github", "owner": "apple", "repo": "swift-protobuf", "tag": "v2.0.0", "install_id": "new",
+        "previous_tag": "v1.0.0", "previous_install_id": "old", "link_paths": [str(tmp_path / "bin" / "tool")],
+        "shortcut_paths": [str(tmp_path / "tool.desktop")], "notes": [],
+    }
+
+
+def test_switch_to_the_active_version_says_so(monkeypatch, capsys, tmp_path) -> None:
+    info = _switch_info(tmp_path, previous=None, notes=("github/apple/swift-protobuf v2.0.0 is already active.",))
+    monkeypatch.setattr(cli, "switch", lambda name, tag, **kwargs: info)
+
+    cli.main(["switch", "swift-protobuf", "v2.0.0"])
+
+    assert capsys.readouterr().err == f"{INFO} github/apple/swift-protobuf v2.0.0 is already active\n"
+
+
+def test_switch_command_failure_exits_1(monkeypatch, capsys) -> None:
+    def fail(name: str, tag: str, **kwargs: object) -> SwitchInfo:
+        raise ValueError("github/apple/swift-protobuf v2.0.0 has no bin/tool, which launcher tool runs")
+
+    monkeypatch.setattr(cli, "switch", fail)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["switch", "--yaml", "swift-protobuf", "v2.0.0"])
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "has no bin/tool" in captured.err
+
+
+def _two_versions(monkeypatch, tmp_path: Path) -> Path:
+    """Install v1.0.0 (active) and v2.0.0 of github/apple/swift-protobuf for real under tmp_path."""
+    from gtr import utils
+
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf({"APP_DIR": str(app_dir)}))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    for tag in ("v1.0.0", "v2.0.0"):
+        archive = app_dir / "github" / "apple" / "swift-protobuf" / tag / "tool.zip"
+        archive.parent.mkdir(parents=True)
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.writestr("tool/bin/tool", "#!/bin/sh\n")
+        links = ["-l", "tool:bin/tool"] if tag == "v1.0.0" else []
+        cli.main(["install", "-q", *links, str(archive)])
+    return app_dir
+
+
+def _installed_tags(app_dir: Path) -> list[str]:
+    repos = yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"]
+    return [record["tag"] for repo in repos.values() for record in repo["installs"]]
+
+
+def test_uninstall_of_several_versions_without_a_terminal_needs_yes(monkeypatch, capsys, tmp_path) -> None:
+    app_dir = _two_versions(monkeypatch, tmp_path)
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["uninstall", "--yaml", "swift-protobuf"])
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Pass -y/--yes" in captured.err
+    assert _installed_tags(app_dir) == ["v1.0.0", "v2.0.0"]
+
+    cli.main(["uninstall", "-y", "--yaml", "swift-protobuf"])
+
+    payload = yaml.safe_load(capsys.readouterr().out)
+    assert [item["tag"] for item in payload["removed"]] == ["v2.0.0", "v1.0.0"]
+    assert payload["promoted"] is None
+
+
+def test_uninstall_of_several_versions_asks_on_a_terminal(monkeypatch, capsys, tmp_path) -> None:
+    app_dir = _two_versions(monkeypatch, tmp_path)
+    monkeypatch.setattr("sys.stdin", _TTY("n\n"))
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["uninstall", "swift-protobuf"])
+
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "github/apple/swift-protobuf v1.0.0" in err and "active" in err
+    assert "github/apple/swift-protobuf v2.0.0" in err
+    assert "Uninstall these 2 versions? [y/N]" in err
+    assert "Uninstall cancelled; nothing was removed" in err
+    assert _installed_tags(app_dir) == ["v1.0.0", "v2.0.0"]
+
+    monkeypatch.setattr("sys.stdin", _TTY("y\n"))
+    cli.main(["uninstall", "swift-protobuf"])
+
+    assert "github/apple/swift-protobuf" not in yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"]
+
+
+def test_uninstall_of_the_active_version_reports_the_promotion(monkeypatch, capsys, tmp_path) -> None:
+    app_dir = _two_versions(monkeypatch, tmp_path)
+    capsys.readouterr()
+
+    cli.main(["uninstall", "--tag", "v1.0.0", "swift-protobuf"])
+
+    err = capsys.readouterr().err
+    assert f"{SUCCESS} Uninstalled github/apple/swift-protobuf v1.0.0 (id " in err
+    assert f"{SUCCESS} github/apple/swift-protobuf v2.0.0 is now active\n" in err
+    assert (tmp_path / "bin" / "tool").resolve() == app_dir / "github" / "apple" / "swift-protobuf" / "v2.0.0" / "bin" / "tool"
+
+
+def test_list_marks_the_active_version_and_warns_about_interrupted_switches(monkeypatch, capsys, tmp_path) -> None:
+    item = ListItemInfo(name="v1.0.0", kind="archive", path=tmp_path, installed=True, install_id="x", active=True)
+    tags = (TagListInfo(name="v1.0.0", path=tmp_path, items=(item,)),)
+    info = AppListInfo(
+        app_dir=tmp_path,
+        installed_only=True,
+        providers=(
+            ProviderListInfo(
+                name="github",
+                owners=(OwnerListInfo(name="apple", repos=(RepoListInfo(owner="apple", name="swift-protobuf", tags=tags),)),),
+            ),
+        ),
+        notes=("Launchers of github/apple/swift-protobuf run v2.0.0 ... Run gtr switch github/apple/swift-protobuf v2.0.0",),
+    )
+    monkeypatch.setattr(cli, "list_apps", lambda *, installed: info)
+
+    cli.main(["list", "--installed"])
+
+    captured = capsys.readouterr()
+    assert "v1.0.0  archive  active  id=x" in captured.out
+    assert captured.err.startswith(f"{WARNING} Launchers of github/apple/swift-protobuf run v2.0.0")

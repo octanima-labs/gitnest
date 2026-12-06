@@ -147,3 +147,31 @@ def test_out_writes_stdout(capsys) -> None:
 def test_unknown_verbosity_raises() -> None:
     with pytest.raises(ValueError, match="Unknown verbosity"):
         ui.configure(5)
+
+
+@pytest.mark.parametrize(("answers", "expected"), [("y\n", True), ("YES\n", True), ("n\n", False), ("\n", False)])
+def test_confirm_returns_the_answer(monkeypatch, answers, expected) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO(answers))
+
+    assert ui.confirm("Remove them?") is expected
+
+
+def test_confirm_lists_details_and_asks_again_for_other_answers(monkeypatch, capsys) -> None:
+    ui.configure(ui.QUIET)
+    monkeypatch.setattr("sys.stdin", io.StringIO("maybe\ny\n"))
+
+    assert ui.confirm("Remove them?", ["  v1.0.0", "  v2.0.0"]) is True
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "v1.0.0" in captured.err
+    assert "v2.0.0" in captured.err
+    assert "Remove them? [y/N]" in captured.err
+    assert "Answer y or n." in captured.err
+
+
+def test_confirm_on_closed_input_raises_eof(monkeypatch) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    with pytest.raises(EOFError):
+        ui.confirm("Remove them?")

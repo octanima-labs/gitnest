@@ -1,0 +1,457 @@
+"""Installed versions of one app: side-by-side installs, switching, updates, retention, and promotion."""
+
+from __future__ import annotations
+
+import io
+import os
+import types
+import zipfile
+from pathlib import Path
+
+import pytest
+import yaml
+
+from gtr import install, list_apps, platforms, remotes, switch, uninstall, update, utils
+from gtr.platforms import Platform
+
+REPO = "github/acme/tool"
+
+
+class _Conf:
+    def __init__(self, app_dir: Path, **values: object) -> None:
+        self.app_dir = app_dir
+        self.values = values
+        self._entries = [types.SimpleNamespace(key=key) for key in values]
+
+    def get(self, key: str) -> object:
+        if key == "APP_DIR":
+            return self.app_dir
+        return self.values.get(key)
+
+
+class _TTY(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+@pytest.fixture
+def app_dir(monkeypatch, tmp_path) -> Path:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(remotes, "CONF", _Conf(app_dir))
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_BIN_HOME", str(tmp_path / "bin"))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    monkeypatch.setattr(platforms, "detect_platform", lambda: Platform("linux", "x86_64", "gnu"))
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    return app_dir
+
+
+def _keep(monkeypatch, app_dir: Path, value: object) -> None:
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir, KEEP_VERSIONS=value))
+
+
+def _archive(app_dir: Path, tag: str, files: dict[str, bytes] | None = None) -> Path:
+    path = app_dir / "github" / "acme" / "tool" / tag / "tool.zip"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, content in (files or {"tool/bin/tool": f"#!/bin/sh\necho {tag}\n".encode()}).items():
+            info = zipfile.ZipInfo(name)
+            info.create_system = 3
+            info.external_attr = 0o755 << 16
+            archive.writestr(info, content)
+    return path
+
+
+def _destination(app_dir: Path, tag: str) -> Path:
+    return app_dir / "github" / "acme" / "tool" / tag
+
+
+def _link(tmp_path: Path, name: str = "tool") -> Path:
+    return tmp_path / "bin" / name
+
+
+def _desktop(tmp_path: Path, name: str = "tool") -> Path:
+    return tmp_path / "home" / ".local" / "share" / "applications" / f"gtr-{name}.desktop"
+
+
+def _records(app_dir: Path) -> list[dict]:
+    metadata = yaml.safe_load((app_dir / "installs.yaml").read_text())
+    return metadata["repos"].get(REPO, {}).get("installs", [])
+
+
+def _record(app_dir: Path, tag: str) -> dict:
+    return next(record for record in _records(app_dir) if record["tag"] == tag)
+
+
+def _install_active(app_dir: Path, tag: str = "v1") -> None:
+    install(_archive(app_dir, tag), links=(("tool", "bin/tool"),))
+
+
+def _runs(tmp_path: Path, app_dir: Path, tag: str, name: str = "tool") -> bool:
+    executable = _destination(app_dir, tag) / "bin" / "tool"
+    return _link(tmp_path, name).resolve() == executable and f'Exec="{executable}"' in _desktop(tmp_path, name).read_text()
+
+
+def _active_tags(installed: bool = True) -> list[str]:
+    listing = list_apps(installed=installed)
+    return [
+        item.name
+        for provider in listing.providers
+        for owner in provider.owners
+        for repo in owner.repos
+        for tag in repo.tags
+        for item in tag.items
+        if item.active
+    ]
+
+
+# --- side-by-side installs ------------------------------------------------------
+
+
+def test_another_version_installs_inactive_without_questions(app_dir, tmp_path, monkeypatch) -> None:
+    _install_active(app_dir, "v1")
+    monkeypatch.setattr("sys.stdin", _TTY(""))  # a question would hit EOF
+
+    info = install(_archive(app_dir, "v2"))
+
+    assert info.link_paths == ()
+    assert any(f"gtr switch {REPO} v2" in note for note in info.notes)
+    assert _runs(tmp_path, app_dir, "v1")
+    assert _active_tags() == ["v1"]
+    assert _record(app_dir, "v2")["link_paths"] == []
+
+
+def test_explicit_links_still_create_launchers_side_by_side(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")
+
+    info = install(_archive(app_dir, "v2"), links=(("tool2", "bin/tool"),))
+
+    assert info.link_paths == (_link(tmp_path, "tool2"),)
+    assert sorted(_active_tags()) == ["v1", "v2"]
+
+
+def test_list_marks_only_versions_with_launchers_as_active(app_dir) -> None:
+    install(_archive(app_dir, "v1"), no_links=True)
+
+    assert _active_tags() == []
+    items = list_apps().providers[0].owners[0].repos[0].tags[0].items
+    assert [(item.installed, item.active) for item in items] == [(False, False), (True, False)]
+
+
+# --- switching ------------------------------------------------------------------
+
+
+def test_switch_moves_launchers_and_back(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")
+    install(_archive(app_dir, "v2"))
+
+    info = switch("tool", "v2")
+
+    assert (info.tag, info.previous_tag) == ("v2", "v1")
+    assert info.link_paths == (_link(tmp_path),)
+    assert info.shortcut_paths == (_desktop(tmp_path),)
+    assert _runs(tmp_path, app_dir, "v2")
+    assert _record(app_dir, "v1")["link_paths"] == []
+    assert _record(app_dir, "v2")["link_paths"] == [str(_link(tmp_path))]
+    assert _destination(app_dir, "v1").joinpath("bin", "tool").exists()
+
+    switch(REPO, "v1")
+
+    assert _runs(tmp_path, app_dir, "v1")
+    assert _active_tags() == ["v1"]
+
+
+def test_switch_to_the_active_version_changes_nothing(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")
+    before = _records(app_dir)
+
+    info = switch("tool", "v1")
+
+    assert info.previous_tag is None
+    assert info.notes == (f"{REPO} v1 is already active.",)
+    assert _records(app_dir) == before
+
+
+def test_switch_fails_without_changes_when_the_executable_is_missing(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")
+    install(_archive(app_dir, "v2", {"tool/other/run": b"#!/bin/sh\n"}))
+    before = _records(app_dir)
+
+    with pytest.raises(ValueError, match="has no bin/tool"):
+        switch("tool", "v2")
+
+    assert _runs(tmp_path, app_dir, "v1")
+    assert _records(app_dir) == before
+
+
+def test_switch_fails_on_a_launcher_another_tool_replaced(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")
+    install(_archive(app_dir, "v2"))
+    link = _link(tmp_path)
+    link.unlink()
+    link.write_text("other tool")
+
+    with pytest.raises(FileExistsError, match="not a launcher of github/acme/tool"):
+        switch("tool", "v2")
+
+    assert link.read_text() == "other tool"
+    assert _record(app_dir, "v1")["link_paths"] == [str(link)]
+
+
+def test_switch_rejects_kinds_that_cannot_switch(app_dir) -> None:
+    _install_active(app_dir, "v1")
+    install(_archive(app_dir, "v2"))
+    metadata_path = app_dir / "installs.yaml"
+    metadata = yaml.safe_load(metadata_path.read_text())
+    metadata["repos"][REPO]["installs"][1]["kind"] = "pipx"
+    metadata_path.write_text(yaml.safe_dump(metadata, sort_keys=False))
+
+    with pytest.raises(ValueError, match="pipx install, which cannot switch versions"):
+        switch("tool", "v2")
+
+
+def test_switch_with_explicit_links_replaces_the_previous_launchers(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")
+    install(_archive(app_dir, "v2"))
+
+    info = switch("tool", "v2", links=(("other", "bin/tool"),))
+
+    assert info.link_paths == (_link(tmp_path, "other"),)
+    assert not _link(tmp_path).is_symlink()
+    assert not _desktop(tmp_path).exists()
+    assert _runs(tmp_path, app_dir, "v2", "other")
+
+
+def test_switch_without_an_active_version_needs_launcher_names(app_dir, tmp_path) -> None:
+    install(_archive(app_dir, "v1"), no_links=True)
+    install(_archive(app_dir, "v2"), no_links=True)
+
+    with pytest.raises(ValueError, match="-l NAME:PATH"):
+        switch("tool", "v2")
+
+    asked: list[tuple[Path, tuple[Path, ...], str]] = []
+
+    def choose(destination: Path, candidates, repo: str):
+        asked.append((destination, tuple(candidates), repo))
+        return [("tool", candidates[0])]
+
+    info = switch("tool", "v2", choose_links=choose)
+
+    assert asked == [(_destination(app_dir, "v2"), (_destination(app_dir, "v2") / "bin" / "tool",), "tool")]
+    assert info.previous_tag is None
+    assert _runs(tmp_path, app_dir, "v2")
+
+
+def test_switch_maps_versioned_appimage_names(app_dir, tmp_path) -> None:
+    context = {"untrusted": True, "provider": "github", "owner": "acme", "repo": "tool"}
+    first = tmp_path / "app-1.2.AppImage"
+    first.write_bytes(b"1.2")
+    install(first, tag="1.2", links=(("app", "app-1.2.AppImage"),), **context)
+    second = tmp_path / "app-1.1.AppImage"
+    second.write_bytes(b"1.1")
+    install(second, tag="1.1", **context)
+
+    switch("tool", "1.1")
+
+    assert _link(tmp_path, "app").resolve() == _destination(app_dir, "1.1") / "app-1.1.AppImage"
+    # The inactive AppImage keeps its installed file on record, so it can switch back.
+    assert _record(app_dir, "1.2")["executable_paths"] == [str(_destination(app_dir, "1.2") / "app-1.2.AppImage")]
+    switch("tool", "1.2")
+    assert _link(tmp_path, "app").resolve() == _destination(app_dir, "1.2") / "app-1.2.AppImage"
+
+
+def test_switch_collapses_several_active_versions(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")
+    install(_archive(app_dir, "v2"), links=(("tool2", "bin/tool"),))
+
+    info = switch("tool", "v2")
+
+    assert sorted(path.name for path in info.link_paths) == ["tool", "tool2"]
+    assert _runs(tmp_path, app_dir, "v2", "tool")
+    assert _runs(tmp_path, app_dir, "v2", "tool2")
+    assert _active_tags() == ["v2"]
+
+
+def test_interrupted_switch_is_reported_and_rerunning_completes_it(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")
+    install(_archive(app_dir, "v2"))
+    # A switch interrupted after retargeting the launcher, before saving the records.
+    link = _link(tmp_path)
+    temporary = link.with_name(".tool.tmp")
+    temporary.symlink_to(_destination(app_dir, "v2") / "bin" / "tool")
+    os.replace(temporary, link)
+
+    notes = list_apps().notes
+
+    assert len(notes) == 1
+    assert f"gtr switch {REPO} v2" in notes[0]
+    assert _record(app_dir, "v1")["link_paths"] == [str(link)]
+
+    switch("tool", "v2")
+
+    assert _record(app_dir, "v2")["link_paths"] == [str(link)]
+    assert _runs(tmp_path, app_dir, "v2")
+    assert list_apps().notes == ()
+
+
+# --- updates --------------------------------------------------------------------
+
+
+def test_failed_switch_removes_the_new_version_and_keeps_the_old_one_active(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")
+    new_archive = _archive(app_dir, "v2", {"tool/other/run": b"#!/bin/sh\n"})
+
+    with pytest.raises(ValueError, match="has no bin/tool"):
+        update(new_archive)
+
+    assert [record["tag"] for record in _records(app_dir)] == ["v1"]
+    assert _runs(tmp_path, app_dir, "v1")
+    assert new_archive.exists()
+    assert sorted(path.name for path in _destination(app_dir, "v2").iterdir()) == ["tool.zip"]
+
+
+def test_update_with_no_links_installs_the_new_version_inactive(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")
+
+    result = update(_archive(app_dir, "v2"), no_links=True)
+
+    assert result.switch is None
+    assert any(f"gtr switch {REPO} v2" in note for note in result.notes)
+    assert _runs(tmp_path, app_dir, "v1")
+
+
+def test_update_to_an_installed_inactive_version_suggests_switch(app_dir) -> None:
+    _install_active(app_dir, "v1")
+    install(_archive(app_dir, "v2"))
+    (_destination(app_dir, "v2") / "again.zip").write_bytes(b"zip")
+
+    with pytest.raises(ValueError, match=f"already installed: v2. It is not active; run gtr switch {REPO} v2"):
+        update(_destination(app_dir, "v2") / "again.zip")
+
+
+# --- retention ------------------------------------------------------------------
+
+
+def test_default_retention_keeps_three_versions(app_dir, tmp_path, monkeypatch) -> None:
+    _keep(monkeypatch, app_dir, 3)
+    _install_active(app_dir, "v1")
+    update(_archive(app_dir, "v2"))
+    update(_archive(app_dir, "v3"))
+
+    result = update(_archive(app_dir, "v4"))
+
+    assert [item.tag for item in result.removed] == ["v1"]
+    assert [record["tag"] for record in _records(app_dir)] == ["v2", "v3", "v4"]
+    assert not _destination(app_dir, "v1").exists()
+    assert _runs(tmp_path, app_dir, "v4")
+
+
+def test_retention_never_removes_the_active_version(app_dir, tmp_path, monkeypatch) -> None:
+    _keep(monkeypatch, app_dir, 2)
+    _install_active(app_dir, "v1")
+    install(_archive(app_dir, "v2"))
+
+    info = install(_archive(app_dir, "v3"))
+
+    assert [record["tag"] for record in _records(app_dir)] == ["v1", "v3"]
+    assert f"Removed {REPO} v2 to keep 2 versions (KEEP_VERSIONS)." in info.notes
+    assert _runs(tmp_path, app_dir, "v1")
+
+
+def test_keeping_one_version_removes_the_old_one_after_the_switch(app_dir, tmp_path, monkeypatch) -> None:
+    _keep(monkeypatch, app_dir, 1)
+    _install_active(app_dir, "v1")
+
+    result = update(_archive(app_dir, "v2"))
+
+    assert result.switch is not None and result.switch.previous_tag == "v1"
+    assert [item.tag for item in result.removed] == ["v1"]
+    assert [record["tag"] for record in _records(app_dir)] == ["v2"]
+    assert _runs(tmp_path, app_dir, "v2")
+
+
+def test_no_limit_keeps_every_version(app_dir, monkeypatch) -> None:
+    _keep(monkeypatch, app_dir, None)
+    _install_active(app_dir, "v1")
+    for tag in ("v2", "v3", "v4", "v5"):
+        update(_archive(app_dir, tag))
+
+    assert len(_records(app_dir)) == 5
+
+
+def test_retention_ignores_kinds_that_cannot_switch(app_dir, monkeypatch) -> None:
+    install(_archive(app_dir, "v1"), no_links=True)
+    metadata_path = app_dir / "installs.yaml"
+    metadata = yaml.safe_load(metadata_path.read_text())
+    metadata["repos"][REPO]["installs"][0]["kind"] = "pipx"
+    metadata_path.write_text(yaml.safe_dump(metadata, sort_keys=False))
+    _keep(monkeypatch, app_dir, 1)
+
+    install(_archive(app_dir, "v2"), no_links=True)
+
+    assert [record["tag"] for record in _records(app_dir)] == ["v1", "v2"]
+
+
+@pytest.mark.parametrize("value", [0, "3"])
+def test_invalid_keep_versions_fails_before_anything_changes(app_dir, monkeypatch, value) -> None:
+    _keep(monkeypatch, app_dir, value)
+    archive = _archive(app_dir, "v1")
+
+    with pytest.raises(ValueError, match="KEEP_VERSIONS"):
+        install(archive, no_links=True)
+
+    assert archive.exists()
+    assert not (app_dir / "installs.yaml").exists()
+
+
+# --- promotion ------------------------------------------------------------------
+
+
+def test_uninstalling_the_active_version_promotes_the_newest_remaining(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v8")
+    update(_archive(app_dir, "v9"))
+    update(_archive(app_dir, "v10"))
+
+    result = uninstall("tool", tag="v10")
+
+    assert [item.tag for item in result.removed] == ["v10"]
+    assert result.promoted is not None
+    assert (result.promoted.tag, result.promoted.previous_tag) == ("v9", "v10")
+    assert _runs(tmp_path, app_dir, "v9")
+    assert not _destination(app_dir, "v10").exists()
+
+
+def test_uninstall_succeeds_without_an_active_version_when_promotion_fails(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")
+    install(_archive(app_dir, "v2", {"tool/other/run": b"#!/bin/sh\n"}))
+
+    result = uninstall("tool", tag="v1")
+
+    assert result.promoted is None
+    assert any("No version of github/acme/tool is active now" in note and "gtr switch" in note for note in result.notes)
+    assert not _link(tmp_path).is_symlink()
+    assert [record["tag"] for record in _records(app_dir)] == ["v2"]
+    assert _active_tags() == []
+
+
+def test_uninstalling_an_inactive_version_leaves_the_launchers_alone(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")
+    install(_archive(app_dir, "v2"))
+
+    result = uninstall("tool", tag="v2")
+
+    assert result.promoted is None
+    assert _runs(tmp_path, app_dir, "v1")
+
+
+def test_nothing_is_promoted_while_another_version_stays_active(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")
+    install(_archive(app_dir, "v2"), links=(("tool-new", "bin/tool"),))
+
+    result = uninstall("tool", tag="v1")
+
+    assert result.promoted is None
+    assert result.notes == ()
+    assert not _link(tmp_path).is_symlink()
+    assert _runs(tmp_path, app_dir, "v2", "tool-new")

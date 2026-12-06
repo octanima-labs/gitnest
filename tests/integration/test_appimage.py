@@ -42,6 +42,18 @@ class TestAppImageLifecycle:
         assert (report["result"], report["selected"], report["ext"]) == ("selected", APPIMAGE, ".appimage")
         info = gtr_yaml("install", "--update", "-D", f"{NVIM}/{NVIM_NEW}")
         assert info["update"]["install"]["kind"] == "appimage"
+        assert info["update"]["switch"]["previous_tag"] == NVIM_OLD
+        assert nvim_version() == f"NVIM {NVIM_NEW}"
+        assert (tag_dir(NVIM, NVIM_OLD) / APPIMAGE).is_file()
+
+    def test_switch_back_to_the_old_appimage(self) -> None:
+        gtr("switch", "neovim", NVIM_OLD)
+        assert (BIN_DIR / "nvim").resolve() == tag_dir(NVIM, NVIM_OLD) / APPIMAGE
+        assert nvim_version() == f"NVIM {NVIM_OLD}"
+
+    def test_uninstalling_the_active_version_promotes_the_other(self) -> None:
+        info = gtr_yaml("uninstall", "neovim", "--tag", NVIM_OLD)
+        assert info["promoted"]["tag"] == NVIM_NEW
         assert nvim_version() == f"NVIM {NVIM_NEW}"
         assert not tag_dir(NVIM, NVIM_OLD).exists()
 

@@ -78,7 +78,7 @@ PARTIAL_SUFFIX = ".part"
 """Suffix of a download in progress; the file is renamed to its final name once complete."""
 ARCHIVE_EXTENSIONS = {".zip", ".tar.gz", ".tgz"}
 COMPOUND_EXTENSIONS = COMPOUND_ASSET_EXTENSIONS
-RESERVED_CONFIG_KEYS = {"APP_DIR", "BIN_DIR", "assets", GITHUB, GITLAB, GITEA, DIRECT}
+RESERVED_CONFIG_KEYS = {"APP_DIR", "BIN_DIR", "KEEP_VERSIONS", "assets", GITHUB, GITLAB, GITEA, DIRECT}
 
 
 @dataclass(frozen=True)

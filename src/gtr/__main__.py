@@ -39,14 +39,18 @@ from .utils import (
     EnsurePathInfo,
     InstallInfo,
     ListItemInfo,
+    SwitchInfo,
     UninstallInfo,
     UpdateInfo,
+    ask_launchers,
     confirm_system_package,
     ensure_path,
     install,
     install_from_url,
+    installed_versions,
     list_apps,
     resolve_install_url,
+    switch,
     uninstall,
 )
 
@@ -266,17 +270,54 @@ def _print_update(info: UpdateInfo, *, yaml_output: bool) -> None:
         return
     log.log(
         ui.SUCCESS,
-        "Updated %s/%s/%s %s -> %s as %s into %s",
+        "Updated %s/%s/%s to %s as %s into %s",
         info.provider,
         info.owner,
         info.repo,
-        info.old_tag,
         info.new_tag,
         info.install.kind,
         info.install.destination,
     )
+    if info.switch is not None:
+        _log_switch_details(info.switch)
     _log_install_details(info.install)
-    _log_notes((*info.uninstall.notes, *info.notes))
+    for removed in info.removed:
+        log.info("Removed %s/%s/%s %s (id %s)", info.provider, info.owner, info.repo, removed.tag, removed.install_id)
+        _log_notes(removed.notes)
+    _log_notes(info.notes)
+
+
+def _log_switch_details(info: SwitchInfo) -> None:
+    """Report which version became active, its launchers and shortcuts, then the switch notes."""
+    name = f"{info.provider}/{info.owner}/{info.repo}"
+    if info.previous_tag is not None:
+        log.info("%s %s is now active (was %s)", name, info.tag, info.previous_tag)
+    else:
+        log.info("%s %s is now active", name, info.tag)
+    for link in info.link_paths:
+        log.info("Launcher %s", link)
+    for shortcut in info.shortcut_paths:
+        log.info("Shortcut %s", shortcut)
+    _log_notes(info.notes)
+
+
+def _print_switch(info: SwitchInfo, *, yaml_output: bool) -> None:
+    if yaml_output:
+        _print_yaml(info)
+        return
+    name = f"{info.provider}/{info.owner}/{info.repo}"
+    if info.previous_tag is None and any(note.endswith("is already active.") for note in info.notes):
+        log.info("%s %s is already active", name, info.tag)
+        return
+    if info.previous_tag is not None:
+        log.log(ui.SUCCESS, "%s %s is now active (was %s)", name, info.tag, info.previous_tag)
+    else:
+        log.log(ui.SUCCESS, "%s %s is now active", name, info.tag)
+    for link in info.link_paths:
+        log.info("Launcher %s", link)
+    for shortcut in info.shortcut_paths:
+        log.info("Shortcut %s", shortcut)
+    _log_notes(info.notes)
 
 
 def _print_version(*, yaml_output: bool) -> None:
@@ -292,22 +333,22 @@ def _print_uninstall(info: UninstallInfo, *, yaml_output: bool) -> None:
     if yaml_output:
         _print_yaml(info)
         return
-    if info.handoff is not None:
-        log.warning("gtr does not remove system packages. Run:\n  %s", info.handoff.command)
-        return
-    log.log(
-        ui.SUCCESS,
-        "Uninstalled %s/%s/%s %s (id %s)",
-        info.provider,
-        info.owner,
-        info.repo,
-        info.tag,
-        info.install_id,
-    )
-    for path in info.removed_paths:
-        log.debug("Removed %s", path)
-    if info.pipx_exit_code is not None:
-        log.debug("pipx uninstall exited with code %s", info.pipx_exit_code)
+    name = f"{info.provider}/{info.owner}/{info.repo}"
+    for removed in info.removed:
+        if removed.handoff is not None:
+            log.warning("gtr does not remove system packages. Run:\n  %s", removed.handoff.command)
+            continue
+        log.log(ui.SUCCESS, "Uninstalled %s %s (id %s)", name, removed.tag, removed.install_id)
+        for path in removed.removed_paths:
+            log.debug("Removed %s", path)
+        if removed.pipx_exit_code is not None:
+            log.debug("pipx uninstall exited with code %s", removed.pipx_exit_code)
+        _log_notes(removed.notes)
+    if info.promoted is not None:
+        log.log(ui.SUCCESS, "%s %s is now active", name, info.promoted.tag)
+        for link in info.promoted.link_paths:
+            log.info("Launcher %s", link)
+        _log_notes(info.promoted.notes)
     _log_notes(info.notes)
 
 
@@ -319,6 +360,8 @@ def _origin_label(origin: str) -> str:
 def _list_item_line(item: ListItemInfo) -> str:
     marker = "*" if item.installed else " "
     parts = [f"{marker} {escape(item.name)}", escape(item.kind)]
+    if item.active:
+        parts.append("[bold]active[/bold]")
     if item.install_id is not None:
         parts.append(f"id={escape(item.install_id)}")
     if item.missing:
@@ -695,21 +738,47 @@ def _untrusted_args(args: Namespace) -> tuple[str | None, str | None, str | None
     return _from_context(args.from_target)
 
 
+def _version_line(record: Any) -> str:
+    active = record.data.get("link_paths") or record.data.get("shortcut_paths")
+    return f"  {record.repo_key} {record.tag} (id {record.id}){'  active' if active else ''}"
+
+
 def _uninstall(args: Namespace) -> None:
-    if args.confirm:
-        info = uninstall(args.name, keep_source=args.keep_source, tag=args.tag, install_id=args.id, confirm=True)
-    else:
-        info = uninstall(
-            args.name,
-            keep_source=args.keep_source,
-            tag=args.tag,
-            install_id=args.id,
-        )
+    yes = args.yes
+    if not yes and sys.stdin.isatty():
+        versions = installed_versions(args.name, tag=args.tag, install_id=args.id)
+        if len(versions) > 1:
+            question = f"Uninstall these {len(versions)} versions?"
+            if not ui.confirm(question, [_version_line(record) for record in versions]):
+                raise ValueError("Uninstall cancelled; nothing was removed")
+            yes = True
+    info = uninstall(
+        args.name,
+        keep_source=args.keep_source,
+        tag=args.tag,
+        install_id=args.id,
+        confirm=args.confirm,
+        yes=yes,
+    )
     _print_uninstall(info, yaml_output=args.yaml)
 
 
+def _switch(args: Namespace) -> None:
+    info = switch(
+        args.name,
+        args.tag,
+        install_id=args.id,
+        links=_links(args),
+        choose_links=ask_launchers if sys.stdin.isatty() else None,
+    )
+    _print_switch(info, yaml_output=args.yaml)
+
+
 def _list_apps(args: Namespace) -> None:
-    _print_app_list(list_apps(installed=args.installed), yaml_output=args.yaml)
+    info = list_apps(installed=args.installed)
+    for note in info.notes:
+        log.warning("%s", note)
+    _print_app_list(info, yaml_output=args.yaml)
 
 
 def _ensure_path(args: Namespace) -> None:
@@ -781,6 +850,7 @@ def _parser() -> ArgumentParser:
             "  gtr install -D github/astral-sh/uv\n"
             "  gtr release latest github/astral-sh/uv\n"
             "  gtr list --installed\n"
+            "  gtr switch uv 0.5.0\n"
             "  gtr download --help\n\n"
             "Use gtr COMMAND --help for command details.\n"
             "For tag/release YAML output, place --yaml before the action:\n"
@@ -988,22 +1058,27 @@ def _parser() -> ArgumentParser:
             "/releases/download/TAG/FILE (exact file), and /archive/refs/tags/TAG.ext URLs.\n"
             "An already downloaded file of the expected size is reused; if the install\n"
             "fails, the downloaded file is kept and the error shows how to retry.\n"
-            "--update -D checks the target tag before downloading, reuses the previous\n"
-            "install's selection options and pattern unless new ones are given, and keeps the\n"
-            "installed asset kind (e.g. AppImage) over configured preferences unless --ext or\n"
-            "a selector sets the kind. Quote patterns so the shell passes them unchanged.\n\n"
+            "--update -D checks the target tag before downloading, reuses the active version's\n"
+            "selection options and pattern unless new ones are given, and keeps the installed\n"
+            "asset kind (e.g. AppImage) over configured preferences unless --ext or a selector\n"
+            "sets the kind. Quote patterns so the shell passes them unchanged.\n\n"
             "Without link flags, new installs ask (on interactive stdin only) which executables\n"
             "get launchers, then each launcher name; Enter accepts the proposed name (the\n"
             "repository name, or REPO-STEM for several). Taken or invalid names are asked\n"
             "again. Non-interactive installs skip links. Every launcher also gets a user-menu\n"
-            "shortcut of the same name; the result lists both.\n"
+            "shortcut of the same name; the result lists both. Installing another version of\n"
+            "an app with an active version (one with launchers) adds it inactive, without\n"
+            "launchers or questions; gtr switch NAME TAG activates it.\n"
             "Launchers go to the launcher directory (see gtr ensurepath --help). If a launcher\n"
             "name is taken, the install fails before creating any launcher: pick another\n"
             "name with --link NAME:PATH or use --no-links.\n"
-            "Updates reuse old links where possible, check their names, then uninstall the old\n"
-            "record before installing; a failed replacement has no automatic rollback. Updates\n"
-            "support archives, AppImage, standalone .exe, and pipx, not --venv wheels or system\n"
-            "installers.\n"
+            "Updates of archives, AppImages, and standalone .exe files install the new version\n"
+            "beside the old one and move the active version's launchers to it (gtr switch);\n"
+            "the old version stays installed, inactive, for rollback. If the switch fails, the\n"
+            "new version is removed and the old one stays active. KEEP_VERSIONS (default 3,\n"
+            "gtr config) then uninstalls the oldest inactive versions; the active one is never\n"
+            "removed. --no-links installs the new version inactive. pipx updates replace the\n"
+            "old version. --venv wheels and system installers cannot be updated.\n"
             "APP_DIR defaults to ~/.gtr and install records live in APP_DIR/installs.yaml.\n"
             "Apps installed by earlier gtr versions (~/Apps, APP_DIR/.gtr, APP_DIR/bin) must be\n"
             "uninstalled with that version and reinstalled."
@@ -1017,7 +1092,7 @@ def _parser() -> ArgumentParser:
         help="treat PATH as a release target or URL and download it into APP_DIR before installing",
     )
     _add_selection_args(install_parser, scope="; requires -D")
-    install_parser.add_argument("-k", "--keep-source", action="store_true", help="keep sources; with --update also keep the old destination")
+    install_parser.add_argument("-k", "--keep-source", action="store_true", help="keep sources; with --update also keep the directories of versions that retention removes")
     install_parser.add_argument("-u", "--untrusted", action="store_true", help="allow sources outside the downloaded layout; requires --from (not a sandbox)")
     install_parser.add_argument(
         "--from",
@@ -1032,9 +1107,13 @@ def _parser() -> ArgumentParser:
         help="where PATH came from (a URL or text such as sourceforge), recorded for display only; "
         "not with -D, which records the download URL",
     )
-    install_parser.add_argument("-t", "--tag", help="with --update: tag of the installed record to replace")
-    install_parser.add_argument("--id", help="with --update: install record ID to replace; see gtr list --installed")
-    install_parser.add_argument("--update", action="store_true", help="replace an installed record using PATH as the new source")
+    install_parser.add_argument(
+        "-t", "--tag", help="with --update: installed tag whose selection options and kind carry over (default: the active version)"
+    )
+    install_parser.add_argument("--id", help="with --update: install record ID whose settings carry over; see gtr list --installed")
+    install_parser.add_argument(
+        "--update", action="store_true", help="install PATH as the new version of an installed app and make it active"
+    )
     install_parser.add_argument(
         "--confirm",
         action="store_true",
@@ -1060,17 +1139,23 @@ def _parser() -> ArgumentParser:
     install_parser.set_defaults(func=_install)
 
     uninstall_parser = subparsers.add_parser(
-        "uninstall", help="Remove an installed app and its metadata",
-        description="Remove recorded launchers, metadata, and normally the whole repo/tag directory; "
+        "uninstall", help="Remove an installed app, or one of its versions",
+        description="Without --tag or --id, remove every installed version of the app; when that is more than one, "
+        "gtr lists them and asks on an interactive terminal (-y/--yes skips the question; without a terminal and "
+        "without -y nothing is removed and the command fails). --tag/--id remove one version; if it was the active "
+        "version (the one with launchers), its launchers move to the most recently installed remaining version, "
+        "which gtr reports as now active. "
+        "Each version's recorded launchers, metadata, and normally its whole repo/tag directory are removed; "
         "launchers that no longer point to the app (e.g. replaced by another tool) are kept with a note; "
-        "run pipx uninstall first when recorded (if it fails, nothing is removed). Windows system installers require manual system uninstall. "
+        "pipx uninstall runs first when recorded (if it fails, that version stays). Windows system installers "
+        "require manual system uninstall. "
         "For .deb/.rpm system packages, gtr prints 'sudo apt remove PKG && gtr uninstall --confirm "
         "PROVIDER/OWNER/REPO --id ID' "
         "(exit 0) and keeps the record; --confirm checks the package is gone, then removes the record. "
-        "With --yaml the handoff is a 'handoff' mapping with package_manager, package_name, command, and "
-        "confirm_command (the gtr uninstall --confirm part alone).",
-        epilog="Example: gtr uninstall github/OWNER/REPO --tag v1.0.0. "
-        "Ambiguity prompts on interactive stdin; otherwise select with --tag and/or --id.",
+        "With --yaml, each removed version is an item of 'removed'; a system package handoff is its 'handoff' "
+        "mapping with package_manager, package_name, command, and confirm_command (the gtr uninstall --confirm "
+        "part alone).",
+        epilog="Examples: gtr uninstall github/OWNER/REPO -y; gtr uninstall REPO --tag v1.0.0.",
     )
     uninstall_parser.add_argument(
         "--yaml",
@@ -1079,7 +1164,10 @@ def _parser() -> ArgumentParser:
         help="print structured YAML output",
     )
     uninstall_parser.add_argument("-k", "--keep-source", action="store_true", help="keep destination files; still remove launchers, metadata, and pipx apps")
-    uninstall_parser.add_argument("--tag", help="select an installed tag; must also match --id if supplied")
+    uninstall_parser.add_argument("--tag", help="remove only this installed tag; must also match --id if supplied")
+    uninstall_parser.add_argument(
+        "-y", "--yes", action="store_true", help="remove several versions without asking"
+    )
     uninstall_parser.add_argument("--id", help="select an install record ID; see gtr list --installed")
     uninstall_parser.add_argument(
         "--confirm",
@@ -1094,9 +1182,42 @@ def _parser() -> ArgumentParser:
     )
     uninstall_parser.set_defaults(func=_uninstall)
 
+    switch_parser = subparsers.add_parser(
+        "switch", help="Make another installed version of an app active",
+        description="Move the launchers and user-menu shortcuts of an app's active version to the installed version\n"
+        "TAG, keeping their names. Each launcher runs the same executable inside TAG: the same\n"
+        "relative path for archives, and TAG's own file for AppImages and standalone .exe files.\n"
+        "The previous version stays installed, inactive. Only archives, AppImages, and standalone\n"
+        ".exe files can switch. Nothing changes when an executable is missing in TAG or a launcher\n"
+        "name is held by a file that is not a launcher of this app.\n\n"
+        "-l NAME:PATH gives TAG exactly those launchers (PATH inside TAG); other launchers of the\n"
+        "previous version are removed. With no active version, gtr asks which executables get\n"
+        "launchers on an interactive terminal; otherwise pass -l.",
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog="Examples:\n"
+        "  gtr switch fd v9.0.0                          # roll back to v9.0.0\n"
+        "  gtr switch github/OWNER/REPO v2.0.0 -l tool:bin/tool\n\n"
+        "gtr list --installed marks the active version; it also warns about an interrupted\n"
+        "switch and names the gtr switch command that completes it.",
+    )
+    switch_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
+    switch_parser.add_argument("--id", help="install record ID, when several records have TAG; see gtr list --installed")
+    switch_parser.add_argument(
+        "-l", "--link", action="append", metavar="NAME:PATH",
+        help="give TAG exactly these launchers, PATH relative to TAG; repeatable",
+    )
+    switch_parser.add_argument(
+        "name",
+        metavar="NAME",
+        help="PROVIDER/OWNER/REPO, or any trailing part of whole segments that identifies one installed repository",
+    )
+    switch_parser.add_argument("tag", metavar="TAG", help="installed tag to make active")
+    switch_parser.set_defaults(func=_switch)
+
     list_parser = subparsers.add_parser(
         "list", help="Show downloaded and installed apps",
-        description="Show apps grouped by provider, owner, repository, and tag. Starred rows are installed records. "
+        description="Show apps grouped by provider, owner, repository, and tag. Starred rows are installed records; "
+        "'active' marks the version whose launchers are in use. "
         "Downloads are read from APP_DIR/PROVIDER/OWNER/REPO/TAG; other directories in APP_DIR are ignored. "
         "Missing APP_DIR or metadata is an empty result.",
         epilog="Examples: gtr list; gtr list --installed --yaml",

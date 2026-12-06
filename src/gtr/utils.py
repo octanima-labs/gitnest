@@ -8,6 +8,7 @@ import tarfile
 import zipfile
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from shutil import move, rmtree
 import subprocess
@@ -16,7 +17,7 @@ from typing import IO, Any
 
 from packaging.utils import InvalidWheelFilename, parse_wheel_filename
 
-from .config import CONF, app_dir as config_app_dir, bin_dir as config_bin_dir
+from .config import CONF, app_dir as config_app_dir, bin_dir as config_bin_dir, keep_versions as config_keep_versions
 from .metadata import (
     METADATA_FILENAME,
     InstallMetadata,
@@ -103,22 +104,28 @@ class InstallInfo:
 
 
 @dataclass(frozen=True)
-class UninstallInfo:
-    name: str
-    provider: str
-    owner: str
-    repo: str
+class RemovedVersionInfo:
+    """One installed version removed by :func:`uninstall`, by an update, or by version retention.
+
+    All fields except ``pipx_process_id`` and ``pipx_exit_code`` belong to the CLI ``--yaml``
+    contract (the "Removed version" mapping).
+    """
+
     tag: str
     install_id: str
     destination: Path
     keep_source: bool = False
     removed_paths: tuple[Path, ...] = ()
+    """Removed launchers, shortcuts, and directories."""
     kept_paths: tuple[Path, ...] = ()
+    """Paths left in place, each explained in ``notes``."""
     missing_paths: tuple[Path, ...] = ()
+    """Recorded paths that were already gone."""
     pipx_name: str | None = None
     pipx_process_id: int | None = None
     pipx_exit_code: int | None = None
     metadata_removed: bool = False
+    """``True`` when the record was deleted; ``False`` for a system package handoff."""
     notes: tuple[str, ...] = ()
     handoff: HandoffInfo | None = None
     """For a ``system_package`` record without ``confirm``: the package and the remove-and-confirm
@@ -126,15 +133,66 @@ class UninstallInfo:
 
 
 @dataclass(frozen=True)
-class UpdateInfo:
+class SwitchInfo:
+    """Result of :func:`switch`: the version that now owns the app's launchers.
+
+    Every field belongs to the CLI ``--yaml`` contract (the "Switch result" mapping).
+    """
+
     provider: str
     owner: str
     repo: str
-    old_tag: str
+    tag: str
+    """Tag of the now active version."""
+    install_id: str
+    previous_tag: str | None = None
+    """Tag of the version that was active before, or ``None`` when none was."""
+    previous_install_id: str | None = None
+    link_paths: tuple[Path, ...] = ()
+    """Launchers the active version owns."""
+    shortcut_paths: tuple[Path, ...] = ()
+    """User-menu shortcuts the active version owns."""
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class UninstallInfo:
+    """Result of :func:`uninstall`: the removed versions of one app and any promoted version.
+
+    Every field belongs to the CLI ``--yaml`` contract (the "Uninstall result" mapping).
+    """
+
+    name: str
+    """``name`` as given."""
+    provider: str
+    owner: str
+    repo: str
+    removed: tuple[RemovedVersionInfo, ...] = ()
+    """One entry per removed version, including system package handoffs that keep their record."""
+    promoted: SwitchInfo | None = None
+    """The version made active after the active one was removed, or ``None``."""
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class UpdateInfo:
+    """Result of :func:`update`.
+
+    Switchable kinds are installed beside the old version and ``switch`` moves the launchers to
+    them; other kinds replace the old version, which then appears in ``removed``. Every field
+    belongs to the CLI ``--yaml`` contract (the "Update result" mapping).
+    """
+
+    provider: str
+    owner: str
+    repo: str
     new_tag: str
-    old_install_id: str
-    uninstall: UninstallInfo
     install: InstallInfo
+    """The new version's install result; launchers it got through the switch are in ``switch``."""
+    switch: SwitchInfo | None = None
+    """The switch to the new version, or ``None`` when nothing switched."""
+    removed: tuple[RemovedVersionInfo, ...] = ()
+    """Versions the update removed: by retention, or the replaced version of a kind that keeps one."""
     notes: tuple[str, ...] = ()
 
 
@@ -155,6 +213,8 @@ class ListItemInfo:
     package_manager: str | None = None
     origin: str | None = None
     """Where an installed record's file came from; ``None`` for downloaded-only items."""
+    active: bool = False
+    """``True`` for an installed version that owns launchers or shortcuts; ``False`` for downloads."""
 
 
 @dataclass(frozen=True)
@@ -234,6 +294,8 @@ class AppListInfo:
     app_dir: Path
     installed_only: bool
     providers: tuple[ProviderListInfo, ...]
+    notes: tuple[str, ...] = ()
+    """Warnings such as launchers left behind by an interrupted switch; informational."""
 
 
 @dataclass(frozen=True)
@@ -439,9 +501,10 @@ def _record_successful_install(
     info: InstallInfo,
     selection: SelectionInputs | None = None,
     origin: str | None = None,
-) -> None:
+) -> str | None:
+    """Record a successful install and return its ID; failed process installs are not recorded."""
     if not _install_succeeded(info):
-        return
+        return None
     install_id, installed_at = new_install_id(context.tag, info.source_path.name)
     metadata_file = context.destination.parents[3] / METADATA_FILENAME
     record_install(
@@ -479,6 +542,7 @@ def _record_successful_install(
         ),
         path=metadata_file,
     )
+    return install_id
 
 
 def _metadata_file() -> Path:
@@ -526,6 +590,45 @@ def _check_update_kind(kind: str) -> None:
             "gtr install --venv PATH, then remove the old record with gtr uninstall --tag OLD_TAG."
         )
     raise ValueError(f"Unsupported installed record for update: {kind}")
+
+
+SWITCHABLE_KINDS = frozenset({INSTALL_ARCHIVE, INSTALL_APPIMAGE, INSTALL_WINDOWS_EXECUTABLE})
+"""Kinds whose launchers gtr creates, so several versions can stay installed and switch."""
+
+LaunchersChooser = Callable[[Path, Sequence[Path], str], Sequence[tuple[str, Path]]]
+"""Picks launcher names for a version without launchers: ``(destination, executables, repo)``
+to ``(name, executable)`` pairs. :func:`ask_launchers` asks on the terminal."""
+
+
+def _is_switchable(record: InstallRecord) -> bool:
+    return record.data.get("kind") in SWITCHABLE_KINDS
+
+
+def _is_active(record: InstallRecord) -> bool:
+    """Return whether the version owns launchers or shortcuts; only then is it in use."""
+    return bool(_record_paths(record, "link_paths") or _record_paths(record, "shortcut_paths"))
+
+
+def _repo_records(data: dict[str, Any], repo_key: str) -> list[InstallRecord]:
+    return [record for record in installed_records(data) if record.repo_key == repo_key]
+
+
+def _install_time(record: InstallRecord) -> datetime:
+    try:
+        moment = datetime.fromisoformat(str(record.data.get("installed_at")))
+    except ValueError:
+        return datetime.min.replace(tzinfo=UTC)
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
+
+def _install_order(records: Sequence[InstallRecord]) -> list[InstallRecord]:
+    """Return ``records`` oldest first by install time; ties keep their order in the metadata file."""
+    indexed = sorted(enumerate(records), key=lambda item: (_install_time(item[1]), item[0]))
+    return [record for _index, record in indexed]
+
+
+def _version_label(record: InstallRecord) -> str:
+    return f"{record.repo_key} {record.tag}"
 
 
 def _check_platform(name: str, *, ignore_platform: bool) -> None:
@@ -617,20 +720,28 @@ def _selection_error(records: Sequence[InstallRecord]) -> ValueError:
     return ValueError(f"Multiple install records match. Select with --tag or --id:\n{choices}")
 
 
-def _select_uninstall_record(records: Sequence[InstallRecord]) -> InstallRecord:
-    if len(records) == 1:
-        return records[0]
-    if not sys.stdin.isatty():
-        raise _selection_error(records)
+def _carry_over_record(
+    data: dict[str, Any],
+    repo_key: str,
+    *,
+    tag: str | None,
+    install_id: str | None,
+) -> InstallRecord:
+    """Return the version whose settings an update keeps: ``tag``/``install_id``, else active, else newest."""
+    matches = _install_order(_matching_update_records(data, repo_key, tag=tag, install_id=install_id))
+    if tag is not None or install_id is not None:
+        if len(matches) > 1:
+            raise _selection_error(matches)
+        return matches[0]
+    active = [record for record in matches if _is_active(record)]
+    return (active or matches)[-1]
 
-    selection = ui.choose("Select install record to uninstall:", [_record_choice(record) for record in records])
-    try:
-        selected = int(selection)
-    except ValueError as exc:
-        raise ValueError(f"Invalid install record selection: {selection}") from exc
-    if selected < 1 or selected > len(records):
-        raise ValueError(f"Install record selection out of range: {selected}")
-    return records[selected - 1]
+
+def _already_installed_error(record: InstallRecord) -> ValueError:
+    message = f"Target tag is already installed: {record.tag}"
+    if _is_switchable(record) and not _is_active(record):
+        message += f". It is not active; run gtr switch {record.repo_key} {record.tag} to use it."
+    return ValueError(message)
 
 
 def _remove_file_or_link(path: Path) -> tuple[Path | None, Path | None]:
@@ -859,8 +970,34 @@ def _scan_installs(groups: _ListGroups, data: dict[str, Any]) -> None:
                 package_version=_record_text(record, "package_version"),
                 package_manager=_record_text(record, "package_manager"),
                 origin=_record_text(record, "origin"),
+                active=_is_active(record),
             ),
         )
+
+
+def _interrupted_switch_notes(data: dict[str, Any]) -> tuple[str, ...]:
+    """Warn about launchers that run another installed version than the one whose record lists them.
+
+    That is what a switch interrupted before saving its records leaves; rerunning it completes it.
+    """
+    notes: list[str] = []
+    records = installed_records(data)
+    for repo_key in dict.fromkeys(record.repo_key for record in records):
+        versions = [record for record in records if record.repo_key == repo_key]
+        targets: dict[str, InstallRecord] = {}
+        for record in versions:
+            for path in (*_record_paths(record, "link_paths"), *_record_paths(record, "shortcut_paths")):
+                if not _path_taken(path) or _launcher_owned(path, record.destination):
+                    continue
+                owner = next((other for other in versions if _launcher_owned(path, other.destination)), None)
+                if owner is not None:
+                    targets.setdefault(owner.id, owner)
+        for owner in targets.values():
+            notes.append(
+                f"Launchers of {repo_key} run {owner.tag} but are recorded for another version, as an "
+                f"interrupted switch leaves them. Run gtr switch {repo_key} {owner.tag} to complete it."
+            )
+    return tuple(notes)
 
 
 def _list_info_from_groups(app_dir: Path, installed_only: bool, groups: _ListGroups) -> AppListInfo:
@@ -891,6 +1028,10 @@ def list_apps(*, installed: bool = False) -> AppListInfo:
     providers; other directories (``bin``, dot entries, unrelated software) are
     ignored. With ``installed=True`` only install records are listed, including
     records whose destination is missing.
+
+    Installed items report ``active`` for versions that own launchers. ``notes`` warns when
+    launchers run another installed version than the one whose record lists them (an
+    interrupted switch) and names the :func:`switch` call that completes it.
     """
     app_dir = _app_dir()
     groups: _ListGroups = {}
@@ -898,7 +1039,8 @@ def list_apps(*, installed: bool = False) -> AppListInfo:
         _scan_downloads(groups, app_dir)
     data = load_metadata(_metadata_file())
     _scan_installs(groups, data)
-    return _list_info_from_groups(app_dir, installed, groups)
+    info = _list_info_from_groups(app_dir, installed, groups)
+    return replace(info, notes=_interrupted_switch_notes(data))
 
 
 def _registry_string(key: Any, name: str, registry: Any) -> str | None:
@@ -1205,15 +1347,19 @@ def _launcher_names(base_name: str, selected: Sequence[Path]) -> tuple[str, ...]
     return tuple(names)
 
 
+def _command_text(target: Path, *, windows: bool) -> str:
+    if windows:
+        return f'@echo off\r\n"{target}" %*\r\n'
+    return f'#!/bin/sh\nexec "{target}" "$@"\n'
+
+
 def _write_command(path: Path, target: Path, *, windows: bool) -> None:
     if path.exists():
         raise _launcher_conflict(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if windows:
-        path.write_text(f'@echo off\r\n"{target}" %*\r\n')
-        return
-    path.write_text(f'#!/bin/sh\nexec "{target}" "$@"\n')
-    path.chmod(path.stat().st_mode | 0o111)
+    path.write_text(_command_text(target, windows=windows))
+    if not windows:
+        path.chmod(path.stat().st_mode | 0o111)
 
 
 def _launcher_path(name: str) -> Path:
@@ -1256,26 +1402,69 @@ def _desktop_exec_value(path: Path | str) -> str:
     return f'"{text}"'
 
 
+def _shortcut_text(name: str, target: Path) -> tuple[str, bool]:
+    """Return the user-menu shortcut content for this platform and whether it must be executable."""
+    if sys.platform == "win32":
+        return _command_text(target, windows=True), False
+    if sys.platform == "darwin":
+        return _command_text(target, windows=False), True
+    return (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={name}\n"
+        f"Exec={_desktop_exec_value(target)}\n"
+        "Terminal=false\n"
+        "Categories=Utility;\n"
+    ), False
+
+
 def _create_shortcut(name: str, target: Path) -> Path:
     shortcut = _shortcut_path(name)
     if shortcut.exists() or shortcut.is_symlink():
         raise _launcher_conflict(shortcut)
     shortcut.parent.mkdir(parents=True, exist_ok=True)
-
-    if sys.platform == "win32":
-        _write_command(shortcut, target, windows=True)
-    elif sys.platform == "darwin":
-        _write_command(shortcut, target, windows=False)
-    else:
-        shortcut.write_text(
-            "[Desktop Entry]\n"
-            "Type=Application\n"
-            f"Name={name}\n"
-            f"Exec={_desktop_exec_value(target)}\n"
-            "Terminal=false\n"
-            "Categories=Utility;\n"
-        )
+    text, executable = _shortcut_text(name, target)
+    shortcut.write_text(text)
+    if executable:
+        shortcut.chmod(shortcut.stat().st_mode | 0o111)
     return shortcut
+
+
+def _switch_temporary(path: Path) -> Path:
+    temporary = path.with_name(f".{path.name}.gtr-switch")
+    if temporary.is_symlink() or temporary.exists():
+        temporary.unlink()
+    return temporary
+
+
+def _replace_text(path: Path, text: str, *, executable: bool) -> None:
+    """Write ``path`` through a temporary sibling and ``os.replace``, so readers never see half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = _switch_temporary(path)
+    temporary.write_text(text)
+    if executable:
+        temporary.chmod(temporary.stat().st_mode | 0o111)
+    os.replace(temporary, path)
+
+
+def _replace_symlink(path: Path, target: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = _switch_temporary(path)
+    temporary.symlink_to(target)
+    os.replace(temporary, path)
+
+
+def _point_launcher(name: str, target: Path) -> tuple[Path, Path]:
+    """Create or atomically retarget the launcher and shortcut ``name`` to run ``target``."""
+    link = _launcher_path(name)
+    if sys.platform == "win32":
+        _replace_text(link, _command_text(target, windows=True), executable=False)
+    else:
+        _replace_symlink(link, target)
+    shortcut = _shortcut_path(name)
+    text, executable = _shortcut_text(name, target)
+    _replace_text(shortcut, text, executable=executable)
+    return link, shortcut
 
 
 def _path_taken(path: Path) -> bool:
@@ -1574,10 +1763,9 @@ def _local_package_error(
 def _system_package_uninstall_check(
     record: InstallRecord,
     *,
-    name: str,
     keep_source: bool,
     confirm: bool,
-) -> UninstallInfo | None:
+) -> RemovedVersionInfo | None:
     """Return the uninstall handoff, or ``None`` when a confirmed removal may proceed."""
     manager = str(record.data.get("package_manager") or "")
     package = str(record.data.get("package_name") or "")
@@ -1591,11 +1779,7 @@ def _system_package_uninstall_check(
             confirm_command=syspkg.confirm_uninstall_command(record.repo_key, record.id),
             package_name=package,
         )
-        return UninstallInfo(
-            name=name,
-            provider=record.provider,
-            owner=record.owner,
-            repo=record.repo,
+        return RemovedVersionInfo(
             tag=record.tag,
             install_id=record.id,
             destination=record.destination,
@@ -1613,57 +1797,36 @@ def _system_package_uninstall_check(
     return None
 
 
-def uninstall(
-    name: str,
+def _check_shared_destination(data: dict[str, Any], record: InstallRecord, *, keep_source: bool) -> None:
+    """Raise before anything changes when removing ``record`` would delete a directory another record uses."""
+    if not _should_remove_destination(record, keep_source=keep_source):
+        return
+    other_records = [
+        item
+        for item in installed_records(data)
+        if item.repo_key == record.repo_key and item.id != record.id and item.destination == record.destination
+    ]
+    if other_records:
+        choices = ", ".join(item.id for item in other_records)
+        raise ValueError(f"Cannot remove shared tag directory; other install records use it: {choices}")
+
+
+def _uninstall_version(
+    data: dict[str, Any],
+    record: InstallRecord,
     *,
-    keep_source: bool = False,
-    tag: str | None = None,
-    install_id: str | None = None,
+    keep_source: bool,
     confirm: bool = False,
-) -> UninstallInfo:
-    """Remove an installed record and its recorded artifacts.
-
-    ``name`` is a ``provider/owner/repo`` key, or an ``owner/repo`` or repository
-    name that identifies a single installed repository; ambiguous names raise with
-    the matching keys. ``tag`` and ``install_id`` select the record within it.
-
-    Recorded launchers and shortcuts are removed only while they still point into
-    the install's directory; others (for example replaced by another tool in the
-    shared launcher directory) go to ``kept_paths`` with a note.
-
-    Records with a ``pipx_name`` run ``pipx uninstall`` before anything else; if it
-    fails (other than for an app pipx no longer has), ``RuntimeError`` is raised and
-    nothing is removed.
-
-    For ``system_package`` records, gtr never removes the package: without
-    ``confirm`` it returns a :class:`HandoffInfo` in ``handoff`` (package manager,
-    package name, remove-and-confirm ``command``, and ``confirm_command`` alone)
-    and keeps the record; with ``confirm`` it requires the package to be gone,
-    then removes the record and (unless ``keep_source``) its directory.
-    """
-    data = load_metadata(_metadata_file())
-    matches = _matching_uninstall_records(data, name, tag=tag, install_id=install_id)
-    record = _select_uninstall_record(matches)
+) -> RemovedVersionInfo:
+    """Remove one installed version and its recorded artifacts, then save ``data`` without its record."""
     if record.data.get("kind") == INSTALL_SYSTEM_PACKAGE:
-        handoff = _system_package_uninstall_check(record, name=name, keep_source=keep_source, confirm=confirm)
+        handoff = _system_package_uninstall_check(record, keep_source=keep_source, confirm=confirm)
         if handoff is not None:
             return handoff
     elif confirm:
         raise ValueError("--confirm only applies to system package records; run gtr uninstall without it")
+    _check_shared_destination(data, record, keep_source=keep_source)
     remove_destination = _should_remove_destination(record, keep_source=keep_source)
-    if remove_destination:
-        other_records = [
-            item
-            for item in installed_records(data)
-            if item.repo_key == record.repo_key
-            and item.id != record.id
-            and item.destination == record.destination
-        ]
-        if other_records:
-            choices = ", ".join(item.id for item in other_records)
-            raise ValueError(
-                "Cannot remove shared tag directory; other install records use it: " f"{choices}"
-            )
 
     notes: list[str] = []
     removed_paths: list[Path] = []
@@ -1718,11 +1881,7 @@ def uninstall(
         missing_note = ", ".join(str(path) for path in missing_paths)
         notes.append(f"Already missing paths were ignored: {missing_note}")
 
-    return UninstallInfo(
-        name=name,
-        provider=record.provider,
-        owner=record.owner,
-        repo=record.repo,
+    return RemovedVersionInfo(
         tag=record.tag,
         install_id=record.id,
         destination=record.destination,
@@ -1736,6 +1895,378 @@ def uninstall(
         metadata_removed=True,
         notes=tuple(notes),
     )
+
+
+@dataclass(frozen=True)
+class _LauncherMove:
+    name: str
+    executable: Path
+
+
+def _launcher_name(path: Path) -> str:
+    return path.stem if path.suffix.lower() == ".cmd" else path.name
+
+
+def _owned_by_app(path: Path, records: Sequence[InstallRecord]) -> bool:
+    """Return whether the launcher or shortcut ``path`` runs a file of any installed version in ``records``."""
+    return any(_launcher_owned(path, record.destination) for record in records)
+
+
+def _relative_to_destination(path: Path, destination: Path) -> PurePosixPath | None:
+    for root in (destination, destination.resolve(strict=False)):
+        for candidate in (path, path.resolve(strict=False)):
+            if candidate.is_relative_to(root):
+                return PurePosixPath(*candidate.relative_to(root).parts)
+    return None
+
+
+def _installed_file(record: InstallRecord) -> Path:
+    """Return the AppImage or standalone executable file that ``record`` installed."""
+    for path in (*_record_paths(record, "executable_paths"), *_record_paths(record, "extracted_paths")):
+        if path.is_file() and _relative_to_destination(path, record.destination) is not None:
+            return path
+    raise ValueError(f"{_version_label(record)} has no installed file in {record.destination}")
+
+
+def _map_launchers(sources: Sequence[InstallRecord], target: InstallRecord) -> tuple[_LauncherMove, ...]:
+    """Map every launcher of ``sources`` to the same executable inside ``target``.
+
+    Archives keep the relative path; AppImages and standalone executables use the target's own file,
+    whatever its (often versioned) name.
+    """
+    moves: list[_LauncherMove] = []
+    seen: set[str] = set()
+    single_file = target.data.get("kind") in {INSTALL_APPIMAGE, INSTALL_WINDOWS_EXECUTABLE}
+    for source in sources:
+        links = _record_paths(source, "link_paths")
+        executables = _record_paths(source, "executable_paths")
+        for index, link in enumerate(links):
+            name = _launcher_name(link)
+            if name in seen:
+                continue
+            seen.add(name)
+            if single_file:
+                moves.append(_LauncherMove(name, _installed_file(target)))
+                continue
+            relative = _relative_to_destination(executables[index], source.destination) if len(executables) == len(links) else None
+            if relative is None:
+                raise ValueError(
+                    f"Cannot tell which executable launcher {name} runs in {_version_label(source)}; "
+                    f"pass -l {name}:PATH with PATH inside {target.destination}."
+                )
+            executable = target.destination.joinpath(*relative.parts)
+            if not executable.is_file():
+                raise ValueError(
+                    f"{_version_label(target)} has no {relative.as_posix()}, which launcher {name} runs; "
+                    f"nothing was switched. Pass -l {name}:PATH to choose another executable."
+                )
+            moves.append(_LauncherMove(name, executable))
+    return tuple(moves)
+
+
+def _switch_candidates(target: InstallRecord) -> tuple[Path, ...]:
+    if target.data.get("kind") in {INSTALL_APPIMAGE, INSTALL_WINDOWS_EXECUTABLE}:
+        return (_installed_file(target),)
+    return _detect_executables(_record_paths(target, "extracted_paths"))
+
+
+def _switch_to(
+    data: dict[str, Any],
+    target: InstallRecord,
+    *,
+    links: Sequence[tuple[str, str]] | None = None,
+    choose_links: LaunchersChooser | None = None,
+) -> SwitchInfo:
+    """Make ``target`` the only active version of its app; see :func:`switch`.
+
+    Launchers are retargeted first and the records saved last, so an interrupted switch leaves
+    launchers that point into ``target`` while records still list them elsewhere; switching again
+    completes it, since launchers owned by any version of the app may move.
+    """
+    records = _repo_records(data, target.repo_key)
+    label = _version_label(target)
+    if not _is_switchable(target):
+        raise ValueError(
+            f"{label} is a {target.data.get('kind')} install, which cannot switch versions; only archives, "
+            "AppImages, and standalone Windows executables can."
+        )
+    others = [record for record in _install_order(records) if _is_active(record) and record.id != target.id]
+    for record in others:
+        if not _is_switchable(record):
+            raise ValueError(f"{_version_label(record)} is a {record.data.get('kind')} install, which cannot switch versions.")
+    if not others and links is None and _is_active(target):
+        return SwitchInfo(
+            provider=target.provider,
+            owner=target.owner,
+            repo=target.repo,
+            tag=target.tag,
+            install_id=target.id,
+            link_paths=_record_paths(target, "link_paths"),
+            shortcut_paths=_record_paths(target, "shortcut_paths"),
+            notes=(f"{label} is already active.",),
+        )
+
+    if links is not None:
+        moves = tuple(_LauncherMove(name, path) for name, path in _resolve_links(target.destination, links))
+    elif others:
+        moves = _map_launchers([target, *others] if _is_active(target) else others, target)
+    elif choose_links is not None:
+        moves = tuple(
+            _LauncherMove(name, path)
+            for name, path in choose_links(target.destination, _switch_candidates(target), target.repo)
+        )
+    else:
+        raise ValueError(
+            f"No version of {target.repo_key} is active, so there are no launcher names to keep. "
+            f"Pass -l NAME:PATH (PATH inside {target.destination}) to name the launchers."
+        )
+    if not moves:
+        raise ValueError(f"No launchers were chosen; {label} stays inactive.")
+    names = [planned.name for planned in moves]
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    if repeated:
+        raise ValueError(f"Launcher names must differ: {', '.join(repeated)}")
+    for planned in moves:
+        if not planned.executable.is_file():
+            raise ValueError(f"Executable does not exist: {planned.executable}")
+        for path in _launcher_targets((planned.name,)):
+            if _path_taken(path) and not _owned_by_app(path, records):
+                raise FileExistsError(
+                    f"{path} is not a launcher of {target.repo_key}, so another tool may own it; nothing was "
+                    "switched. Remove it, or pass -l NAME:PATH to use another launcher name."
+                )
+
+    previous_paths = [
+        path
+        for record in (*others, target)
+        for path in (*_record_paths(record, "link_paths"), *_record_paths(record, "shortcut_paths"))
+    ]
+    new_paths = set(_launcher_targets(names))
+    link_paths: list[Path] = []
+    shortcut_paths: list[Path] = []
+    for planned in moves:
+        _make_executable(planned.executable)
+        link, shortcut = _point_launcher(planned.name, planned.executable)
+        link_paths.append(link)
+        shortcut_paths.append(shortcut)
+        log.debug("Launcher %s and shortcut %s now run %s", link, shortcut, planned.executable)
+    notes: list[str] = []
+    for path in previous_paths:
+        if path in new_paths or not _path_taken(path):
+            continue
+        if _owned_by_app(path, records):
+            _remove_paths((path,))
+        else:
+            notes.append(f"Kept {path}: it no longer points to this app, so another tool may own it.")
+
+    for record in (*others, target):
+        record.data["link_paths"] = []
+        record.data["shortcut_paths"] = []
+        if record.data.get("kind") == INSTALL_ARCHIVE:
+            record.data["executable_paths"] = []
+    target.data["link_paths"] = [str(path) for path in link_paths]
+    target.data["shortcut_paths"] = [str(path) for path in shortcut_paths]
+    target.data["executable_paths"] = [str(planned.executable) for planned in moves]
+    save_metadata(data, _metadata_file())
+
+    previous = others[-1] if others else None
+    return SwitchInfo(
+        provider=target.provider,
+        owner=target.owner,
+        repo=target.repo,
+        tag=target.tag,
+        install_id=target.id,
+        previous_tag=previous.tag if previous is not None else None,
+        previous_install_id=previous.id if previous is not None else None,
+        link_paths=tuple(link_paths),
+        shortcut_paths=tuple(shortcut_paths),
+        notes=tuple(notes),
+    )
+
+
+def ask_launchers(destination: Path, candidates: Sequence[Path], repo: str) -> tuple[tuple[str, Path], ...]:
+    """Ask on an interactive terminal which ``candidates`` get launchers, and their names, as installs do.
+
+    Returns no launchers when stdin is not a terminal. Suits ``choose_links`` of :func:`switch`.
+    """
+    return _select_links(destination, candidates, repo=repo, links=None, no_links=False)
+
+
+def switch(
+    name: str,
+    tag: str,
+    *,
+    install_id: str | None = None,
+    links: Sequence[tuple[str, str]] | None = None,
+    choose_links: LaunchersChooser | None = None,
+) -> SwitchInfo:
+    """Make the installed version ``tag`` of app ``name`` the only active version.
+
+    ``name`` follows the :func:`uninstall` naming rules; ``install_id`` selects among versions with
+    the same tag. The launchers and shortcuts of the active versions move to the target with the same
+    names, running the same executable inside it: the same relative path for archives, and the
+    target's own file for AppImages and standalone Windows executables. The previous versions stay
+    installed, inactive. Only archives, AppImages, and standalone Windows executables can switch.
+
+    ``links`` (``(name, path)`` pairs, path inside the target) gives the target exactly those
+    launchers; owned launchers of previous versions with other names are removed. When no version is
+    active and ``links`` is not given, ``choose_links`` picks the launchers (for example
+    :func:`ask_launchers`); without it the call raises suggesting ``-l NAME:PATH``.
+
+    Every check runs before anything changes: a missing executable, a launcher name held by a file
+    that is not a launcher of this app, or a kind that cannot switch raises and leaves launchers and
+    records as they were. Switching to the only active version changes nothing.
+    """
+    data = load_metadata(_metadata_file())
+    matches = _matching_uninstall_records(data, name, tag=tag, install_id=install_id)
+    if len(matches) > 1:
+        raise _selection_error(matches)
+    return _switch_to(data, matches[0], links=links, choose_links=choose_links)
+
+
+def _apply_retention(
+    repo_key: str, *, keep: int | None, keep_source: bool
+) -> tuple[tuple[RemovedVersionInfo, ...], tuple[str, ...]]:
+    """Uninstall the oldest inactive switchable versions of ``repo_key`` beyond ``keep``.
+
+    Active versions and kinds that cannot switch are never removed. A failed removal becomes a note
+    and keeps that version installed.
+    """
+    if keep is None:
+        return (), ()
+    data = load_metadata(_metadata_file())
+    versions = [record for record in _install_order(_repo_records(data, repo_key)) if _is_switchable(record)]
+    excess = len(versions) - keep
+    removed: list[RemovedVersionInfo] = []
+    notes: list[str] = []
+    for record in versions:
+        if excess <= 0:
+            break
+        if _is_active(record):
+            continue
+        excess -= 1
+        try:
+            removed.append(_uninstall_version(data, record, keep_source=keep_source))
+        except (OSError, RuntimeError, ValueError) as exc:  # retention never fails the install or update
+            notes.append(f"Could not remove {_version_label(record)} to keep {keep} versions (KEEP_VERSIONS): {exc}")
+            data = load_metadata(_metadata_file())
+    return tuple(removed), tuple(notes)
+
+
+def _retention_notes(repo_key: str, keep: int | None, removed: Sequence[RemovedVersionInfo]) -> tuple[str, ...]:
+    return tuple(f"Removed {repo_key} {item.tag} to keep {keep} versions (KEEP_VERSIONS)." for item in removed)
+
+
+def installed_versions(
+    name: str,
+    *,
+    tag: str | None = None,
+    install_id: str | None = None,
+) -> list[InstallRecord]:
+    """Return the installed versions :func:`uninstall` would target, oldest first.
+
+    Lets callers show them and ask before passing ``yes=True``.
+    """
+    data = load_metadata(_metadata_file())
+    return _install_order(_matching_uninstall_records(data, name, tag=tag, install_id=install_id))
+
+
+def uninstall(
+    name: str,
+    *,
+    keep_source: bool = False,
+    tag: str | None = None,
+    install_id: str | None = None,
+    confirm: bool = False,
+    yes: bool = False,
+) -> UninstallInfo:
+    """Uninstall an app, or one of its installed versions, with their recorded artifacts.
+
+    ``name`` is a ``provider/owner/repo`` key, or any trailing part of whole segments that identifies
+    a single installed repository; ambiguous names raise with the matching keys. Without ``tag`` and
+    ``install_id`` every installed version is removed; removing more than one needs ``yes=True``
+    (see :func:`installed_versions` to list them first), otherwise ``ValueError`` is raised before
+    anything changes. ``tag`` and ``install_id`` select one version and must both match.
+
+    Removing the active version (one that owns launchers) while other versions that can switch remain,
+    none of them active, first moves the launchers to the most recently installed of them and reports
+    it in ``promoted``;
+    when that is not possible the version is removed anyway, no version stays active, and ``notes``
+    says why. Versions are removed one at a time, inactive ones first; a failure stops there and its
+    exception notes name the versions already removed.
+
+    Recorded launchers and shortcuts are removed only while they still point into the version's
+    directory; others (for example replaced by another tool in the shared launcher directory) go to
+    ``kept_paths`` with a note.
+
+    Records with a ``pipx_name`` run ``pipx uninstall`` before anything else; if it fails (other than
+    for an app pipx no longer has), ``RuntimeError`` is raised and that version stays.
+
+    For ``system_package`` records, gtr never removes the package: without ``confirm`` the version's
+    entry carries a :class:`HandoffInfo` in ``handoff`` (package manager, package name,
+    remove-and-confirm ``command``, and ``confirm_command`` alone) and keeps the record; with
+    ``confirm`` it requires the package to be gone, then removes the record and (unless
+    ``keep_source``) its directory.
+    """
+    data = load_metadata(_metadata_file())
+    records = _install_order(_matching_uninstall_records(data, name, tag=tag, install_id=install_id))
+    first = records[0]
+    if len(records) > 1 and not yes:
+        tags = ", ".join(record.tag for record in records)
+        raise ValueError(
+            f"{len(records)} installed versions of {first.repo_key} match ({tags}). Pass -y/--yes to uninstall "
+            "them all, or select one with --tag or --id."
+        )
+
+    notes: list[str] = []
+    promoted: SwitchInfo | None = None
+    if len(records) == 1 and _is_active(first) and _is_switchable(first):
+        others = [record for record in _install_order(_repo_records(data, first.repo_key)) if record.id != first.id]
+        remaining = [record for record in others if _is_switchable(record)]
+        # Another active version keeps the app usable; its launchers stay as they are.
+        if remaining and not any(_is_active(record) for record in others):
+            _check_shared_destination(data, first, keep_source=keep_source)
+            newest = remaining[-1]
+            try:
+                promoted = _switch_to(data, newest)
+            except (ValueError, FileExistsError) as exc:
+                notes.append(
+                    f"No version of {first.repo_key} is active now: {exc} Choose one with "
+                    f"gtr switch {first.repo_key} TAG."
+                )
+                data = load_metadata(_metadata_file())
+                first = next(record for record in _repo_records(data, first.repo_key) if record.id == first.id)
+            records = [first]
+
+    ordered = [record for record in records if not _is_active(record)] + [record for record in records if _is_active(record)]
+    removed: list[RemovedVersionInfo] = []
+    for record in ordered:
+        try:
+            removed.append(_uninstall_version(data, record, keep_source=keep_source, confirm=confirm))
+        except Exception as exc:
+            if removed:
+                exc.add_note(f"Already uninstalled: {', '.join(item.tag for item in removed)}")
+            raise
+
+    return UninstallInfo(
+        name=name,
+        provider=first.provider,
+        owner=first.owner,
+        repo=first.repo,
+        removed=tuple(removed),
+        promoted=promoted,
+        notes=tuple(notes),
+    )
+
+
+def _rollback_version(install_id: str, repo_key: str, info: InstallInfo) -> None:
+    """Remove a version installed by an update whose switch failed: its record and extracted files."""
+    log.debug("Removing %s %s after a failed switch", repo_key, info.destination)
+    data = load_metadata(_metadata_file())
+    delete_install_record(data, repo_key, install_id)
+    save_metadata(data, _metadata_file())
+    if info.kind == INSTALL_ARCHIVE:
+        _rollback_extracted(info.destination, info.extracted_paths, destination_existed=True)
 
 
 def update(
@@ -1757,26 +2288,33 @@ def update(
     origin: str | None = None,
     ignore_platform: bool = False,
 ) -> UpdateInfo:
-    """Replace an installed record of the same repository with ``source``.
+    """Install ``source`` as the new version of an installed app.
 
     Trusted sources take their context from ``APP_DIR/PROVIDER/OWNER/REPO/TAG/FILENAME``;
-    untrusted sources need ``provider``, ``owner``, ``repo``, and ``new_tag``. ``tag``
-    and ``install_id`` select the old record. ``selection`` is stored on the new
-    install record (see :func:`install_from_url`). ``origin`` is the new file's origin
-    (see :func:`install`); the old record's origin is never carried over.
+    untrusted sources need ``provider``, ``owner``, ``repo``, and ``new_tag``. ``tag`` and
+    ``install_id`` select the installed version whose settings carry over (kind, pipx suffix);
+    by default the active version, else the most recently installed one. ``selection`` is stored on
+    the new install record (see :func:`install_from_url`). ``origin`` is the new file's origin (see
+    :func:`install`); the old record's origin is never carried over.
 
-    pipx records stay pipx installs and keep the old record's ``pipx_suffix`` unless
-    ``pipx_suffix`` is given.
+    Archives, AppImages, and standalone Windows executables are installed beside the installed
+    versions, then the launchers of the active version move to the new one (see :func:`switch`;
+    ``links`` gives the new version exactly those launchers), and version retention
+    (``KEEP_VERSIONS``) removes the oldest inactive versions. The old version stays untouched until
+    the new one is installed and active: when the switch fails, the new version is removed again and
+    the error is raised. With ``no_links`` the new version is installed inactive. With no active
+    version, the new one gets launchers as a new install would.
 
-    A source built for another platform raises before the old install is removed,
-    unless ``ignore_platform`` (see :func:`install`).
+    pipx records stay pipx installs and keep the old record's ``pipx_suffix`` unless ``pipx_suffix``
+    is given; pipx updates replace the old version, which appears in ``removed``.
 
-    Launcher names reused from the old record (or given in ``links``) are checked
-    before the old install is removed: a name now held by a file gtr does not own
-    raises ``FileExistsError`` and leaves the old install in place.
+    A source built for another platform, an invalid ``KEEP_VERSIONS`` setting, an already installed
+    target tag, or a launcher name held by a file that is not a launcher of this app raises before
+    anything changes (``ignore_platform`` skips the platform check, see :func:`install`).
     """
     path = _install_path(source)
     _check_origin(origin)
+    keep = config_keep_versions(CONF)
     if untrusted:
         context = _untrusted_context(provider, owner, repo, new_tag)
     else:
@@ -1786,10 +2324,11 @@ def update(
 
     data = load_metadata(_metadata_file())
     repo_key = make_repo_key(context.provider, context.owner, context.repo)
-    matches = _matching_update_records(data, repo_key, tag=tag, install_id=install_id)
-    old_record = _select_uninstall_record(matches)
-    if any(record.repo_key == repo_key and record.tag == context.tag for record in installed_records(data)):
-        raise ValueError(f"Target tag is already installed: {context.tag}")
+    old_record = _carry_over_record(data, repo_key, tag=tag, install_id=install_id)
+    repo_records = _repo_records(data, repo_key)
+    installed_target = next((record for record in repo_records if record.tag == context.tag), None)
+    if installed_target is not None:
+        raise _already_installed_error(installed_target)
 
     old_kind = str(old_record.data.get("kind"))
     if old_kind == INSTALL_SYSTEM_PACKAGE:
@@ -1805,52 +2344,131 @@ def update(
     _safe_update_source(path, pipx=update_pipx)
     _check_platform(path.name, ignore_platform=ignore_platform)
 
+    install_args: dict[str, Any] = {
+        "untrusted": untrusted,
+        "provider": context.provider if untrusted else None,
+        "owner": context.owner if untrusted else None,
+        "repo": context.repo if untrusted else None,
+        "tag": context.tag if untrusted else None,
+        "selection": selection,
+        "origin": origin,
+        "ignore_platform": ignore_platform,
+    }
+    if update_pipx or old_kind not in SWITCHABLE_KINDS:
+        return _replace_version(
+            path,
+            data,
+            old_record,
+            context=context,
+            keep_source=keep_source,
+            links=links,
+            no_links=no_links,
+            pipx=update_pipx,
+            pipx_suffix=update_pipx_suffix,
+            install_args=install_args,
+        )
+
+    active = [record for record in _install_order(repo_records) if _is_active(record)]
+    notes: list[str] = []
+    if not no_links:
+        names = (
+            [_link_spec(link).name for link in links]
+            if links is not None
+            else [_launcher_name(link) for record in active for link in _record_paths(record, "link_paths")]
+        )
+        # Fail before installing when another tool now owns a launcher name.
+        _check_launcher_paths(_launcher_targets(names), owned=lambda launcher: _owned_by_app(launcher, repo_records))
+
+    switch_info: SwitchInfo | None = None
+    if no_links or (not active and links is None):
+        installed, _new_id = _install_local(
+            path, keep_source=keep_source, links=None, no_links=no_links, side_by_side=False, retain=False, **install_args
+        )
+        if no_links:
+            notes.append(
+                f"{repo_key} {context.tag} is installed but not active; run gtr switch {repo_key} {context.tag} to use it."
+            )
+    else:
+        # The new source stays until the switch succeeded, so a failed switch can be retried from it.
+        installed, new_id = _install_local(
+            path, keep_source=True, links=None, no_links=True, side_by_side=False, retain=False, **install_args
+        )
+        data = load_metadata(_metadata_file())
+        new_record = next(record for record in _repo_records(data, repo_key) if record.id == new_id)
+        try:
+            switch_info = _switch_to(data, new_record, links=links)
+        except BaseException:
+            _rollback_version(new_record.id, repo_key, installed)
+            raise
+        if not keep_source and installed.kind == INSTALL_ARCHIVE and installed.source_path.exists():
+            _delete_source(installed.source_path, keep_source=False)
+            installed = replace(installed, keep_source=False, source_removed=True)
+            data = load_metadata(_metadata_file())
+            for record in _repo_records(data, repo_key):
+                if record.id == new_id:
+                    record.data["keep_source"] = False
+                    record.data["source_removed"] = True
+            save_metadata(data, _metadata_file())
+
+    removed, retention_notes = _apply_retention(repo_key, keep=keep, keep_source=keep_source)
+    return UpdateInfo(
+        provider=context.provider,
+        owner=context.owner,
+        repo=context.repo,
+        new_tag=context.tag,
+        install=installed,
+        switch=switch_info,
+        removed=removed,
+        notes=(*notes, *retention_notes),
+    )
+
+
+def _replace_version(
+    path: Path,
+    data: dict[str, Any],
+    old_record: InstallRecord,
+    *,
+    context: _InstallContext,
+    keep_source: bool,
+    links: Sequence[tuple[str, str]] | None,
+    no_links: bool,
+    pipx: bool,
+    pipx_suffix: str | None,
+    install_args: dict[str, Any],
+) -> UpdateInfo:
+    """Update a kind that keeps one version (pipx): uninstall the old version, then install ``path``."""
     notes: list[str] = []
     install_links = links
     if links is None and not no_links:
         install_links = _infer_link_specs(old_record)
         if not install_links and _record_paths(old_record, "link_paths"):
             notes.append("Could not infer old link specs; new install will not create links.")
-    if install_links and not no_links and not update_pipx:
+    if install_links and not no_links and not pipx:
         # Fail before the old install is removed when another tool now owns a launcher name.
         _check_launcher_paths(
             _launcher_targets(_link_spec(link).name for link in install_links),
             owned=lambda launcher: _launcher_owned(launcher, old_record.destination),
         )
 
-    removed = uninstall(
-        repo_key,
-        keep_source=keep_source,
-        tag=old_record.tag,
-        install_id=old_record.id,
-    )
-    installed = install(
+    removed = _uninstall_version(data, old_record, keep_source=keep_source)
+    installed, _new_id = _install_local(
         path,
         keep_source=keep_source,
-        untrusted=untrusted,
-        provider=context.provider if untrusted else None,
-        owner=context.owner if untrusted else None,
-        repo=context.repo if untrusted else None,
-        tag=context.tag if untrusted else None,
         links=install_links,
         no_links=no_links,
-        pipx=update_pipx,
-        pipx_suffix=update_pipx_suffix,
-        selection=selection,
-        origin=origin,
-        ignore_platform=ignore_platform,
+        pipx=pipx,
+        pipx_suffix=pipx_suffix,
+        side_by_side=False,
+        retain=False,
+        **install_args,
     )
-    if isinstance(installed, UpdateInfo):
-        raise RuntimeError("Unexpected nested update result")
     return UpdateInfo(
         provider=context.provider,
         owner=context.owner,
         repo=context.repo,
-        old_tag=old_record.tag,
         new_tag=context.tag,
-        old_install_id=old_record.id,
-        uninstall=removed,
         install=installed,
+        removed=(removed,),
         notes=tuple(notes),
     )
 
@@ -1901,6 +2519,13 @@ def install(
     A file whose name marks another OS, architecture, or libc than this machine
     raises ``ValueError`` before anything changes (source archives and other names
     without platform tokens fit anywhere); ``ignore_platform`` skips the check.
+
+    Installing another version of an app that already has an active version (one
+    that owns launchers) installs it inactive: without ``links`` it gets no
+    launchers and no question is asked, and the notes suggest :func:`switch`.
+    After an archive, AppImage, or standalone executable install, version retention
+    (``KEEP_VERSIONS``, default 3) uninstalls the oldest inactive versions of the
+    app beyond that count; an invalid setting raises before anything changes.
     """
     path = _install_path(source)
     _check_origin(origin)
@@ -1927,10 +2552,77 @@ def install(
         )
     if new_tag is not None or install_id is not None:
         raise ValueError("new_tag and install_id can only be used with update=True")
+    info, _install_id = _install_local(
+        path,
+        keep_source=keep_source,
+        untrusted=untrusted,
+        provider=provider,
+        owner=owner,
+        repo=repo,
+        tag=tag,
+        links=links,
+        no_links=no_links,
+        expected_paths=expected_paths,
+        venv=venv,
+        pipx=pipx,
+        pipx_suffix=pipx_suffix,
+        selection=selection,
+        origin=origin,
+        ignore_platform=ignore_platform,
+    )
+    return info
+
+
+def _switchable_source(path: Path) -> bool:
+    if _is_archive_path(path) or _check_file_ext(path, ".appimage"):
+        return True
+    return _check_file_ext(path, ".exe") and _windows_kind(path) == INSTALL_WINDOWS_EXECUTABLE
+
+
+def _install_local(
+    path: Path,
+    *,
+    keep_source: bool = False,
+    untrusted: bool = False,
+    provider: str | None = None,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+    links: Sequence[tuple[str, str]] | None = None,
+    no_links: bool = False,
+    expected_paths: Sequence[str | Path] | None = None,
+    venv: str | Path | None = None,
+    pipx: bool = False,
+    pipx_suffix: str | None = None,
+    selection: SelectionInputs | None = None,
+    origin: str | None = None,
+    ignore_platform: bool = False,
+    side_by_side: bool = True,
+    retain: bool = True,
+) -> tuple[InstallInfo, str | None]:
+    """Install ``path`` (see :func:`install`) and return the result and the new record ID, if recorded.
+
+    ``side_by_side`` installs another version of an app with an active version without launchers;
+    ``retain`` applies version retention afterwards. Updates turn both off and handle them.
+    """
+    keep = config_keep_versions(CONF)
     _check_platform(path.name, ignore_platform=ignore_platform)
     if syspkg.package_kind(path) is not None:
         raise _local_package_error(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
+    repo_key = make_repo_key(context.provider, context.owner, context.repo)
+    extra_notes: list[str] = []
+    if side_by_side and not pipx and links is None and not no_links and _switchable_source(path):
+        active = [
+            record for record in _install_order(_repo_records(load_metadata(_metadata_file()), repo_key))
+            if _is_active(record)
+        ]
+        if active:
+            no_links = True
+            extra_notes.append(
+                f"{_version_label(active[-1])} stays active; {context.tag} is installed without launchers. "
+                f"Run gtr switch {repo_key} {context.tag} to use it."
+            )
     if pipx:
         info = install_pipx(
             path,
@@ -2006,8 +2698,14 @@ def install(
     else:
         raise ValueError(f"Unsupported install archive: {path.name}")
 
-    _record_successful_install(context, info, selection, origin)
-    return info
+    if extra_notes:
+        info = replace(info, notes=(*info.notes, *extra_notes))
+    install_id = _record_successful_install(context, info, selection, origin)
+    if retain and install_id is not None and info.kind in SWITCHABLE_KINDS:
+        removed, retention_notes = _apply_retention(repo_key, keep=keep, keep_source=False)
+        if removed or retention_notes:
+            info = replace(info, notes=(*info.notes, *_retention_notes(repo_key, keep, removed), *retention_notes))
+    return info, install_id
 
 
 def _selection_requested(
@@ -2019,22 +2717,6 @@ def _selection_requested(
     return bool(target_os or arch or ext or filters)
 
 
-def _select_update_record(
-    data: dict[str, Any],
-    repo_key: str,
-    install_id: str | None,
-    *,
-    interactive: bool,
-    tag: str | None = None,
-) -> InstallRecord:
-    matches = _matching_update_records(data, repo_key, tag=tag, install_id=install_id)
-    if interactive:
-        return _select_uninstall_record(matches)
-    if len(matches) > 1:
-        raise _selection_error(matches)
-    return matches[0]
-
-
 def _plan_url_install(
     url: str,
     *,
@@ -2044,7 +2726,6 @@ def _plan_url_install(
     filters: Sequence[str],
     update: bool,
     install_id: str | None,
-    interactive: bool,
     tag: str | None = None,
     prerelease: bool = False,
 ) -> _UrlPlan:
@@ -2075,7 +2756,7 @@ def _plan_url_install(
         owner, repo = remote._repo_path()
         data = load_metadata(_metadata_file())
         repo_key = make_repo_key(remote.name or "github", owner, repo)
-        old_record = _select_update_record(data, repo_key, install_id, interactive=interactive, tag=tag)
+        old_record = _carry_over_record(data, repo_key, tag=tag, install_id=install_id)
         old_kind = str(old_record.data.get("kind"))
         if old_kind != INSTALL_SYSTEM_PACKAGE:  # system packages update by download and handoff
             _check_update_kind(old_kind)  # before resolving and downloading anything
@@ -2136,9 +2817,9 @@ def resolve_install_url(
 
     Used for dry runs. Accepts the same ``url`` forms and ``prerelease`` as
     :func:`install_from_url`. With ``update=True`` the recorded selection inputs and
-    channel of the old install are applied as they would be for a real update; ``tag``
-    and ``install_id`` select the old record, and an ambiguous old record raises
-    instead of prompting.
+    channel of the installed version whose settings carry over are applied as they
+    would be for a real update; ``tag`` and ``install_id`` select that version
+    (default: the active one, else the most recently installed).
     """
     plan = _plan_url_install(
         url,
@@ -2148,7 +2829,6 @@ def resolve_install_url(
         filters=filters,
         update=update,
         install_id=install_id,
-        interactive=False,
         tag=tag,
         prerelease=prerelease,
     )
@@ -2186,14 +2866,18 @@ def install_from_url(
     :param arch: architecture override for asset selection.
     :param ext: asset kind that narrows selection.
     :param filters: ``--asset-name`` substrings; a ``^`` prefix excludes.
-    :param update: replace an installed record of the repository; the target tag is
-        checked before downloading, the old record's selection inputs (including its
-        pattern) are reused when no selection option or selector is given, and the
-        installed asset kind (from the record's source file) is kept unless ``ext``,
-        an extension selector, or a pattern ending in an extension is given.
-    :param install_id: old install record ID for updates.
+    :param update: install the release as the new version of an installed app (see
+        :func:`update`: switchable kinds are installed beside the old version and become
+        active); the target tag is checked before downloading, and an installed but
+        inactive target suggests :func:`switch`. The selection inputs (including the
+        pattern) of the version whose settings carry over are reused when no selection
+        option or selector is given, and the installed asset kind (from that record's
+        source file) is kept unless ``ext``, an extension selector, or a pattern ending
+        in an extension is given.
+    :param install_id: install record ID whose settings an update keeps.
     :param choose: callback that picks one asset when several fit; ties raise without it.
-    :param tag: old install record tag for updates.
+    :param tag: installed tag whose settings an update keeps (default: the active
+        version, else the most recently installed).
     :param prerelease: without a tag in ``url``, include pre-releases when choosing the
         latest release. The record stores the channel (``stable`` or ``prerelease``);
         updates keep the recorded channel and ``prerelease=True`` switches it to
@@ -2218,7 +2902,6 @@ def install_from_url(
         filters=filters,
         update=update,
         install_id=install_id,
-        interactive=sys.stdin.isatty(),
         tag=tag,
         prerelease=prerelease,
     )
@@ -2226,11 +2909,11 @@ def install_from_url(
     if plan.old_record is not None:
         target_tag = _tag_path_segment(resolution.release.tag_name)
         data = load_metadata(_metadata_file())
-        if any(
-            record.repo_key == plan.old_record.repo_key and record.tag == target_tag
-            for record in installed_records(data)
-        ):
-            raise ValueError(f"Target tag is already installed: {resolution.release.tag_name}")
+        installed_target = next(
+            (record for record in _repo_records(data, plan.old_record.repo_key) if record.tag == target_tag), None
+        )
+        if installed_target is not None:
+            raise _already_installed_error(installed_target)
     # Refuse before downloading: --os/--arch or an exact URL can name a file for another machine.
     # With several candidates the download picks one, and install() checks it again.
     if resolution.asset is not None:

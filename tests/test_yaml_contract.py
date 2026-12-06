@@ -1,4 +1,4 @@
-"""Guard the documented ``--yaml`` fields (YAML schema 1).
+"""Guard the documented ``--yaml`` fields (YAML schema 2).
 
 ``SECTIONS`` mirrors the "YAML output" reference in README.md: one entry per
 ``####`` heading, listing the key paths that section documents. ``a.b`` is key
@@ -43,7 +43,9 @@ from gtr.utils import (
     ListItemInfo,
     OwnerListInfo,
     ProviderListInfo,
+    RemovedVersionInfo,
     RepoListInfo,
+    SwitchInfo,
     TagListInfo,
     UninstallInfo,
     UpdateInfo,
@@ -152,20 +154,39 @@ SECTIONS: dict[str, list[Entry]] = {
         "provider",
         "owner",
         "repo",
-        "old_tag",
         "new_tag",
-        "old_install_id",
-        "notes",
-        "uninstall",
-        ("uninstall.", "Uninstall result"),
         "install",
         ("install.", "Install result"),
+        "switch",
+        ("switch.", "Switch result"),
+        "removed",
+        ("removed[].", "Removed version"),
+        "notes",
+    ],
+    "Switch result": [
+        "provider",
+        "owner",
+        "repo",
+        "tag",
+        "install_id",
+        "previous_tag",
+        "previous_install_id",
+        "link_paths",
+        "shortcut_paths",
+        "notes",
     ],
     "Uninstall result": [
         "name",
         "provider",
         "owner",
         "repo",
+        "removed",
+        ("removed[].", "Removed version"),
+        "promoted",
+        ("promoted.", "Switch result"),
+        "notes",
+    ],
+    "Removed version": [
         "tag",
         "install_id",
         "destination",
@@ -209,6 +230,7 @@ SECTIONS: dict[str, list[Entry]] = {
         "package_version",
         "package_manager",
         "origin",
+        "active",
     ],
     "PATH setup": ["target_path", "changed", "already_configured", "method", "modified_path", "registry_key", "notes"],
     "Config path": ["path"],
@@ -310,17 +332,33 @@ def _handoff() -> HandoffInfo:
     )
 
 
+def _removed(tmp_path: Path, *, handoff: HandoffInfo | None = None) -> RemovedVersionInfo:
+    return RemovedVersionInfo(
+        tag="v0.9.0", install_id="x", destination=tmp_path.joinpath("apps", "github", "o", "r", "v0.9.0"),
+        removed_paths=(tmp_path.joinpath("apps", "github", "o", "r", "v0.9.0"),), metadata_removed=handoff is None,
+        handoff=handoff,
+    )
+
+
+def _switch(tmp_path: Path) -> SwitchInfo:
+    return SwitchInfo(
+        provider="github", owner="o", repo="r", tag="v1.0.0", install_id="y", previous_tag="v0.9.0",
+        previous_install_id="x", link_paths=(tmp_path.joinpath("bin", "tool"),),
+        shortcut_paths=(tmp_path.joinpath("home", "tool.desktop"),), notes=("note",),
+    )
+
+
 def _uninstall(tmp_path: Path, *, handoff: HandoffInfo | None = None) -> UninstallInfo:
     return UninstallInfo(
-        name="o/r", provider="github", owner="o", repo="r", tag="v0.9.0", install_id="x",
-        destination=tmp_path.joinpath("apps", "github", "o", "r", "v0.9.0"), handoff=handoff,
+        name="o/r", provider="github", owner="o", repo="r", removed=(_removed(tmp_path, handoff=handoff),),
+        promoted=_switch(tmp_path), notes=("note",),
     )
 
 
 def _update(tmp_path: Path) -> UpdateInfo:
     return UpdateInfo(
-        provider="github", owner="o", repo="r", old_tag="v0.9.0", new_tag="v1.0.0", old_install_id="x",
-        uninstall=_uninstall(tmp_path, handoff=_handoff()), install=_install(tmp_path),
+        provider="github", owner="o", repo="r", new_tag="v1.0.0", install=_install(tmp_path),
+        switch=_switch(tmp_path), removed=(_removed(tmp_path, handoff=_handoff()),), notes=("note",),
     )
 
 
@@ -335,7 +373,7 @@ def _app_list(tmp_path: Path) -> AppListInfo:
     item = ListItemInfo(
         name="tool.tar.gz", kind="archive", path=destination, installed=True, install_id="x",
         source_path=destination.joinpath("tool.tar.gz"), destination=destination, content_counts={"file": 1},
-        selection=SELECTION.as_record(), origin="https://example.test/tool.tar.gz",
+        selection=SELECTION.as_record(), origin="https://example.test/tool.tar.gz", active=True,
     )
     tag = TagListInfo(name="v1.0.0", path=destination, items=(item,))
     repo = RepoListInfo(owner="o", name="r", tags=(tag,))
@@ -408,6 +446,7 @@ CASES: list[tuple[str, list[str], Callable[[Path], dict[tuple[object, str], obje
         ["install", "--yaml", "--update", "tool.tar.gz"],
         lambda tmp: {(cli, "install"): _returning(_update(tmp))},
     ),
+    ("Switch result", ["switch", "--yaml", "o/r", "v1.0.0"], lambda tmp: {(cli, "switch"): _returning(_switch(tmp))}),
     ("Uninstall result", ["uninstall", "--yaml", "o/r"], lambda tmp: {(cli, "uninstall"): _returning(_uninstall(tmp))}),
     (
         "Uninstall result",
@@ -435,8 +474,8 @@ CASES: list[tuple[str, list[str], Callable[[Path], dict[tuple[object, str], obje
 # --- contract checks ---------------------------------------------------------------
 
 
-def test_schema_number_is_one() -> None:
-    assert YAML_SCHEMA == 1
+def test_schema_number_is_two() -> None:
+    assert YAML_SCHEMA == 2
 
 
 @pytest.mark.parametrize("section", sorted({case[0] for case in CASES}))
@@ -534,16 +573,18 @@ def test_uninstall_handoff_yaml_from_a_real_record(monkeypatch, capsys, tmp_path
 
     payload = yaml.safe_load(capsys.readouterr().out)
     confirm = f"gtr uninstall --confirm github/o/r --id {shlex.quote(record_id)}"
-    assert payload["handoff"] == {
+    [removed] = payload["removed"]
+    assert removed["handoff"] == {
         "package_manager": "apt",
         "command": f"sudo apt remove app && {confirm}",
         "confirm_command": confirm,
         "package_name": "app",
     }
-    assert "handoff_command" not in payload
-    assert payload["metadata_removed"] is False
-    assert (payload["provider"], payload["owner"], payload["repo"], payload["tag"]) == ("github", "o", "r", "v1.2.0")
-    assert payload["install_id"] == record_id
+    assert "handoff_command" not in removed
+    assert removed["metadata_removed"] is False
+    assert (payload["provider"], payload["owner"], payload["repo"], removed["tag"]) == ("github", "o", "r", "v1.2.0")
+    assert removed["install_id"] == record_id
+    assert payload["promoted"] is None
 
 
 def _record_id(app_dir: Path) -> str:

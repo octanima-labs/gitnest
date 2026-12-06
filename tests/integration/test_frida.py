@@ -105,7 +105,7 @@ class TestForeignPlatforms:
 
     def test_uninstall(self) -> None:
         info = gtr_yaml("uninstall", FRIDA, "--tag", self.tag)
-        assert info["metadata_removed"] is True
+        assert info["removed"][0]["metadata_removed"] is True
         assert not tag_dir(FRIDA, self.tag).exists()
         assert records(FRIDA) == []
 
@@ -137,11 +137,12 @@ class TestSourceArchiveLifecycle:
 
     def test_update(self) -> None:
         info = gtr_yaml("install", "--update", "-D", f"{FRIDA}/{self.new}")
-        assert (info["update"]["old_tag"], info["update"]["new_tag"]) == (self.old, self.new)
-        assert not tag_dir(FRIDA, self.old).exists()
+        # Without launchers no version is active, so nothing switches; the old version stays.
+        assert (info["update"]["new_tag"], info["update"]["switch"], info["update"]["removed"]) == (self.new, None, [])
+        assert (tag_dir(FRIDA, self.old) / "README.md").is_file()
         assert (tag_dir(FRIDA, self.new) / "README.md").is_file()
-        [record] = records(FRIDA)
-        assert (record["tag"], record["origin"]) == (self.new, f"{self.url}/{self.new}.zip")
+        old, new = records(FRIDA)
+        assert (old["tag"], new["tag"], new["origin"]) == (self.old, self.new, f"{self.url}/{self.new}.zip")
 
     def test_update_to_the_installed_tag_fails(self) -> None:
         result = gtr("install", "--update", "-D", f"{FRIDA}/{self.new}/.zip", expect=1)
@@ -149,13 +150,14 @@ class TestSourceArchiveLifecycle:
 
     def test_list_installed(self) -> None:
         tags = _tags(gtr_yaml("list", "--installed"), "github", "frida", "frida")
-        assert list(tags) == [self.new]
+        assert list(tags) == [self.old, self.new]
         [item] = tags[self.new]["items"]
-        assert (item["installed"], item["kind"], item["missing"]) == (True, "archive", False)
+        assert (item["installed"], item["kind"], item["missing"], item["active"]) == (True, "archive", False, False)
         assert "from=github.com" in gtr("list", "--installed").stdout
 
     def test_uninstall(self) -> None:
-        gtr("uninstall", "frida/frida")
+        gtr("uninstall", "-y", "frida/frida")
+        assert not tag_dir(FRIDA, self.old).exists()
         assert not tag_dir(FRIDA, self.new).exists()
         assert records(FRIDA) == []
 

@@ -27,7 +27,7 @@ Remotes:
 ### Library usage
 
 ```python
-from gtr import Github, Platform, Remote, ensure_path, install, install_from_url, list_apps, update
+from gtr import Github, Platform, Remote, ensure_path, install, install_from_url, list_apps, switch, uninstall, update
 from gtr.remotes import remote_for
 
 
@@ -42,7 +42,9 @@ download = my_repo.download_asset()  # latest release, asset for this machine
 download = my_repo.download_asset(tag='v1.0.0', ext='.tar.gz', filters=['musl'])
 download = my_repo.download_asset(platform=Platform('macos', 'arm64'))
 install(download)
-update(download)
+update(download)  # installs beside the old version and makes it active
+switch('repo', 'v1.0.0')  # roll back: the launchers run v1.0.0 again
+uninstall('repo', yes=True)  # every installed version
 install_from_url('github/owner/repo')  # download + install in one step (URLs work too)
 Remote.parse_target('github/owner/repo/v1.0.0/.tar.gz')  # release target -> provider, repo, tag, selector
 list_apps()
@@ -92,17 +94,18 @@ gtr release get PROVIDER/OWNER/REPO/TAG|URL
 
 gtr download [SELECTION] TARGET
 gtr install -D|--download [SELECTION] [-k|--keep-source] [-l|--link NAME:PATH ... | --no-links] TARGET
-gtr install --update -D|--download [SELECTION] [--tag OLD_TAG] [--id ID] TARGET
+gtr install --update -D|--download [SELECTION] [--tag TAG] [--id ID] TARGET
 gtr install [-k|--keep-source] [-l|--link NAME:PATH ... | --no-links] PATH
 gtr install -u|--untrusted --from PROVIDER/OWNER/REPO/TAG [--origin TEXT] \
   [-l|--link NAME:PATH ... | --no-links] PATH
 gtr install --venv PATH PATH_TO_WHEEL.whl
 gtr install --pipx [--suffix SUFFIX] PATH
-gtr install --update [-k|--keep-source] [--tag OLD_TAG] [--id ID] PATH
+gtr install --update [-k|--keep-source] [--tag TAG] [--id ID] PATH
 gtr install --update --untrusted --from PROVIDER/OWNER/REPO/NEW_TAG \
-  [--origin TEXT] [--tag OLD_TAG] [--id ID] PATH
+  [--origin TEXT] [--tag TAG] [--id ID] PATH
 gtr install --confirm [-k|--keep-source] [--untrusted --from PROVIDER/OWNER/REPO/TAG] PACKAGE.deb|PACKAGE.rpm
-gtr uninstall [-k|--keep-source] [--tag TAG] [--id ID] [--confirm] NAME
+gtr uninstall [-k|--keep-source] [-y|--yes] [--tag TAG] [--id ID] [--confirm] NAME
+gtr switch [--id ID] [-l|--link NAME:PATH ...] NAME TAG
 gtr list [-i|--installed]
 
 gtr ensurepath
@@ -160,15 +163,22 @@ or removed files. Both work before or after the command name
 ### YAML output
 
 `--yaml` turns gtr into a CLI API for other programs. This reference describes
-**YAML schema 1**. Check it once per session with `gtr --yaml --version`:
+**YAML schema 2**. Check it once per session with `gtr --yaml --version`:
 
 ```sh
 $ gtr --yaml --version
-version: 0.3.0
-yaml_schema: 1
+version: 0.4.0
+yaml_schema: 2
 ```
 
-`gtr --version` alone prints `gtr 0.3.0`.
+`gtr --version` alone prints `gtr 0.4.0`.
+
+Schema 2 (gtr 0.4.0) changed the [Update result](#update-result) and the
+[Uninstall result](#uninstall-result) for [installed versions](#installed-versions):
+updates report a `switch` and the `removed` versions instead of `old_tag`,
+`old_install_id`, and `uninstall`, and uninstall reports one `removed` entry per
+version plus the `promoted` version. It added the [Switch result](#switch-result),
+the [Removed version](#removed-version), and `active` in [List item](#list-item).
 
 **Stability rule.** Every `--yaml` document belongs to one numbered schema.
 Within a schema number, later gtr releases keep every field documented below
@@ -206,7 +216,7 @@ strings as the provider reports them.
 
 | Key | Type | Description |
 |---|---|---|
-| `version` | string | The gtr version, such as `'0.3.0'` |
+| `version` | string | The gtr version, such as `'0.4.0'` |
 | `yaml_schema` | integer | The schema number of every `--yaml` document |
 
 #### Commits
@@ -377,12 +387,28 @@ and exactly one of `install`, `update`, or `handoff`.
 | `provider` | string | Provider name |
 | `owner` | string | Owner; nested groups joined with `/` |
 | `repo` | string | Repository |
-| `old_tag` | string | Replaced tag |
 | `new_tag` | string | Installed tag |
-| `old_install_id` | string | ID of the replaced record |
+| `install` | mapping | The new version's [Install result](#install-result); its launchers come through `switch` |
+| `switch` | mapping or null | The [Switch result](#switch-result) that made the new version active; `null` when nothing switched (`--no-links`, no active version, or a pipx update) |
+| `removed` | list | Versions the update removed, each a [Removed version](#removed-version): the oldest beyond `KEEP_VERSIONS`, or the replaced pipx version |
 | `notes` | list of strings | Update notes |
-| `uninstall` | mapping | The old record's [Uninstall result](#uninstall-result) |
-| `install` | mapping | The new [Install result](#install-result) |
+
+#### Switch result
+
+`gtr switch --yaml NAME TAG`, `switch` in [Update result](#update-result), and `promoted` in [Uninstall result](#uninstall-result): a mapping.
+
+| Key | Type | Description |
+|---|---|---|
+| `provider` | string | Provider name |
+| `owner` | string | Owner; nested groups joined with `/` |
+| `repo` | string | Repository |
+| `tag` | string | Tag of the now active version |
+| `install_id` | string | Record ID of the now active version |
+| `previous_tag` | string or null | Tag of the previously active version; `null` when none was |
+| `previous_install_id` | string or null | Record ID of the previously active version |
+| `link_paths` | list of paths | Launchers the active version owns |
+| `shortcut_paths` | list of paths | User-menu shortcuts the active version owns |
+| `notes` | list of strings | Switch notes |
 
 #### Uninstall result
 
@@ -394,6 +420,16 @@ and exactly one of `install`, `update`, or `handoff`.
 | `provider` | string | Provider name |
 | `owner` | string | Owner; nested groups joined with `/` |
 | `repo` | string | Repository |
+| `removed` | list | One [Removed version](#removed-version) per version, including system package handoffs that keep their record |
+| `promoted` | mapping or null | The [Switch result](#switch-result) when the active version was removed and another became active; otherwise `null` |
+| `notes` | list of strings | Result notes, such as why no version could be promoted |
+
+#### Removed version
+
+One installed version removed by `uninstall`, an update, or `KEEP_VERSIONS`.
+
+| Key | Type | Description |
+|---|---|---|
 | `tag` | string | Installed tag |
 | `install_id` | string | Record ID |
 | `destination` | path | The record's directory |
@@ -454,6 +490,7 @@ A downloaded tag directory, or an installed record.
 | `package_version` | string or null | System package version |
 | `package_manager` | string or null | `apt`, `dnf`, or `zypper` |
 | `origin` | string or null | Where the installed file came from |
+| `active` | boolean | `true` for an installed version that owns launchers or shortcuts; `false` for downloads |
 
 #### PATH setup
 
@@ -602,11 +639,11 @@ gtr install -D https://github.com/OWNER/REPO/releases/tag/v1.2.0   # URLs work t
 gtr install --update -D github/OWNER/REPO                          # upgrade to latest
 ```
 
-`-D` cannot be combined with `--untrusted` or `--from`, and `--tag` is accepted only with `--update` (to pick the installed record to replace): the version comes from the target. Selection options and `--dry-run` require `-D`. Passing a URL, or a release target that is not an existing local path, without `-D` fails with a hint. Commit URLs are rejected. "Latest" means the newest stable release, or with `--pre` the newest release including pre-releases (see [Release channels](#release-channels)); repositories without releases fail with a message suggesting a target with a tag, and repositories with only pre-releases suggest `--pre`.
+`-D` cannot be combined with `--untrusted` or `--from`, and `--tag` is accepted only with `--update` (to pick the installed version whose settings carry over): the version comes from the target. Selection options and `--dry-run` require `-D`. Passing a URL, or a release target that is not an existing local path, without `-D` fails with a hint. Commit URLs are rejected. "Latest" means the newest stable release, or with `--pre` the newest release including pre-releases (see [Release channels](#release-channels)); repositories without releases fail with a message suggesting a target with a tag, and repositories with only pre-releases suggest `--pre`.
 
 An already downloaded file is reused when its size matches the release asset; a size mismatch fails and names the file. If the install fails after the download, the file is kept and the error shows the `gtr install PATH` command to retry.
 
-`--update -D` resolves the target release first and fails without downloading when that tag is already installed. It reuses the OS, architecture, libc, extension, `--asset-name` filters, and pattern recorded by the previous `-D` install unless you pass new selection options or a selector, which replace the recorded set. It also keeps the kind of the installed file (for example an AppImage stays an AppImage), even if your preferences changed since; pass `--ext`, an extension selector, or a pattern ending in an extension to switch kinds. A pattern that contains the version (`*1.2.0*`) will not match the next release, so prefer version-free patterns. If the new release no longer has that kind, the update fails before downloading. Install records created by `-D` store these selection inputs and the source URL or target; they appear in `gtr list --installed --yaml`.
+`--update -D` resolves the target release first and fails without downloading when that tag is already installed (when that version is installed but inactive, the error suggests `gtr switch NAME TAG`). The new version is installed beside the old one and becomes active (see [Installed versions](#installed-versions)). It reuses the OS, architecture, libc, extension, `--asset-name` filters, and pattern recorded by the active version's `-D` install (or the version given with `--tag`/`--id`) unless you pass new selection options or a selector, which replace the recorded set. It also keeps the kind of the installed file (for example an AppImage stays an AppImage), even if your preferences changed since; pass `--ext`, an extension selector, or a pattern ending in an extension to switch kinds. A pattern that contains the version (`*1.2.0*`) will not match the next release, so prefer version-free patterns. If the new release no longer has that kind, the update fails before downloading. Install records created by `-D` store these selection inputs and the source URL or target; they appear in `gtr list --installed --yaml`.
 
 #### System packages (.deb and .rpm)
 
@@ -624,7 +661,7 @@ gtr does not install system packages. Run:
 - `gtr install --confirm PATH` reads the package name and version from the file (`dpkg-deb` or `rpm`), checks the system package database (`dpkg-query` or `rpm`), and only then records a `system_package` install. It fails if the package is missing or installed at another version. Confirming a newer version replaces the older record of the same package, and the package file is removed unless `--keep-source` is given.
 - `gtr uninstall NAME` for a system package prints `sudo apt remove PKG && gtr uninstall --confirm PROVIDER/OWNER/REPO --id ID`, exits `0`, and keeps the record; `gtr uninstall --confirm` checks the package is gone and then removes the record.
 - `gtr install --update -D TARGET` keeps the package kind, downloads the new package, and prints the install-and-confirm command; the old record stays until you confirm.
-- With `--yaml`, `install -D` output has `download` and `handoff` (`package_manager`, `command`, `confirm_command`), `gtr uninstall` output has `handoff` with the same keys plus `package_name`, and `gtr list --installed --yaml` shows `package_name`, `package_version`, and `package_manager`. A program that runs the package manager itself installs `download.path` (or removes `handoff.package_name`) and then runs `handoff.confirm_command`; see [Handoff](#handoff).
+- With `--yaml`, `install -D` output has `download` and `handoff` (`package_manager`, `command`, `confirm_command`), each `removed` entry of `gtr uninstall` output has `handoff` with the same keys plus `package_name`, and `gtr list --installed --yaml` shows `package_name`, `package_version`, and `package_manager`. A program that runs the package manager itself installs `download.path` (or removes `handoff.package_name`) and then runs `handoff.confirm_command`; see [Handoff](#handoff).
 
 > **Breaking changes:** `gtr download --ext` is now optional and narrows platform selection, so releases with several assets of the same kind no longer fail when one fits this machine. Release asset URLs now download that exact file instead of any asset with the same extension.
 
@@ -636,13 +673,31 @@ Use `gtr install --pipx PATH` for Python application archives or wheels that exp
 
 Successful installs are recorded as YAML metadata in `APP_DIR/installs.yaml`, grouped by `provider/owner/repo` with multiple install records per repo. Records include the provider, the installed tag, absolute source and destination paths (relative `PATH` arguments are resolved, so uninstall works from any directory), extracted executables, created links and shortcuts, process details, notes, the pipx package name when applicable, and the [origin](#install-origin) when known. Failed process installs are not recorded. For pipx installs, GTR records the app name pipx reports (package name plus suffix, as `pipx uninstall` needs it) and the suffix; it raises if the app name cannot be determined, or if pipx reports the app as already installed (pipx then changes nothing). Uninstall runs `pipx uninstall` first and stops with nothing removed if it fails, unless pipx no longer has the app.
 
-Use `gtr uninstall NAME` to remove an installed record from metadata and clean up recorded artifacts. `NAME` can be `provider/owner/repo`, or any trailing part of it made of whole segments (`owner/repo`, `subgroup/repo` for nested owners, or the repo name) when it identifies a single installed repository; otherwise gtr lists the matching `provider/owner/repo` names. If multiple records match, use `--tag TAG` or `--id ID`; when stdin is interactive, GTR prompts for a record, otherwise it fails with choices. By default uninstall removes recorded links and shortcuts that still point into the app's directory (a launcher replaced by another tool is kept and reported in a note), runs `pipx uninstall` first when a pipx app name is recorded (a failure stops the uninstall with nothing removed), and removes the whole `APP_DIR/{provider}/{owner}/{repo}/{tag}` directory. Use `--keep-source` to keep destination files while still removing links/shortcuts and pipx installs. Windows installer-like records do not attempt system uninstall yet and report a manual uninstall note.
+Use `gtr uninstall NAME` to remove an installed app and clean up recorded artifacts. `NAME` can be `provider/owner/repo`, or any trailing part of it made of whole segments (`owner/repo`, `subgroup/repo` for nested owners, or the repo name) when it identifies a single installed repository; otherwise gtr lists the matching `provider/owner/repo` names. Without `--tag` or `--id`, every installed version of the app is removed; when that is more than one, gtr lists them and asks on an interactive terminal, `-y/--yes` skips the question, and without a terminal and without `-y` the command fails with nothing removed. `--tag TAG` and `--id ID` remove one version (see [promotion](#installed-versions)). For each version, uninstall removes recorded links and shortcuts that still point into its directory (a launcher replaced by another tool is kept and reported in a note), runs `pipx uninstall` first when a pipx app name is recorded (a failure stops the uninstall there, and the error names the versions already removed), and removes the whole `APP_DIR/{provider}/{owner}/{repo}/{tag}` directory. Use `--keep-source` to keep destination files while still removing links/shortcuts and pipx installs. Windows installer-like records do not attempt system uninstall yet and report a manual uninstall note.
 
-Use `gtr install --update PATH` or `gtr.update(PATH)` to update from an explicit new source. Trusted update sources must follow `APP_DIR/{provider}/{owner}/{repo}/{new-tag}/{filename}`; for local files outside `APP_DIR`, use `--untrusted --from PROVIDER/OWNER/REPO/NEW_TAG`. In update mode, `--tag` selects the old installed record, `--id` disambiguates records, and GTR prompts on interactive ambiguity. Updates fail if the target tag is already installed, or if a reused launcher name is now taken by a file gtr does not own (checked before anything is removed), uninstall the old record before installing the new source, infer old links best-effort unless new `--link` flags are provided, and reuse the old pipx suffix. `--keep-source` keeps both old destination files and the new source. This milestone supports archives, AppImage, standalone `.exe`, and pipx updates; wheels without pipx, app bundles, and installer-like Windows records are deferred.
+Use `gtr install --update PATH` or `gtr.update(PATH)` to update from an explicit new source. Trusted update sources must follow `APP_DIR/{provider}/{owner}/{repo}/{new-tag}/{filename}`; for local files outside `APP_DIR`, use `--untrusted --from PROVIDER/OWNER/REPO/NEW_TAG`. In update mode, `--tag` and `--id` select the installed version whose settings carry over (its kind and pipx suffix); by default the active version, else the most recently installed one. Archives, AppImages, and standalone `.exe` files update as described in [Installed versions](#installed-versions). Updates fail before changing anything if the target tag is already installed, or if a launcher name is now taken by a file that is not a launcher of this app. pipx updates uninstall the old version before installing the new source and reuse the old pipx suffix. `--keep-source` keeps the new source and the directories of versions that retention removes. Wheels without pipx, app bundles, and installer-like Windows records cannot be updated.
 
-Use `gtr list` or `gtr.list_apps()` to inspect downloaded and installed apps under `APP_DIR`. The default view scans `APP_DIR/{provider}/{owner}/{repo}/{tag}` for known providers (other directories in `APP_DIR`, such as software gtr did not download, are ignored) and overlays install metadata; each tag directory is one downloaded item with top-level content counts, and each installed metadata record is shown as a separate starred row. Use `gtr list --installed` to show metadata-installed records only, including records whose destination is missing. Human output uses Rich panels grouped by provider, owner, and repo; add `--yaml` for the same grouped structure as data (a `providers` list, each with `name` and `owners`).
+Use `gtr list` or `gtr.list_apps()` to inspect downloaded and installed apps under `APP_DIR`. The default view scans `APP_DIR/{provider}/{owner}/{repo}/{tag}` for known providers (other directories in `APP_DIR`, such as software gtr did not download, are ignored) and overlays install metadata; each tag directory is one downloaded item with top-level content counts, and each installed metadata record is shown as a separate starred row; `active` marks the version whose launchers are in use, and a warning names the `gtr switch` command that completes an interrupted switch. Use `gtr list --installed` to show metadata-installed records only, including records whose destination is missing. Human output uses Rich panels grouped by provider, owner, and repo; add `--yaml` for the same grouped structure as data (a `providers` list, each with `name` and `owners`).
 
 Use `gtr install --untrusted --from PROVIDER/OWNER/REPO/TAG PATH` to install a local file outside the downloaded layout. `--from` is a release target with a tag and no selector; it determines the destination `APP_DIR/{provider}/{owner}/{repo}/{tag}`, and slash-containing tags replace `/` with `-` only for the directory name. Nested owners are stored in one directory with `~` between their groups, so `--from direct/acme/tools/cli/-/1.0` installs into `APP_DIR/direct/acme~tools/cli/1.0`; records, `gtr list`, and messages show the owner as `acme/tools`, and `gtr install APP_DIR/direct/acme~tools/cli/1.0/FILE` reads it back. Owners cannot contain `~`.
+
+#### Installed versions
+
+gtr keeps several installed versions of an app side by side. The **active** version is the one that owns the app's launchers and user-menu shortcuts; a version without launchers is inactive, and gtr never calls it active, since it cannot tell whether you use it. `gtr list --installed` marks active versions.
+
+```sh
+gtr install --update -D github/sharkdp/fd   # v10.2.0 becomes active; v9.0.0 stays, inactive
+gtr switch fd v9.0.0                        # roll back: the launchers run v9.0.0 again
+gtr uninstall fd --tag v10.2.0              # remove one version
+gtr uninstall fd -y                         # remove every version
+```
+
+- **Updates keep the previous version.** For archives, AppImages, and standalone `.exe` files, `gtr install --update` installs the new version beside the installed ones, moves the active version's launchers to it, and then applies `KEEP_VERSIONS`. The old version is untouched until the new one is installed and active: if the switch fails, the new version's files and record are removed and the old version stays active. `--no-links` installs the new version inactive. pipx updates still replace the old version.
+- **`gtr switch NAME TAG`** moves the launchers and shortcuts of the active version to the installed version `TAG`, keeping their names. Each launcher runs the same executable inside `TAG`: the same relative path for archives, and `TAG`'s own file for AppImages and standalone `.exe` files, whatever its versioned name. Every check runs first: a missing executable, a launcher name held by a file that is not a launcher of this app, or a kind that cannot switch (pipx, venv wheels, system packages, Windows installers, app bundles) fails with nothing changed. `-l NAME:PATH` gives `TAG` exactly those launchers. With no active version, gtr asks which executables get launchers on an interactive terminal; otherwise pass `-l`. Switching to the active version changes nothing.
+- **Side-by-side installs.** Installing another version of an app that has an active version, without `--update`, installs it inactive: no launchers, no launcher questions, and a note suggesting `gtr switch`. Explicit `-l` options still create launchers.
+- **Retention.** `KEEP_VERSIONS` (default `3`, `null` for no limit) bounds how many versions of an app stay installed. After an install or update adds a version, gtr uninstalls the oldest inactive versions by install time; it never removes the active version, and versions of kinds that cannot switch neither count nor get removed. A version it cannot remove stays installed with a note.
+- **Promotion.** `gtr uninstall NAME --tag TAG` of the active version moves the launchers to the most recently installed remaining version and reports that it is now active. When another version stays active (with launchers of other names), nothing is promoted. When that is impossible (for example its executable is missing), the uninstall still succeeds, no version is active, and the output says why and suggests `gtr switch`.
+- **Interrupted switches.** A switch rewrites the launchers first and saves the records last. If it is interrupted in between, `gtr list` warns that the launchers run another version than recorded and names the `gtr switch` command that completes it; gtr never repairs it on its own.
 
 #### Apps without a forge
 
@@ -652,7 +707,7 @@ Apps published outside a supported forge (SourceForge, a vendor website, a file-
 gtr install --untrusted --from direct/acme/tool/1.2 \
   --origin https://sourceforge.net/projects/tool/files/tool-1.2.AppImage ./tool-1.2.AppImage
 gtr install --update --untrusted --from direct/acme/tool/1.3 ./tool-1.3.AppImage
-gtr uninstall tool
+gtr uninstall tool -y
 ```
 
 `direct` apps live in `APP_DIR/direct/{owner}/{repo}/{tag}` and update, uninstall, and list like any other provider. gtr cannot download them: `gtr download direct/...` and `gtr install -D direct/...` fail and show the install command to use. A configuration entry named `direct` never defines a custom provider.
@@ -661,7 +716,7 @@ gtr uninstall tool
 
 Every install record has an optional `origin` saying where the file came from. Pass `--origin TEXT` (a URL, or a short description such as `sourceforge` or `USB stick from vendor`) to any local install, including `--untrusted`, `--update`, and `--confirm`. `install -D` records the downloaded asset or source archive URL itself and rejects `--origin`; for `.deb`/`.rpm` handoffs, the printed `--confirm` command carries that URL as `--origin`. Updates record only the origin of the new version; the old one is never carried over. `gtr list --installed` shows `from=HOST` for URL origins and the text otherwise; `--yaml` shows the full value. The origin is informational: gtr never fetches it. Records written before this field existed show no origin.
 
-Link creation creates command launchers (symlinks, or `NAME.cmd` wrappers on Windows) in the launcher directory and user-menu shortcuts for the current platform. The launcher directory is `BIN_DIR` from the configuration when set, else `$XDG_BIN_HOME`, else `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), the same directory pipx and uv use. Use repeatable `--link NAME:PATH` to create exact links and skip auto-detection. If no link option is provided and stdin is a TTY, gtr lists the detected executables, asks which ones get launchers, and then asks each launcher name, proposing the repository name (or `REPO-STEM` when several are selected); Enter accepts the proposal, and an invalid, repeated, or taken name is asked again. Each launcher gets a user-menu shortcut of the same name, and the install output lists both. Non-interactive installs create no links; use `--no-links` to skip link creation entirely. Updates reuse the old launcher names without asking.
+Link creation creates command launchers (symlinks, or `NAME.cmd` wrappers on Windows) in the launcher directory and user-menu shortcuts for the current platform. The launcher directory is `BIN_DIR` from the configuration when set, else `$XDG_BIN_HOME`, else `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), the same directory pipx and uv use. Use repeatable `--link NAME:PATH` to create exact links and skip auto-detection. If no link option is provided and stdin is a TTY, gtr lists the detected executables, asks which ones get launchers, and then asks each launcher name, proposing the repository name (or `REPO-STEM` when several are selected); Enter accepts the proposal, and an invalid, repeated, or taken name is asked again. Each launcher gets a user-menu shortcut of the same name, and the install output lists both. Non-interactive installs create no links; use `--no-links` to skip link creation entirely. Updates move the active version's launchers to the new version without asking.
 
 Because the launcher directory is shared, gtr never overwrites a file there. All launcher and shortcut names are checked before any is created; if one is taken (including by a broken link), the install fails naming the file, creates no launchers, keeps the source, and removes the files it extracted, so you can retry with another `--link NAME:PATH` or `--no-links`.
 
@@ -675,7 +730,8 @@ Check what `-D` would pick with `--dry-run`, especially on Windows, where instal
 Only install assets you trust: Windows installer-like assets execute programs.
 gtr never runs `sudo`; `.deb`/`.rpm` installs happen only when you run the printed package manager command,
 and package installation scripts then run as root.
-Updates uninstall the old record before installing the replacement and have no automatic rollback.
+Updates of archives, AppImages, and standalone `.exe` files keep the old version until the new one is active,
+so `gtr switch` rolls back; pipx updates uninstall the old version first and have no rollback.
 Uninstall normally removes the entire recorded repo/tag directory; `--keep-source`
 preserves destination files but still removes launchers, metadata, and pipx apps.
 
@@ -706,6 +762,7 @@ The command reports the configuration path on return; `--yaml` returns only
 ```yaml
 APP_DIR: ~/.gtr
 BIN_DIR: null      # launcher directory; null means $XDG_BIN_HOME, else ~/.local/bin
+KEEP_VERSIONS: 3   # installed versions kept per app; null keeps every version
 github:
   token: null
 gitlab:

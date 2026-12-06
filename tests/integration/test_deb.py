@@ -60,7 +60,7 @@ class TestDebHandoff:
 
     def test_uninstall_prints_the_handoff_and_keeps_the_record(self) -> None:
         [record] = records(FD)
-        info = gtr_yaml("uninstall", FD)
+        [info] = gtr_yaml("uninstall", FD)["removed"]
         confirm = f"gtr uninstall --confirm {FD} --id {record['id']}"
         assert info["handoff"] == {
             "package_manager": "apt",

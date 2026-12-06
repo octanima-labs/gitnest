@@ -26,16 +26,21 @@ from .utils import (
     ListItemInfo,
     OwnerListInfo,
     ProviderListInfo,
+    RemovedVersionInfo,
     RepoListInfo,
+    SwitchInfo,
     TagListInfo,
     UninstallInfo,
     UpdateInfo,
+    ask_launchers,
     confirm_system_package,
     ensure_path,
     install,
     install_from_url,
+    installed_versions,
     list_apps,
     resolve_install_url,
+    switch,
     uninstall,
     update,
 )
@@ -43,7 +48,7 @@ from .utils import (
 # Library callers see no gtr messages unless they configure logging; the CLI configures it in gtr.ui.
 logging.getLogger(__name__).addHandler(logging.NullHandler())
 
-YAML_SCHEMA = 1
+YAML_SCHEMA = 2
 """Schema number of every CLI ``--yaml`` document, reported by ``gtr --yaml --version``.
 
 Fields documented for a schema keep their name, nesting, type, and meaning. Adding
@@ -70,24 +75,29 @@ __all__ = [
     "OwnerListInfo",
     "Platform",
     "ProviderListInfo",
+    "RemovedVersionInfo",
     "RepoListInfo",
     "ReleaseInfo",
     "ReleaseRemote",
     "Remote",
     "RemoteURLTarget",
     "SelectionInputs",
+    "SwitchInfo",
     "TagInfo",
     "TagListInfo",
     "UninstallInfo",
     "UpdateInfo",
     "YAML_SCHEMA",
+    "ask_launchers",
     "confirm_system_package",
     "detect_platform",
     "ensure_path",
     "install",
     "install_from_url",
+    "installed_versions",
     "list_apps",
     "resolve_install_url",
+    "switch",
     "uninstall",
     "update",
 ]
