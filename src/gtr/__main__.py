@@ -31,6 +31,7 @@ from .remotes import (
     TagInfo,
     explain_http_error,
     format_target,
+    parse_from_target,
     require_release_support,
 )
 from .utils import (
@@ -44,6 +45,7 @@ from .utils import (
     UninstallInfo,
     UpdateInfo,
     ask_launchers,
+    check_install_options,
     clean_downloads,
     confirm_system_package,
     ensure_path,
@@ -209,19 +211,6 @@ def _looks_like_target(value: str) -> bool:
     except ValueError:
         return False
     return True
-
-
-def _from_context(value: str) -> tuple[str, str, str, str]:
-    """Parse ``--from PROVIDER/OWNER/REPO/TAG`` into provider, owner, repo, and tag."""
-    if _is_url(value):
-        raise ValueError(f"--from takes a release target PROVIDER/OWNER/REPO/TAG, not a URL: {value}")
-    target = Remote.parse_release_target(value)
-    if target.ext is not None or target.pattern is not None or value.endswith("/*"):
-        raise ValueError(f"--from names a release, not an asset; drop the selector: {value}")
-    if target.tag is None:
-        raise ValueError(f"--from needs a tag: PROVIDER/OWNER/REPO/TAG, got {value}")
-    owner, repo = target.remote._repo_path()
-    return target.remote.name or "github", owner, repo, target.tag
 
 
 def _selection_options(args: Namespace, *, include_dry_run: bool = False) -> list[str]:
@@ -623,8 +612,7 @@ def _install_download(args: Namespace) -> None:
         )
     if args.id is not None and not args.update:
         raise ValueError("--id can only be used with --update")
-    if args.suffix is not None and not args.pipx:
-        raise ValueError("--suffix can only be used with --pipx")
+    check_install_options(pipx=args.pipx, pipx_suffix=args.suffix)
 
     filters = tuple(args.asset_name or ())
     if args.dry_run:
@@ -741,8 +729,7 @@ def _install(args: Namespace) -> None:
         raise ValueError("--tag selects the installed record to replace and can only be used with --update")
     if args.id is not None and not args.update:
         raise ValueError("--id can only be used with --update")
-    if args.suffix is not None and not args.pipx:
-        raise ValueError("--suffix can only be used with --pipx")
+    check_install_options(pipx=args.pipx, pipx_suffix=args.suffix)
 
     provider, owner, repo, from_tag = _untrusted_args(args)
     info = install(
@@ -778,7 +765,7 @@ def _untrusted_args(args: Namespace) -> tuple[str | None, str | None, str | None
         raise ValueError("--untrusted requires --from PROVIDER/OWNER/REPO/TAG")
     if args.from_target is None:
         return None, None, None, None
-    return _from_context(args.from_target)
+    return parse_from_target(args.from_target)
 
 
 def _version_line(record: Any) -> str:

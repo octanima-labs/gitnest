@@ -21,22 +21,31 @@ from tui_support import (
     tag_dir,
 )
 
-from gtr import install
+from gtr import check_install_options, install
 from gtr.tui import model
 from gtr.tui.model import (
     ACTIVE,
+    DOWNLOAD,
     DOWNLOADED,
+    INSTALL,
     INSTALLED,
     MISSING,
+    SIDE_BY_SIDE,
+    SWITCH,
+    UPDATE,
     AppView,
+    PanelState,
     VersionView,
+    checks_as_update,
     clean_problem,
     delete_problem,
     display_path,
     error_text,
     filter_apps,
     load_model,
+    offered_actions,
     origin_label,
+    panel_transition,
     switch_problem,
     uninstall_app_problem,
     uninstall_problem,
@@ -257,3 +266,100 @@ def test_display_path_shortens_home(tmp_path, monkeypatch) -> None:
 
     assert display_path(tmp_path / ".local" / "bin" / "fd") == str(Path("~", ".local", "bin", "fd"))
     assert display_path(Path("/opt/fd")) == str(Path("/opt/fd"))
+
+
+# --- install panel --------------------------------------------------------------------
+
+REPORT = {"release": "v3", "result": "selected", "selected": "fd.zip"}
+PIPX_ONLY = VersionView(tag="v1", state=INSTALLED, kind="pipx", install_id="p")
+VENV_WHEEL = VersionView(tag="v1", state=INSTALLED, kind="python_wheel", install_id="w")
+DEB = VersionView(tag="v1", state=INSTALLED, kind="system_package", install_id="d")
+
+
+@pytest.mark.parametrize(
+    ("versions", "report", "asset", "actions", "notice"),
+    [
+        ((), REPORT, "fd.zip", (DOWNLOAD, INSTALL), None),
+        ((ACTIVE_V2, INSTALLED_V1), REPORT, "fd.zip", (DOWNLOAD, UPDATE, SIDE_BY_SIDE), None),
+        ((INSTALLED_V1,), REPORT, "fd.zip", (DOWNLOAD, UPDATE, SIDE_BY_SIDE), None),
+        ((PIPX_ONLY,), REPORT, "fd.zip", (DOWNLOAD, UPDATE), None),
+        ((DEB,), REPORT, "fd.zip", (DOWNLOAD, UPDATE), None),
+        ((VENV_WHEEL,), REPORT, "fd.zip", (DOWNLOAD, INSTALL), None),
+        ((ACTIVE_V2, INSTALLED_V1), {**REPORT, "release": "v1"}, "fd.zip", (DOWNLOAD, SWITCH), "installed but inactive"),
+        ((ACTIVE_V2, INSTALLED_V1), {**REPORT, "release": "v2"}, "fd.zip", (), "installed and active"),
+        ((ACTIVE_V2, MISSING_V0), {**REPORT, "release": "v0"}, "fd.zip", (), "directory is gone"),
+        ((PIPX_ONLY,), {**REPORT, "release": "v1"}, "fd.zip", (), "already installed as a pipx install"),
+        ((), {**REPORT, "result": "no_match", "selected": None}, None, (), "No asset fits"),
+        ((), {**REPORT, "result": "ambiguous", "selected": None}, None, (), "pick one"),
+        ((), {**REPORT, "result": "ambiguous", "selected": None}, "fd-b.zip", (DOWNLOAD, INSTALL), None),
+    ],
+)
+def test_offered_actions(versions, report, asset, actions, notice) -> None:
+    offer = offered_actions(report, _app(*versions) if versions else None, asset)
+
+    assert offer.actions == actions
+    assert (offer.notice is None) if notice is None else notice in str(offer.notice)
+
+
+def test_offered_actions_compare_tag_directory_names() -> None:
+    nested = VersionView(tag="release-1.0", state=ACTIVE, kind="archive", install_id="n", switchable=True)
+
+    assert offered_actions({**REPORT, "release": "release/1.0"}, _app(nested), "fd.zip").actions == ()
+
+
+def test_checks_as_update() -> None:
+    assert checks_as_update(None) is False
+    assert checks_as_update(_app(DOWNLOADED_V3)) is False
+    assert checks_as_update(_app(ACTIVE_V2, INSTALLED_V1)) is True
+    assert checks_as_update(_app(VENV_WHEEL)) is False
+
+
+def test_panel_transitions() -> None:
+    state = PanelState.EDITING
+    for event, expected in (
+        ("check", PanelState.CHECKING),
+        ("checked", PanelState.CHECKED),
+        ("run", PanelState.RUNNING),
+        ("cancelled", PanelState.CHECKED),
+        ("run", PanelState.RUNNING),
+        ("done", PanelState.DONE),
+        ("edit", PanelState.EDITING),
+        ("check", PanelState.CHECKING),
+        ("failed", PanelState.FAILED),
+        ("check", PanelState.CHECKING),
+    ):
+        state = panel_transition(state, event)
+        assert state == expected
+
+    for state, event in (
+        (PanelState.EDITING, "run"),
+        (PanelState.RUNNING, "edit"),
+        (PanelState.CHECKING, "check"),
+        (PanelState.DONE, "run"),
+    ):
+        with pytest.raises(ValueError, match="cannot"):
+            panel_transition(state, event)
+
+
+@pytest.mark.parametrize(
+    ("target", "options", "message"),
+    [
+        ("github/OWNER/REPO/.zip", {"ext": ".tar.gz"}, "its selector already sets the asset kind"),
+        ("github/OWNER/REPO/v1/*musl*", {"ext": ".tar.gz"}, "its selector already sets the asset kind"),
+        (None, {"pipx_suffix": "-dev"}, "--suffix can only be used with --pipx"),
+        (
+            "https://github.com/o/r/releases/download/v1/tool.zip",
+            {"filters": ("musl",)},
+            "cannot be used with a URL that names a file",
+        ),
+        ("https://github.com/o/r/commit/abc123", {}, "Commit URLs cannot be installed"),
+    ],
+)
+def test_install_options_rejected_with_the_cli_messages(target, options, message) -> None:
+    with pytest.raises(ValueError, match=message):
+        check_install_options(target, **options)
+
+
+def test_install_options_accepted() -> None:
+    check_install_options("github/OWNER/REPO", ext=".zip", filters=("musl",), pipx=True, pipx_suffix="-dev")
+    check_install_options("github/OWNER/REPO/v1/.zip")

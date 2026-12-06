@@ -6,8 +6,9 @@ Everything here is plain data and pure rules built on the library (:func:`gtr.li
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -15,10 +16,11 @@ from urllib.parse import urlsplit
 import requests
 
 from ..metadata import InstallRecord, make_repo_key
-from ..remotes import Remote, explain_http_error
+from ..remotes import Remote, explain_http_error, tag_dir_name
 from ..utils import (
     INSTALL_SYSTEM_PACKAGE,
     SWITCHABLE_KINDS,
+    UPDATABLE_KINDS,
     ListItemInfo,
     RepoListInfo,
     installed_versions,
@@ -277,3 +279,120 @@ def error_text(error: BaseException) -> str:
         message = explain_http_error(error) or message
     notes: Any = getattr(error, "__notes__", ())
     return "\n".join((message, *notes))
+
+
+# --- install panel --------------------------------------------------------------------
+
+
+class PanelState(StrEnum):
+    """States of the install panel."""
+
+    EDITING = "editing"
+    CHECKING = "checking"
+    CHECKED = "checked"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+
+
+_TRANSITIONS: dict[tuple[PanelState, str], PanelState] = {
+    **{(state, "edit"): PanelState.EDITING for state in PanelState if state not in {PanelState.CHECKING, PanelState.RUNNING}},
+    **{(state, "check"): PanelState.CHECKING for state in PanelState if state not in {PanelState.CHECKING, PanelState.RUNNING}},
+    (PanelState.CHECKING, "checked"): PanelState.CHECKED,
+    (PanelState.CHECKING, "failed"): PanelState.FAILED,
+    (PanelState.CHECKED, "run"): PanelState.RUNNING,
+    (PanelState.RUNNING, "done"): PanelState.DONE,
+    (PanelState.RUNNING, "failed"): PanelState.FAILED,
+    (PanelState.RUNNING, "cancelled"): PanelState.CHECKED,
+}
+
+
+def panel_transition(state: PanelState, event: str) -> PanelState:
+    """Return the panel state after ``event``.
+
+    Events: ``edit``, ``check``, ``checked``, ``run``, ``done``, ``failed``, and ``cancelled`` (a
+    cancelled download returns to the checked result). Editing returns to
+    :attr:`PanelState.EDITING` and clears the result, so every action follows a check of the
+    current inputs; nothing can be edited or checked while a check or action runs.
+
+    :raises ValueError: for an event the state does not accept.
+    """
+    try:
+        return _TRANSITIONS[(state, event)]
+    except KeyError:
+        raise ValueError(f"The install panel cannot {event} while {state}") from None
+
+
+DOWNLOAD = "download"
+"""Download the checked asset only, as ``gtr download``."""
+INSTALL = "install"
+"""Install the checked asset as the app's first version, as ``gtr install -D``."""
+UPDATE = "update"
+"""Install it as the new version, as ``gtr install --update -D``."""
+SIDE_BY_SIDE = "side_by_side"
+"""Install it beside the installed versions, inactive."""
+SWITCH = "switch"
+"""Make the installed checked tag active, as ``gtr switch``."""
+
+ACTION_LABELS = {
+    DOWNLOAD: "Download",
+    INSTALL: "Install",
+    UPDATE: "Update",
+    SIDE_BY_SIDE: "Install side by side",
+    SWITCH: "Switch",
+}
+
+
+@dataclass(frozen=True)
+class Offer:
+    """What the install panel offers after a check: actions, or a notice explaining why none."""
+
+    actions: tuple[str, ...] = ()
+    notice: str | None = None
+
+
+def carry_over(app: AppView | None) -> VersionView | None:
+    """Return the installed version whose settings an update keeps: the active one, else the newest."""
+    if app is None or not app.installed:
+        return None
+    return app.active or app.installed[0]
+
+
+def checks_as_update(app: AppView | None) -> bool:
+    """Whether the panel checks and installs as an update: the app has a version an update can follow.
+
+    Kinds that cannot be updated (wheels in a virtual environment, app bundles, Windows installers)
+    are installed as new versions instead.
+    """
+    version = carry_over(app)
+    return version is not None and version.kind in UPDATABLE_KINDS | {INSTALL_SYSTEM_PACKAGE}
+
+
+def offered_actions(report: Mapping[str, Any], app: AppView | None, asset: str | None) -> Offer:
+    """Return the actions that fit a check ``report`` (``AssetResolution.report()``) and the app's versions.
+
+    ``asset`` is the file the actions would download: the selected asset, the one picked among tied
+    candidates, or the source archive; ``None`` while nothing fits or a tie is not picked yet.
+    """
+    if asset is None:
+        if report.get("result") == "ambiguous":
+            return Offer(notice="Several assets fit equally: pick one in the list.")
+        return Offer(notice="No asset fits this machine; the reasons are listed above.")
+    tag = tag_dir_name(str(report["release"]))
+    installed = [version for version in (app.installed if app is not None else ()) if version.tag == tag]
+    key = app.repo_key if app is not None else ""
+    if installed:
+        version = installed[0]
+        if version.state == ACTIVE:
+            return Offer(notice=f"{key} {tag} is installed and active; nothing to do.")
+        if version.state == MISSING:
+            return Offer(notice=f"{key} {tag} is recorded but its directory is gone; uninstall it first (u).")
+        if not version.switchable:
+            return Offer(notice=f"{key} {tag} is already installed as a {version.kind} install.")
+        return Offer(actions=(DOWNLOAD, SWITCH), notice=f"{key} {tag} is installed but inactive.")
+    if not checks_as_update(app):
+        return Offer(actions=(DOWNLOAD, INSTALL))
+    carried = carry_over(app)
+    if carried is not None and carried.switchable:
+        return Offer(actions=(DOWNLOAD, UPDATE, SIDE_BY_SIDE))
+    return Offer(actions=(DOWNLOAD, UPDATE))

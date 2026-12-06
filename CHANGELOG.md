@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `gtr` without a command on an interactive terminal opens an interactive interface: browse installed and downloaded apps by provider and owner, see each version's state (active, installed, downloaded only, missing), kind, channel, origin, and launchers, and switch (`s`/Enter), uninstall a version (`u`) or the app (`U`), delete a downloaded-only version (`x`), or clean the app's unused downloads (`c`) with the same rules and results as the CLI. Destructive actions ask for confirmation; system package versions show the removal command with copy and confirm actions. Without a terminal, or with `--yaml`, bare `gtr` stays a usage error (exit 2).
 - Textual is a direct dependency (`textual>=8,<9`); it was already installed through Confease.
+- Install panel in the interactive interface (`i`): check a release target, URL, or local file (with its `--from` release and origin) without side effects, pick among tied assets, then Download, Install, Update, Install side by side, or Switch, with launcher names asked in a dialog, cancellable download progress, pip/pipx/installer output in the Messages pane, and the `.deb`/`.rpm` handoff with Copy and Confirm install.
+- Library hooks for front ends: `choose_links=` on `install()`, `install_from_url()`, and `update()` (asked instead of the terminal); `install_from_url(expect_asset=)` installs exactly a checked asset or refuses before downloading; `resolution_names()`, `check_install_source()`, `check_install_options()`, and `gtr.remotes.parse_from_target()`; `gtr.ui.use_reporter()` routes progress, spinners, and child process output to a front end, and a cancellable download raises `gtr.ui.Cancelled`.
 
 ## [0.4.0] - 2026-12-06
 

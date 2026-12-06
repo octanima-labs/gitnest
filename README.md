@@ -55,6 +55,30 @@ Library calls print nothing and show no progress. gtr reports its steps through
 the standard `logging` module under the `gtr` logger (a `NullHandler` keeps it
 silent by default); configure logging to see them.
 
+Front ends that own the terminal use these hooks, so gtr never reads stdin or
+writes to the terminal under them:
+
+```python
+from gtr import check_install_source, install, install_from_url, resolve_install_url, resolution_names, ui
+from gtr.remotes import parse_from_target
+
+def choose(destination, executables, repo):  # instead of the terminal question
+    return [(repo, executables[0])]          # (launcher name, executable) pairs; [] for none
+
+with ui.use_reporter(my_reporter):  # progress(), spinner(), process_output(): see gtr.ui.Reporter
+    plan = resolve_install_url('github/owner/repo')               # what would be installed
+    install_from_url('github/owner/repo', choose_links=choose,
+                     expect_asset=resolution_names(plan)[0])      # exactly that, or ValueError
+    source = check_install_source('tool.AppImage', untrusted=True,
+                                  **dict(zip(('provider', 'owner', 'repo', 'tag'),
+                                             parse_from_target('direct/acme/tool/1.2'))))
+    install(source.path, untrusted=True, provider=source.provider, owner=source.owner,
+            repo=source.repo, tag=source.tag, choose_links=choose)
+```
+
+A cancellable download raises `gtr.ui.Cancelled` once the reporter's progress
+handle reports `cancelled`; no partial file is left and nothing is recorded.
+
 ### CLI usage
 
 Start with help, then explore a command:
@@ -165,6 +189,7 @@ switch appear on top with the `gtr switch` command that completes it.
 | `U` | Uninstall the app, every installed version (`gtr uninstall NAME -y`) |
 | `x` | Delete the selected downloaded-only version (`gtr clean NAME --tag TAG -y`) |
 | `c` | Clean the app's unused downloads (`gtr clean NAME -y`) |
+| `i` | Open the install panel, prefilled with the selected app |
 | `/` | Filter apps by any part of `PROVIDER/OWNER/REPO`; Escape clears it |
 | `r` | Refresh from `APP_DIR` |
 | `?` | Show every key |
@@ -181,10 +206,48 @@ responsive, shows the running operation, and starts no other until it ends.
 gtr's messages appear in the Messages pane; failures show the error and its
 notes and leave the interface open.
 
+#### Install panel
+
+`i` opens the install panel. It has two modes:
+
+- **Release target**: a target or URL, as `gtr install -D` takes, with options for
+  pre-releases, asset kind (`--ext`), asset-name filters (`--asset-name`, space
+  separated, `^` excludes), pipx and its suffix, keeping the source, and ignoring
+  the platform. A `direct/...` target switches to local file mode, since direct
+  apps are downloaded manually.
+- **Local file**: a file path, the release it belongs to (`PROVIDER/OWNER/REPO/TAG`,
+  as `--untrusted --from`; empty for files inside `APP_DIR`), and an optional
+  origin (`--origin`).
+
+Enter in a field (or Check) checks without downloading or changing anything, like
+`--dry-run`: the release, channel, platform, every asset with its status and
+reason, and the preference that decided. When several assets fit equally, pick one
+with Enter in the list. Editing anything clears the result until the next check.
+The check then offers only what fits:
+
+| Situation | Actions |
+| --- | --- |
+| The app is not installed | Download, Install |
+| Other versions are installed | Download, Update (install beside and make it active), Install side by side (inactive); pipx and system packages offer Update only |
+| The checked tag is installed but inactive | Download, Switch |
+| The checked tag is installed and active | a notice, no action |
+| Nothing fits | the reasons, no action |
+
+Actions install exactly the checked asset; if the release changed since the check
+(for example a new latest release), gtr refuses before downloading and asks for a
+new check. A new install asks which executables get launchers, as the CLI does;
+choosing none installs without launchers. Downloads show size and speed and can be
+cancelled with Escape or Cancel, leaving no partial file and no record; extraction
+and running processes are shown but cannot be cancelled. The output of pip, pipx,
+and installers goes to the Messages pane. A `.deb` or `.rpm` is downloaded and the
+panel shows the install-and-confirm command, with Copy and Confirm install (which
+records the package once the package manager installed it); gtr never runs `sudo`.
+Results and failures (with the kept download and the retry command) appear in the
+panel, and the app list then selects the app.
+
 The interface needs stdin and stdout on a terminal, works in 80×24, and honors
 `NO_COLOR`. Without a terminal, or with `--yaml`, `gtr` without a command stays
 a usage error (exit status 2), so scripts and programs keep using the commands.
-Installing and updating are done with `gtr install`.
 
 ### Output, progress, and verbosity
 

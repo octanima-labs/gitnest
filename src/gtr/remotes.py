@@ -475,6 +475,25 @@ def format_target(provider: str, owner: str, repo: str, tag: str | None = None) 
     return "/".join(parts)
 
 
+def parse_from_target(text: str) -> tuple[str, str, str, str]:
+    """Parse the release a local file belongs to, ``PROVIDER/OWNER/REPO/TAG`` (``--from``).
+
+    Returns provider, owner, repository, and tag. Nested GitLab groups use the ``/-/`` form of
+    :meth:`Remote.parse_release_target`.
+
+    :raises ValueError: for a URL, a selector, a missing tag, or an unknown provider.
+    """
+    if Remote.is_url(text):
+        raise ValueError(f"--from takes a release target PROVIDER/OWNER/REPO/TAG, not a URL: {text}")
+    target = Remote.parse_release_target(text)
+    if target.ext is not None or target.pattern is not None or text.endswith("/*"):
+        raise ValueError(f"--from names a release, not an asset; drop the selector: {text}")
+    if target.tag is None:
+        raise ValueError(f"--from needs a tag: PROVIDER/OWNER/REPO/TAG, got {text}")
+    owner, repo = target.remote._repo_path()
+    return target.remote.name or GITHUB, owner, repo, target.tag
+
+
 def release_dir(app_dir: Path, provider: str, owner: str, repo: str, tag: str) -> Path:
     """Return ``app_dir/provider/owner-dir/repo/tag-dir``, validating every segment.
 
@@ -1010,7 +1029,8 @@ class ReleaseRemote(Remote):
         """Download ``url`` to ``path`` with a progress bar; ``path`` appears only once complete.
 
         Chunks go to ``path.part``, which replaces ``path`` at the end and is removed on any
-        failure or interruption.
+        failure or interruption, including :class:`gtr.ui.Cancelled` when a reporter cancels the
+        download.
         """
         partial = path.with_name(f"{path.name}{PARTIAL_SUFFIX}")
         log.debug("GET %s", url)
@@ -1019,7 +1039,7 @@ class ReleaseRemote(Remote):
                 response.raise_for_status()
                 length = response.headers.get("Content-Length")
                 total = int(length) if length and length.isdigit() else size or None
-                with partial.open("wb") as file, ui.progress_bytes(path.name, total) as advance:
+                with partial.open("wb") as file, ui.progress_bytes(path.name, total, cancellable=True) as advance:
                     for chunk in response.iter_content(DOWNLOAD_CHUNK_SIZE):
                         file.write(chunk)
                         advance(len(chunk))

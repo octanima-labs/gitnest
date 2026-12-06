@@ -1240,20 +1240,20 @@ def test_download_streams_large_content_with_progress(monkeypatch, tmp_path) -> 
     _archive_release()
     body = bytes(range(256)) * (3 * remotes.DOWNLOAD_CHUNK_SIZE // 256 + 7)
     responses.get(ZIPBALL_URL, body=body, status=200, auto_calculate_content_length=True)
-    recorded: list[tuple[str, int | None, int]] = []
+    recorded: list[tuple[str, int | None, int, bool]] = []
 
     @contextmanager
-    def progress(description, total):
+    def progress(description, total, *, cancellable=False):
         received = [0]
         yield lambda count: received.__setitem__(0, received[0] + count)
-        recorded.append((description, total, received[0]))
+        recorded.append((description, total, received[0], cancellable))
 
     monkeypatch.setattr(remotes.ui, "progress_bytes", progress)
 
     result = Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", ".zip")
 
     assert result.path.read_bytes() == body
-    assert recorded == [("v1.0.0.zip", len(body), len(body))]
+    assert recorded == [("v1.0.0.zip", len(body), len(body), True)]
     assert list(result.path.parent.iterdir()) == [result.path]
 
 

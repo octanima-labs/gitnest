@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable, Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, ClassVar, TypeVar
 
@@ -75,7 +77,7 @@ LEVEL_MARKS = {
 """Level prefixes of the log pane, the same symbols the CLI prints on stderr."""
 
 MAIN_ACTIONS = frozenset(
-    {"switch", "uninstall", "uninstall_app", "delete", "clean", "filter", "refresh", "help"}
+    {"switch", "uninstall", "uninstall_app", "delete", "clean", "filter", "refresh", "help", "install"}
 )
 """Actions of the main screen; dialogs on top of it disable them."""
 
@@ -100,6 +102,77 @@ class PaneHandler(logging.Handler):
             self.app.write_log(record_line(record))
         except Exception:  # noqa: BLE001  a log record must never break the operation that emits it
             self.handleError(record)
+
+
+class ProgressState:
+    """One progress of the reporter, updated from a worker thread and drawn by the UI."""
+
+    UPDATE_INTERVAL = 0.1
+
+    def __init__(self, app: GtrApp, description: str, total: int | None, cancellable: bool) -> None:
+        self.app = app
+        self.description = description
+        self.total = total
+        self.cancellable = cancellable
+        self.completed = 0
+        self.started = time.monotonic()
+        self._drawn = 0.0
+        self._cancel = threading.Event()
+
+    def advance(self, count: int) -> None:
+        self.completed += count
+        now = time.monotonic()
+        if now - self._drawn >= self.UPDATE_INTERVAL:
+            self._drawn = now
+            self.app.on_ui(self.app.show_progress, self)
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel.is_set()
+
+    def cancel(self) -> None:
+        """Ask the download to stop; its next chunk raises :class:`gtr.ui.Cancelled`."""
+        self._cancel.set()
+
+    @property
+    def speed(self) -> float:
+        """Bytes per second so far."""
+        elapsed = time.monotonic() - self.started
+        return self.completed / elapsed if elapsed > 0 else 0.0
+
+    def text(self) -> str:
+        """``NAME  1.2 MiB / 5.0 MiB  800.0 KiB/s``."""
+        size = ui.format_size(self.completed)
+        if self.total:
+            size = f"{size} / {ui.format_size(self.total)}"
+        return f"{self.description}  {size}  {ui.format_size(int(self.speed))}/s"
+
+
+class TuiReporter:
+    """:class:`gtr.ui.Reporter` of the terminal UI: progress, running processes, and their output."""
+
+    def __init__(self, app: GtrApp) -> None:
+        self.app = app
+
+    @contextmanager
+    def progress(self, description: str, total: int | None, cancellable: bool) -> Iterator[ProgressState]:
+        state = ProgressState(self.app, description, total, cancellable)
+        self.app.on_ui(self.app.show_progress, state)
+        try:
+            yield state
+        finally:
+            self.app.on_ui(self.app.show_progress, None)
+
+    @contextmanager
+    def spinner(self, description: str) -> Iterator[None]:
+        self.app.on_ui(self.app.show_activity, description)
+        try:
+            yield
+        finally:
+            self.app.on_ui(self.app.show_activity, None)
+
+    def process_output(self, line: str) -> None:
+        self.app.write_log(Text(f"    {line}", style="dim"))
 
 
 class VersionTable(DataTable[str | Text]):
@@ -179,6 +252,7 @@ class GtrApp(App[None]):
         Binding("U", "uninstall_app", "Uninstall app", show=False),
         Binding("x", "delete", "Delete"),
         Binding("c", "clean", "Clean"),
+        Binding("i", "install", "Install"),
         Binding("slash", "filter", "Filter", key_display="/"),
         Binding("r", "refresh", "Refresh", show=False),
         Binding("question_mark", "help", "Help", key_display="?"),
@@ -196,6 +270,11 @@ class GtrApp(App[None]):
         self._pending: list[threading.Event] = []
         self._early: list[Text] = []
         self._closed = False
+        self._scopes = ExitStack()
+        self.progress: ProgressState | None = None
+        """The download or extraction in progress, or ``None``."""
+        self.activity: str | None = None
+        """The process or request running now (pipx, pip, an installer, an API query), or ``None``."""
         self._app_key: str | None = None
         self._version_key: str | None = None
 
@@ -223,6 +302,8 @@ class GtrApp(App[None]):
 
     def on_mount(self) -> None:
         self._ui_thread = threading.get_ident()
+        # Progress, spinners, and process output of the library go to the UI while it runs.
+        self._scopes.enter_context(ui.use_reporter(TuiReporter(self)))
         for line in self._early:
             self.write_log(line)
         self._early.clear()
@@ -237,6 +318,7 @@ class GtrApp(App[None]):
 
     def on_unmount(self) -> None:
         self._closed = True
+        self._scopes.close()
         # A worker waiting for a dialog answer must not keep the process alive after the UI ends.
         for answered in self._pending:
             answered.set()
@@ -400,8 +482,46 @@ class GtrApp(App[None]):
             self._early.append(line)
         elif threading.get_ident() == self._ui_thread:
             self.query_one("#log", RichLog).write(line)
+            for screen in self.screen_stack[1:]:  # the install panel keeps its own copy
+                for pane in screen.query("#panel-log").results(RichLog):
+                    pane.write(line)
         elif self.is_running:
             self.call_from_thread(self.write_log, line)
+
+    def on_ui(self, callback: Callable[..., Any], *args: Any) -> None:
+        """Run ``callback`` on the UI thread: now when already there, else through ``call_from_thread``."""
+        if self._closed or self._ui_thread is None:
+            return
+        if threading.get_ident() == self._ui_thread:
+            callback(*args)
+        elif self.is_running:
+            self.call_from_thread(callback, *args)
+
+    def show_progress(self, state: ProgressState | None) -> None:
+        """Draw the reporter's progress, or remove it with ``None``."""
+        self.progress = state
+        self._render_status()
+
+    def show_activity(self, description: str | None) -> None:
+        """Show the process or request that runs now, or remove it with ``None``."""
+        self.activity = description
+        self._render_status()
+
+    def _render_status(self) -> None:
+        busy = self.busy
+        status: str | None
+        if self.progress is not None:
+            status = self.progress.text()
+        elif self.activity is not None:
+            status = self.activity
+        else:
+            status = busy
+        pane = self.query_one("#log", RichLog)
+        pane.border_subtitle = f"⏳ {status}…" if busy and status else ""
+        for screen in self.screen_stack[1:]:
+            updater = getattr(screen, "show_status", None)
+            if updater is not None:
+                updater(self.progress, self.activity)
 
     def _report_error(self, error: BaseException) -> None:
         text = error_text(error)
@@ -413,33 +533,56 @@ class GtrApp(App[None]):
         self.notify(reason, severity="warning", markup=False)
 
     def watch_busy(self, busy: str | None) -> None:
-        pane = self.query_one("#log", RichLog)
-        pane.border_subtitle = f"⏳ {busy}…" if busy else ""
+        self._render_status()
 
     # --- background operations --------------------------------------------------------
 
-    def run_operation(self, description: str, job: Callable[[], Result], done: Callable[[Result], None]) -> None:
+    def run_operation(
+        self,
+        description: str,
+        job: Callable[[], Result],
+        done: Callable[[Result], None],
+        failed: Callable[[BaseException], None] | None = None,
+    ) -> bool:
         """Run ``job`` in a worker thread and pass its result to ``done`` on the UI thread.
 
-        Only one operation runs at a time: while one runs, others are refused with a notification.
-        A failure shows its message and notes; either way the model is reloaded afterwards.
+        Only one operation runs at a time: while one runs, others are refused with a notification
+        and ``False`` is returned. A failure shows its message and notes, then calls ``failed``; a
+        cancelled download is reported as information and also calls ``failed``. Either way the model
+        is reloaded afterwards.
         """
         if self.busy is not None:
             self._refuse(f"Wait: {self.busy} is still running.")
-            return
+            return False
         self.busy = description
-        self._operate(job, done)
+        self._operate(job, done, failed)
+        return True
 
     @work(thread=True, exclusive=True, group="gtr")
-    def _operate(self, job: Callable[[], Result], done: Callable[[Result], None]) -> None:
+    def _operate(
+        self,
+        job: Callable[[], Result],
+        done: Callable[[Result], None],
+        failed: Callable[[BaseException], None] | None,
+    ) -> None:
         try:
             result = job()
+        except ui.Cancelled as error:
+            self._from_worker(self._report_cancelled, error)
+            if failed is not None:
+                self._from_worker(failed, error)
         except Exception as error:  # noqa: BLE001  the worker boundary: failures are shown, the UI stays open
             self._from_worker(self._report_error, error)
+            if failed is not None:
+                self._from_worker(failed, error)
         else:
             self._from_worker(done, result)
         finally:
             self._from_worker(self._finished)
+
+    def _report_cancelled(self, error: ui.Cancelled) -> None:
+        log.info("%s; nothing was saved.", error)
+        self.notify(f"{error}; nothing was saved.", markup=False)
 
     def _from_worker(self, callback: Callable[..., Any], *args: Any) -> None:
         if self.is_running:
@@ -474,6 +617,17 @@ class GtrApp(App[None]):
         app = self.selected_app()
         label = app.repo_key if app is not None else repo
         return self.ask(LaunchersDialog(label, destination, candidates, repo)) or ()
+
+    def choose_install_launchers(
+        self, destination: Path, candidates: Sequence[Path], repo: str
+    ) -> tuple[tuple[str, Path], ...]:
+        """``choose_links`` callback of installs: ask in a dialog; none (or Escape) installs without launchers."""
+        return self.ask(LaunchersDialog(repo, destination, candidates, repo, install=True)) or ()
+
+    def prefer_app(self, repo_key: str) -> None:
+        """Select ``repo_key`` in the app tree at the next reload (the app an install just changed)."""
+        self._app_key = repo_key
+        self._version_key = None
 
     # --- actions ----------------------------------------------------------------------
 
@@ -671,6 +825,13 @@ class GtrApp(App[None]):
         if info.paths:
             log.log(ui.SUCCESS, "Freed %s in %d path(s)", ui.format_size(info.freed), len(info.paths))
         _log_notes(info.notes)
+
+    def action_install(self) -> None:
+        """Open the install panel, prefilled with the selected app."""
+        from .install import InstallScreen
+
+        app = self.selected_app()
+        self.push_screen(InstallScreen(app.repo_key if app is not None else ""))
 
     def action_filter(self) -> None:
         """Move the focus to the app filter."""
