@@ -141,9 +141,11 @@ def install_handoff_command(
     return f"{install_command(manager, path)} && {confirm_install_command(path, context, origin=origin)}"
 
 
+def confirm_uninstall_command(repo_key: str, install_id: str) -> str:
+    """Return ``gtr uninstall --confirm PROVIDER/OWNER/REPO --id ID``, which deletes the record."""
+    return f"gtr uninstall --confirm {shlex.quote(repo_key)} --id {shlex.quote(install_id)}"
+
+
 def uninstall_handoff_command(manager: str, name: str, repo_key: str, install_id: str) -> str:
-    """Return ``<remove> && gtr uninstall --confirm PROVIDER/OWNER/REPO --id ID``."""
-    return (
-        f"{remove_command(manager, name)} && gtr uninstall --confirm "
-        f"{shlex.quote(repo_key)} --id {shlex.quote(install_id)}"
-    )
+    """Return ``<remove> && <confirm>`` so the confirmation runs only if the removal succeeds."""
+    return f"{remove_command(manager, name)} && {confirm_uninstall_command(repo_key, install_id)}"

@@ -120,7 +120,9 @@ class UninstallInfo:
     pipx_exit_code: int | None = None
     metadata_removed: bool = False
     notes: tuple[str, ...] = ()
-    handoff_command: str | None = None
+    handoff: HandoffInfo | None = None
+    """For a ``system_package`` record without ``confirm``: the package and the remove-and-confirm
+    commands; the record is kept and ``metadata_removed`` is false. ``None`` otherwise."""
 
 
 @dataclass(frozen=True)
@@ -167,11 +169,21 @@ class DownloadInstallInfo:
 
 @dataclass(frozen=True)
 class HandoffInfo:
-    """A system package install left to the user: run ``command`` to install and confirm."""
+    """A system package install or removal left to the user or the calling program.
+
+    Run ``command`` to install (or remove) the package and then confirm, or run the
+    privileged step with your own tooling and then ``confirm_command`` alone. All
+    fields belong to the CLI ``--yaml`` contract.
+    """
 
     package_manager: str
+    """``apt``, ``dnf``, or ``zypper``."""
     command: str
+    """The package manager step joined with ``&&`` to ``confirm_command``."""
     confirm_command: str
+    """The ``gtr install --confirm`` or ``gtr uninstall --confirm`` command alone."""
+    package_name: str | None = None
+    """The recorded package name; set for uninstall handoffs, ``None`` for install handoffs."""
 
 
 @dataclass(frozen=True)
@@ -1573,6 +1585,12 @@ def _system_package_uninstall_check(
         raise ValueError(f"System package record {record.id} lacks package details")
     if not confirm:
         command = syspkg.uninstall_handoff_command(manager, package, record.repo_key, record.id)
+        handoff = HandoffInfo(
+            package_manager=manager,
+            command=command,
+            confirm_command=syspkg.confirm_uninstall_command(record.repo_key, record.id),
+            package_name=package,
+        )
         return UninstallInfo(
             name=name,
             provider=record.provider,
@@ -1584,7 +1602,7 @@ def _system_package_uninstall_check(
             keep_source=keep_source,
             metadata_removed=False,
             notes=(f"gtr does not remove system packages. Run: {command}",),
-            handoff_command=command,
+            handoff=handoff,
         )
     remaining = syspkg.installed_versions(package, syspkg.MANAGER_KINDS[manager])
     if remaining:
@@ -1618,7 +1636,8 @@ def uninstall(
     nothing is removed.
 
     For ``system_package`` records, gtr never removes the package: without
-    ``confirm`` it returns the remove-and-confirm command in ``handoff_command``
+    ``confirm`` it returns a :class:`HandoffInfo` in ``handoff`` (package manager,
+    package name, remove-and-confirm ``command``, and ``confirm_command`` alone)
     and keeps the record; with ``confirm`` it requires the package to be gone,
     then removes the record and (unless ``keep_source``) its directory.
     """

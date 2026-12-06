@@ -15,7 +15,7 @@ import pytest
 import responses
 import yaml
 
-from gtr import DownloadInfo, InstallInfo, ReleaseInfo, install, install_from_url, list_apps, resolve_install_url
+from gtr import DownloadInfo, HandoffInfo, InstallInfo, ReleaseInfo, install, install_from_url, list_apps, resolve_install_url
 from gtr import confirm_system_package, platforms, remotes, syspkg, uninstall, update, utils
 from gtr.platforms import Platform
 from gtr.syspkg import PackageInfo
@@ -2764,8 +2764,12 @@ def test_uninstall_system_package_hands_off_then_confirms(monkeypatch, tmp_path)
     handoff = uninstall("apple/swift-protobuf")
 
     assert handoff.metadata_removed is False
-    assert handoff.handoff_command == (
-        f"sudo apt remove app && gtr uninstall --confirm github/apple/swift-protobuf --id {shlex.quote(record_id)}"
+    confirm = f"gtr uninstall --confirm github/apple/swift-protobuf --id {shlex.quote(record_id)}"
+    assert handoff.handoff == HandoffInfo(
+        package_manager="apt",
+        command=f"sudo apt remove app && {confirm}",
+        confirm_command=confirm,
+        package_name="app",
     )
     assert len(_records(app_dir)) == 1
 

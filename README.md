@@ -107,6 +107,7 @@ gtr list [-i|--installed]
 
 gtr ensurepath
 gtr config
+gtr [--yaml] --version
 
 SELECTION: [--ext EXT] [--os OS] [--arch ARCH] [--asset-name SUBSTR ...] [--dry-run]
 ```
@@ -130,7 +131,9 @@ URLs, or commit IDs with `--repo PROVIDER/OWNER/REPO`.
 > `--url`, or (for `tag`/`release`) `--repo`. Write `gtr release get github/OWNER/REPO/TAG`
 > instead of `--owner OWNER --repo REPO TAG`, and `gtr track --repo github/OWNER/REPO SHA`.
 
-`--yaml` also works before the top-level command (`gtr --yaml list`).
+`--yaml` also works before the top-level command (`gtr --yaml list`). The
+documented fields of every YAML document, their stability rule, and the exit
+statuses are in [YAML output](#yaml-output).
 `track --output PATH` writes CSV **and** prints results; an existing CSV is overwritten.
 
 ### Output, progress, and verbosity
@@ -154,6 +157,326 @@ indicators; `-v/--verbose` adds debug detail such as requested URLs and written
 or removed files. Both work before or after the command name
 (`gtr -q install ...` or `gtr install -q ...`) and cannot be combined.
 
+### YAML output
+
+`--yaml` turns gtr into a CLI API for other programs. This reference describes
+**YAML schema 1**. Check it once per session with `gtr --yaml --version`:
+
+```sh
+$ gtr --yaml --version
+version: 0.3.0
+yaml_schema: 1
+```
+
+`gtr --version` alone prints `gtr 0.3.0`.
+
+**Stability rule.** Every `--yaml` document belongs to one numbered schema.
+Within a schema number, later gtr releases keep every field documented below
+with the same name, nesting, type, and meaning. A release may add fields without
+changing the number. Renaming, removing, retyping, or changing the meaning of a
+documented field raises the schema number, and the changelog lists that release
+as breaking. Fields this reference does not list (for example `process_id`,
+`pipx_process_id`, `verified_paths`, or an asset's `id` and timestamps) are
+informational and can change in any release.
+
+**Outcomes.** The exit status is the outcome:
+
+| Exit | Meaning | stdout |
+|---|---|---|
+| `0` | Success, including a `.deb`/`.rpm` handoff that records nothing | Exactly one YAML document |
+| `1` | Command failure | Empty; the error goes to stderr |
+| `2` | Usage error | Empty; the usage text goes to stderr |
+| `130` | Interrupted (Ctrl-C) | Empty |
+
+A system-package handoff is recognized by the `handoff` key in the
+`install -D` and `uninstall` documents, not by the exit status. To run the
+privileged step with your own tooling, install `download.path` (or remove
+`handoff.package_name`) with `handoff.package_manager`, then run
+`handoff.confirm_command`.
+
+**Notation.** `a.b` is key `b` inside mapping `a`; `a[].b` is key `b` in each
+item of list `a`; the items of a list document are `[]`. Documented keys are
+always present unless the table says otherwise, and their value may be `null`
+where the type says so. Paths are absolute path strings; dates are ISO 8601
+strings as the provider reports them.
+
+#### Version
+
+`gtr --yaml --version` (or `gtr --version --yaml`): a mapping.
+
+| Key | Type | Description |
+|---|---|---|
+| `version` | string | The gtr version, such as `'0.3.0'` |
+| `yaml_schema` | integer | The schema number of every `--yaml` document |
+
+#### Commits
+
+`gtr track --yaml ...`: a list with one item per commit.
+
+| Key | Type | Description |
+|---|---|---|
+| `[].sha` | string | Full commit ID |
+| `[].message` | string | Commit message |
+| `[].date` | string | Commit date |
+
+#### Tags
+
+`gtr tag --yaml list|latest|get TARGET`: a list with one item per tag (one for `latest` and `get`).
+
+| Key | Type | Description |
+|---|---|---|
+| `[].name` | string | Tag name |
+| `[].sha` | string | Commit ID the tag points to |
+| `[].url` | string | URL of the tagged commit (API URL on GitHub, web page on GitLab) |
+
+#### Releases
+
+`gtr release --yaml list|latest|get TARGET`: a list (one item for `latest` and
+`get`) whose items are [Release](#release) mappings, so `[].tag_name` is each
+release's tag.
+
+#### Release
+
+A release, as found in [Releases](#releases) items and the `release` key of [Download](#download).
+
+| Key | Type | Description |
+|---|---|---|
+| `id` | integer or null | Provider release ID; `null` on GitLab |
+| `tag_name` | string | Release tag |
+| `name` | string or null | Release title |
+| `url` | string | Release page URL |
+| `created_at` | string or null | Creation date |
+| `published_at` | string or null | Publication date |
+| `classification` | string | `stable`, `prerelease`, `draft`, or `upcoming` |
+| `assets` | list | Release files; each item is an [Asset](#asset) |
+
+#### Asset
+
+A release file.
+
+| Key | Type | Description |
+|---|---|---|
+| `name` | string | File name, used for selection and saving |
+| `size` | integer or null | Size in bytes; `null` on GitLab |
+| `download_url` | string | Browser download URL |
+| `content_type` | string or null | MIME type reported by the provider |
+| `label` | string or null | Provider display label when it differs from `name` |
+
+#### Selection inputs
+
+The inputs used to choose an asset, as stored in install records.
+
+| Key | Type | Description |
+|---|---|---|
+| `os` | string or null | Target OS: `linux`, `windows`, or `macos` |
+| `arch` | string or null | Target architecture, such as `x86_64` or `arm64` |
+| `libc` | string or null | Linux libc: `gnu` or `musl` |
+| `ext` | string or null | Requested asset kind, such as `.tar.gz` |
+| `filters` | list of strings | `--asset-name` filters |
+| `pattern` | string or null | Asset-name pattern from the release target |
+| `source_url` | string or null | URL or release target the user installed from |
+| `channel` | string or null | `stable` or `prerelease`; `null` in records written before channels (read as stable) |
+
+#### Download
+
+`gtr download --yaml TARGET`: a mapping.
+
+| Key | Type | Description |
+|---|---|---|
+| `path` | path | The saved file |
+| `filename` | string | File name |
+| `tag_name` | string | Release tag |
+| `source` | string | `asset` or `archive` (source archive) |
+| `source_url` | string | Browser URL of the file |
+| `size` | integer | Size in bytes |
+| `reused` | boolean | `true` when an existing file was kept instead of downloaded |
+| `selection` | mapping or null | [Selection inputs](#selection-inputs) |
+| `release` | mapping | The [Release](#release) |
+| `asset` | mapping or null | The [Asset](#asset); `null` for a source archive |
+
+#### Dry-run report
+
+`gtr download --yaml --dry-run TARGET` and `gtr install --yaml -D --dry-run TARGET`: a mapping.
+
+| Key | Type | Description |
+|---|---|---|
+| `release` | string | Release tag |
+| `channel` | string or null | `stable` or `prerelease` |
+| `platform` | mapping or null | Target platform; `null` when the target names a file |
+| `platform.os` | string | Target OS |
+| `platform.arch` | string | Target architecture |
+| `platform.libc` | string or null | Linux libc |
+| `ext` | string or null | Requested asset kind |
+| `pattern` | string or null | Asset-name pattern |
+| `filters` | list of strings | `--asset-name` filters |
+| `result` | string | `selected`, `exact`, `source_archive`, `ambiguous`, or `no_match` |
+| `selected` | string or null | Name of the asset that would be downloaded |
+| `candidates` | list of strings | Assets that fit; several mean `ambiguous` |
+| `source_url` | string or null | Source archive URL when `result` is `source_archive` |
+| `preference` | string or null | Preferred extension that decided the selection |
+| `variant` | string or null | Preferred variant that broke a tie |
+| `ignored_preferences` | list of strings | Preferences for other operating systems |
+| `preference_notes` | list of strings | Preferences skipped on this machine, with the reason |
+| `assets` | list | Every release asset with its decision |
+| `assets[].name` | string | Asset name |
+| `assets[].label` | string or null | Provider display label |
+| `assets[].status` | string | `selected`, `candidate`, or `excluded` |
+| `assets[].reason` | string or null | Why the asset was excluded |
+
+#### Download and install
+
+`gtr install --yaml -D TARGET` (also with `--update`): a mapping with `download`
+and exactly one of `install`, `update`, or `handoff`.
+
+| Key | Type | Description |
+|---|---|---|
+| `download` | mapping | Always present |
+| `download.path` | path | The downloaded file; for a handoff, the package to install |
+| `download.filename` | string | File name |
+| `download.tag` | string | Release tag |
+| `download.source` | string | `asset` or `archive` |
+| `download.source_url` | string | Browser URL of the file, recorded as the install origin |
+| `download.size` | integer | Size in bytes |
+| `download.reused` | boolean | `true` when an existing file was kept |
+| `download.selection` | mapping or null | [Selection inputs](#selection-inputs) |
+| `install` | mapping | Present for a new install: the [Install result](#install-result) |
+| `update` | mapping | Present for an update: the [Update result](#update-result) |
+| `handoff` | mapping | Present when a `.deb`/`.rpm` was selected: the [Handoff](#handoff); nothing is recorded |
+
+#### Install result
+
+`gtr install --yaml PATH` and `gtr install --yaml --confirm PATH`: a mapping.
+
+| Key | Type | Description |
+|---|---|---|
+| `source_path` | path | The installed file |
+| `destination` | path | The `APP_DIR/PROVIDER/OWNER/REPO/TAG` directory |
+| `extracted_paths` | list of paths | Top-level extracted files and directories |
+| `kind` | string | `archive`, `appimage`, `windows_executable`, `windows_installer`, `app_bundle`, `python_wheel`, `pipx`, or `system_package` |
+| `executable_paths` | list of paths | Executables that got launchers |
+| `link_paths` | list of paths | Launchers created in the launcher directory |
+| `shortcut_paths` | list of paths | User-menu shortcuts |
+| `notes` | list of strings | Result notes |
+| `keep_source` | boolean | Whether `--keep-source` was given |
+| `source_removed` | boolean | `true` when the source file was deleted |
+| `exit_code` | integer or null | Exit status of the installer, pip, or pipx process |
+| `success_verified` | boolean | `true` when an installer's success was verified |
+| `pipx_name` | string or null | pipx app name (package name plus suffix) |
+| `pipx_suffix` | string or null | pipx `--suffix` |
+| `package_name` | string or null | System package name (`system_package` only) |
+| `package_version` | string or null | System package version |
+| `package_manager` | string or null | `apt`, `dnf`, or `zypper` |
+| `venv` | path or null | Virtual environment of a `python_wheel` install |
+
+#### Update result
+
+`gtr install --yaml --update PATH`, and `update` in [Download and install](#download-and-install): a mapping.
+
+| Key | Type | Description |
+|---|---|---|
+| `provider` | string | Provider name |
+| `owner` | string | Owner; nested groups joined with `/` |
+| `repo` | string | Repository |
+| `old_tag` | string | Replaced tag |
+| `new_tag` | string | Installed tag |
+| `old_install_id` | string | ID of the replaced record |
+| `notes` | list of strings | Update notes |
+| `uninstall` | mapping | The old record's [Uninstall result](#uninstall-result) |
+| `install` | mapping | The new [Install result](#install-result) |
+
+#### Uninstall result
+
+`gtr uninstall --yaml NAME` (also with `--confirm`): a mapping.
+
+| Key | Type | Description |
+|---|---|---|
+| `name` | string | `NAME` as given |
+| `provider` | string | Provider name |
+| `owner` | string | Owner; nested groups joined with `/` |
+| `repo` | string | Repository |
+| `tag` | string | Installed tag |
+| `install_id` | string | Record ID |
+| `destination` | path | The record's directory |
+| `keep_source` | boolean | Whether `--keep-source` was given |
+| `removed_paths` | list of paths | Removed launchers, shortcuts, and directories |
+| `kept_paths` | list of paths | Paths left in place, with a note |
+| `missing_paths` | list of paths | Recorded paths that were already gone |
+| `pipx_name` | string or null | pipx app that was uninstalled |
+| `metadata_removed` | boolean | `true` when the record was deleted; `false` for a handoff |
+| `notes` | list of strings | Result notes |
+| `handoff` | mapping or null | For a `system_package` record without `--confirm`: the [Handoff](#handoff); the record is kept |
+
+#### Handoff
+
+A system package step left to the user or the calling program.
+
+| Key | Type | Description |
+|---|---|---|
+| `package_manager` | string | `apt`, `dnf`, or `zypper` |
+| `package_name` | string or null | Package to remove; set in uninstall handoffs, `null` in install handoffs |
+| `command` | string | The package manager step joined with `&&` to `confirm_command` |
+| `confirm_command` | string | The `gtr install --confirm` or `gtr uninstall --confirm` command alone |
+
+#### App list
+
+`gtr list --yaml` and `gtr list --installed --yaml`: a mapping grouped by provider, owner, repository, and tag.
+
+| Key | Type | Description |
+|---|---|---|
+| `app_dir` | path | `APP_DIR` |
+| `installed_only` | boolean | `true` with `--installed` |
+| `providers` | list | Providers with apps |
+| `providers[].name` | string | Provider name |
+| `providers[].owners[].name` | string | Owner; nested groups joined with `/` |
+| `providers[].owners[].repos[].owner` | string | Owner |
+| `providers[].owners[].repos[].name` | string | Repository |
+| `providers[].owners[].repos[].tags[].name` | string | Tag directory name |
+| `providers[].owners[].repos[].tags[].path` | path or null | Tag directory |
+| `providers[].owners[].repos[].tags[].items` | list | Each item is a [List item](#list-item) |
+
+#### List item
+
+A downloaded tag directory, or an installed record.
+
+| Key | Type | Description |
+|---|---|---|
+| `name` | string | Tag directory name or installed tag |
+| `kind` | string | Install kind for records; for downloads the content kind, `mixed`, or `directory` |
+| `path` | path or null | Tag directory or install destination |
+| `installed` | boolean | `true` for installed records |
+| `missing` | boolean | `true` when an installed record's destination is gone |
+| `install_id` | string or null | Record ID |
+| `source_path` | path or null | Recorded source file |
+| `destination` | path or null | Install destination |
+| `content_counts` | mapping or null | Downloaded files per kind (downloads only) |
+| `selection` | mapping or null | Recorded [Selection inputs](#selection-inputs) |
+| `package_name` | string or null | System package name |
+| `package_version` | string or null | System package version |
+| `package_manager` | string or null | `apt`, `dnf`, or `zypper` |
+| `origin` | string or null | Where the installed file came from |
+
+#### PATH setup
+
+`gtr ensurepath --yaml`: a mapping.
+
+| Key | Type | Description |
+|---|---|---|
+| `target_path` | path | The launcher directory |
+| `changed` | boolean | `true` when gtr changed the PATH setup |
+| `already_configured` | boolean | `true` when the directory was already on PATH |
+| `method` | string | `environment`, `shell_file`, `powershell_profile`, or `windows_registry` |
+| `modified_path` | path or null | Changed shell startup file or PowerShell profile |
+| `registry_key` | string or null | Changed Windows registry key |
+| `notes` | list of strings | Result notes |
+
+#### Config path
+
+`gtr config --yaml`: a mapping.
+
+| Key | Type | Description |
+|---|---|---|
+| `path` | path or null | The user configuration file |
+
 ### Errors and exit codes
 
 `gtr track URL` requires a commit URL such as
@@ -169,7 +492,8 @@ Command failures print `[!] ...` to stderr without a Python traceback (shown
 with `--verbose`), followed by hints such as the kept download and the retry
 command, including when `--yaml` is used. Exit codes are `0` for success/help,
 `1` for command failures, `2` for argument-parser errors, and `130` for Ctrl-C.
-An interrupted or failed download leaves no partial file behind, so the next
+A failed command writes nothing to stdout, even with `--yaml`; see
+[YAML output](#yaml-output) for what programs can rely on. An interrupted or failed download leaves no partial file behind, so the next
 run downloads it again. Library calls still raise their original exceptions.
 
 ### Downloads and installation
@@ -300,7 +624,7 @@ gtr does not install system packages. Run:
 - `gtr install --confirm PATH` reads the package name and version from the file (`dpkg-deb` or `rpm`), checks the system package database (`dpkg-query` or `rpm`), and only then records a `system_package` install. It fails if the package is missing or installed at another version. Confirming a newer version replaces the older record of the same package, and the package file is removed unless `--keep-source` is given.
 - `gtr uninstall NAME` for a system package prints `sudo apt remove PKG && gtr uninstall --confirm PROVIDER/OWNER/REPO --id ID`, exits `0`, and keeps the record; `gtr uninstall --confirm` checks the package is gone and then removes the record.
 - `gtr install --update -D TARGET` keeps the package kind, downloads the new package, and prints the install-and-confirm command; the old record stays until you confirm.
-- With `--yaml`, `install -D` output has `download` and `handoff` (`package_manager`, `command`, `confirm_command`), and `gtr list --installed --yaml` shows `package_name`, `package_version`, and `package_manager`.
+- With `--yaml`, `install -D` output has `download` and `handoff` (`package_manager`, `command`, `confirm_command`), `gtr uninstall` output has `handoff` with the same keys plus `package_name`, and `gtr list --installed --yaml` shows `package_name`, `package_version`, and `package_manager`. A program that runs the package manager itself installs `download.path` (or removes `handoff.package_name`) and then runs `handoff.confirm_command`; see [Handoff](#handoff).
 
 > **Breaking changes:** `gtr download --ext` is now optional and narrows platform selection, so releases with several assets of the same kind no longer fail when one fits this machine. Release asset URLs now download that exact file instead of any asset with the same extension.
 
