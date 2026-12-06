@@ -9,8 +9,8 @@ from conftest import (
     NVIM_NEW,
     NVIM_OLD,
     conf,
-    gtr,
-    gtr_yaml,
+    gitnest,
+    gitnest_yaml,
     records,
     run,
     tag_dir,
@@ -30,7 +30,7 @@ def nvim_version() -> str:
 class TestAppImageLifecycle:
     def test_install_with_preferences(self) -> None:
         with conf(PREFER_APPIMAGE):
-            info = gtr_yaml("install", "-D", "-l", f"nvim:{APPIMAGE}", f"{NVIM}/{NVIM_OLD}")
+            info = gitnest_yaml("install", "-D", "-l", f"nvim:{APPIMAGE}", f"{NVIM}/{NVIM_OLD}")
         assert info["download"]["filename"] == APPIMAGE
         assert info["install"]["kind"] == "appimage"
         path = tag_dir(NVIM, NVIM_OLD) / APPIMAGE
@@ -38,27 +38,27 @@ class TestAppImageLifecycle:
         assert nvim_version() == f"NVIM {NVIM_OLD}"
 
     def test_update_keeps_the_appimage_kind_without_preferences(self) -> None:
-        report = gtr_yaml("install", "--update", "--dry-run", "-D", f"{NVIM}/{NVIM_NEW}")
+        report = gitnest_yaml("install", "--update", "--dry-run", "-D", f"{NVIM}/{NVIM_NEW}")
         assert (report["result"], report["selected"], report["ext"]) == ("selected", APPIMAGE, ".appimage")
-        info = gtr_yaml("install", "--update", "-D", f"{NVIM}/{NVIM_NEW}")
+        info = gitnest_yaml("install", "--update", "-D", f"{NVIM}/{NVIM_NEW}")
         assert info["update"]["install"]["kind"] == "appimage"
         assert info["update"]["switch"]["previous_tag"] == NVIM_OLD
         assert nvim_version() == f"NVIM {NVIM_NEW}"
         assert (tag_dir(NVIM, NVIM_OLD) / APPIMAGE).is_file()
 
     def test_switch_back_to_the_old_appimage(self) -> None:
-        gtr("switch", "neovim", NVIM_OLD)
+        gitnest("switch", "neovim", NVIM_OLD)
         assert (BIN_DIR / "nvim").resolve() == tag_dir(NVIM, NVIM_OLD) / APPIMAGE
         assert nvim_version() == f"NVIM {NVIM_OLD}"
 
     def test_uninstalling_the_active_version_promotes_the_other(self) -> None:
-        info = gtr_yaml("uninstall", "neovim", "--tag", NVIM_OLD)
+        info = gitnest_yaml("uninstall", "neovim", "--tag", NVIM_OLD)
         assert info["promoted"]["tag"] == NVIM_NEW
         assert nvim_version() == f"NVIM {NVIM_NEW}"
         assert not tag_dir(NVIM, NVIM_OLD).exists()
 
     def test_uninstall(self) -> None:
-        gtr("uninstall", "neovim")
+        gitnest("uninstall", "neovim")
         assert not (BIN_DIR / "nvim").exists()
         assert not tag_dir(NVIM, NVIM_NEW).exists()
         assert records(NVIM) == []

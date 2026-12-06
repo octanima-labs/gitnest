@@ -5,8 +5,8 @@ from dataclasses import dataclass
 import pytest
 from packaging.tags import cpython_tags
 
-from gtr import platforms
-from gtr.platforms import (
+from gitnest import platforms
+from gitnest.platforms import (
     AssetPreferences,
     AssetSelectionError,
     Platform,
@@ -345,7 +345,7 @@ def test_unsupported_archive_formats_are_reported() -> None:
         pick_asset(result)
     message = str(exc.value)
     assert "tool-linux-amd64.tar.xz: format .tar.xz is not supported for installation" in message
-    assert "Formats gtr cannot install yet: .tar.xz" in message
+    assert "Formats gitnest cannot install yet: .tar.xz" in message
     assert "--asset-name" in message
 
 

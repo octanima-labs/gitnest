@@ -12,14 +12,14 @@ import pytest
 import requests
 import yaml
 
-from gtr import YAML_SCHEMA
-from gtr import __main__ as cli
-from gtr import platforms
-from gtr.platforms import Platform, SelectionInputs, select_assets
-from gtr.remotes import AssetInfo, AssetResolution, CommitInfo, DownloadInfo, Github, ReleaseInfo, TagInfo
-from gtr.utils import DownloadInstallInfo, EnsurePathInfo, HandoffInfo, InstallInfo, UninstallInfo, UpdateInfo
-from gtr.utils import RemovedVersionInfo, SwitchInfo
-from gtr.utils import AppListInfo, ListItemInfo, OwnerListInfo, ProviderListInfo, RepoListInfo, TagListInfo
+from gitnest import YAML_SCHEMA
+from gitnest import __main__ as cli
+from gitnest import platforms
+from gitnest.platforms import Platform, SelectionInputs, select_assets
+from gitnest.remotes import AssetInfo, AssetResolution, CommitInfo, DownloadInfo, Github, ReleaseInfo, TagInfo
+from gitnest.utils import DownloadInstallInfo, EnsurePathInfo, HandoffInfo, InstallInfo, UninstallInfo, UpdateInfo
+from gitnest.utils import RemovedVersionInfo, SwitchInfo
+from gitnest.utils import AppListInfo, ListItemInfo, OwnerListInfo, ProviderListInfo, RepoListInfo, TagListInfo
 
 # Level prefixes of status messages on stderr (tuning's default symbols).
 INFO = "[*]"
@@ -45,9 +45,9 @@ def _linux_host(monkeypatch, tmp_path) -> None:
     # Launchers and shortcuts go under tmp_path, never the real ~/.local.
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_BIN_HOME", str(tmp_path / "bin"))
-    monkeypatch.setattr("gtr.remotes.host_package_kinds", lambda: frozenset())
+    monkeypatch.setattr("gitnest.remotes.host_package_kinds", lambda: frozenset())
     # Provider names come from the configuration; keep the real user configuration out of tests.
-    monkeypatch.setattr("gtr.remotes.CONF", _Conf())
+    monkeypatch.setattr("gitnest.remotes.CONF", _Conf())
 
 
 def test_repository_url_reports_commit_url_guidance_without_traceback(monkeypatch, tmp_path) -> None:
@@ -55,7 +55,7 @@ def test_repository_url_reports_commit_url_guidance_without_traceback(monkeypatc
     url = "https://github.com/octanima-labs/edital"
 
     result = subprocess.run(
-        [sys.executable, "-m", "gtr", "track", url],
+        [sys.executable, "-m", "gitnest", "track", url],
         capture_output=True,
         text=True,
         check=False,
@@ -72,7 +72,7 @@ def test_repository_url_reports_commit_url_guidance_without_traceback(monkeypatc
 @pytest.mark.parametrize(
     ("error", "message"),
     [
-        (ValueError("Invalid metadata; check APP_DIR/.gtr"), "Invalid metadata"),
+        (ValueError("Invalid metadata; check APP_DIR/installs.yaml"), "Invalid metadata"),
         (FileNotFoundError("Asset does not exist: tool.zip"), "Asset does not exist"),
         (PermissionError("Cannot write to destination"), "Cannot write"),
         (requests.HTTPError("404 Not Found"), "404 Not Found"),
@@ -121,7 +121,7 @@ def _http_error(status: int, headers: dict[str, str] | None = None) -> requests.
         ),
         (
             _http_error(403, {"X-RateLimit-Remaining": "0"}),
-            "github API rate limit exceeded (403 Client Error). Set github.token with gtr config",
+            "github API rate limit exceeded (403 Client Error). Set github.token with gitnest config",
         ),
         (_http_error(401), "github rejected the configured token (401 Client Error). Check github.token"),
         (_http_error(403), f"{ERROR} 403 Client Error\n"),
@@ -196,7 +196,7 @@ def _release() -> ReleaseInfo:
 @pytest.mark.parametrize(
     ("command", "expected"),
     [
-        ([], "Use gtr COMMAND --help"),
+        ([], "Use gitnest COMMAND --help"),
         (["track"], "overwriting PATH"),
         (["tag"], "Place --yaml before"),
         (["tag", "list"], "commit IDs"),
@@ -268,7 +268,7 @@ def test_track_accepts_commit_urls(monkeypatch, capsys) -> None:
 
 def test_enterprise_http_errors_name_the_instance(monkeypatch, capsys) -> None:
     monkeypatch.setattr(
-        "gtr.remotes.CONF", _Conf(entries={"corp.url": "https://ghe.example.test", "corp.provider": "github"})
+        "gitnest.remotes.CONF", _Conf(entries={"corp.url": "https://ghe.example.test", "corp.provider": "github"})
     )
     response = requests.Response()
     response.status_code = 403
@@ -284,7 +284,7 @@ def test_enterprise_http_errors_name_the_instance(monkeypatch, capsys) -> None:
         cli.main(["release", "list", "corp/o/r"])
 
     err = capsys.readouterr().err
-    assert "corp API rate limit exceeded (403 Client Error). Set corp.token with gtr config" in err
+    assert "corp API rate limit exceeded (403 Client Error). Set corp.token with gitnest config" in err
 
 
 def test_config_help_describes_custom_providers(capsys) -> None:
@@ -298,7 +298,7 @@ def test_config_help_describes_custom_providers(capsys) -> None:
 
 def test_track_enterprise_commit_ids(monkeypatch, capsys) -> None:
     monkeypatch.setattr(
-        "gtr.remotes.CONF", _Conf(entries={"corp.url": "https://ghe.example.test", "corp.provider": "github"})
+        "gitnest.remotes.CONF", _Conf(entries={"corp.url": "https://ghe.example.test", "corp.provider": "github"})
     )
     called: dict[str, object] = {}
 
@@ -390,8 +390,8 @@ def test_tag_get_accepts_release_target(monkeypatch, capsys) -> None:
     [
         (["release", "get", "github/astral-sh/uv"], "release get needs a tag: PROVIDER/OWNER/REPO/TAG"),
         (["tag", "get", "https://github.com/astral-sh/uv"], "tag get needs a tag"),
-        (["tag", "list", "github/astral-sh/uv/0.5.0"], "gtr tag get github/astral-sh/uv/0.5.0"),
-        (["release", "latest", "github/astral-sh/uv/0.5.0"], "gtr release get github/astral-sh/uv/0.5.0"),
+        (["tag", "list", "github/astral-sh/uv/0.5.0"], "gitnest tag get github/astral-sh/uv/0.5.0"),
+        (["release", "latest", "github/astral-sh/uv/0.5.0"], "gitnest release get github/astral-sh/uv/0.5.0"),
         (["release", "latest", "github/astral-sh/uv/.zip"], "Lookups take no selector"),
         (["release", "list", "github/astral-sh/uv/*"], "Lookups take no selector"),
         (["tag", "get", "https://github.com/o/r/releases/download/v1/tool.zip"], "Lookups take no selector"),
@@ -415,7 +415,7 @@ def test_lookup_target_errors(argv, message, monkeypatch, capsys) -> None:
 
 def test_release_list_enterprise_target(monkeypatch, capsys) -> None:
     monkeypatch.setattr(
-        "gtr.remotes.CONF", _Conf(entries={"corp.url": "https://ghe.example.test", "corp.provider": "github"})
+        "gitnest.remotes.CONF", _Conf(entries={"corp.url": "https://ghe.example.test", "corp.provider": "github"})
     )
     seen: list[str | None] = []
 
@@ -1642,7 +1642,7 @@ def test_install_url_without_download_flag_suggests_d(monkeypatch, capsys) -> No
         cli.main(["install", "https://github.com/OWNER/REPO"])
 
     assert exc.value.code == 1
-    assert "gtr install -D https://github.com/OWNER/REPO" in capsys.readouterr().err
+    assert "gitnest install -D https://github.com/OWNER/REPO" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -1668,12 +1668,12 @@ def test_install_help_shows_one_step_install(capsys) -> None:
         cli.main(["install", "--help"])
     out = " ".join(capsys.readouterr().out.split())
     assert "-D, --download" in out
-    assert "gtr install -D https://github.com/OWNER/REPO" in out
+    assert "gitnest install -D https://github.com/OWNER/REPO" in out
     assert "--dry-run" in out
 
 
 def test_download_dry_run_names_deciding_and_ignored_preferences(monkeypatch, capsys) -> None:
-    from gtr.platforms import AssetPreferences
+    from gitnest.platforms import AssetPreferences
 
     def asset(asset_id: int, name: str) -> AssetInfo:
         return AssetInfo(
@@ -1711,8 +1711,8 @@ def _handoff_info(tmp_path: Path) -> DownloadInstallInfo:
     )
     handoff = HandoffInfo(
         package_manager="apt",
-        command=f"sudo apt install {path} && gtr install --confirm {path}",
-        confirm_command=f"gtr install --confirm {path}",
+        command=f"sudo apt install {path} && gitnest install --confirm {path}",
+        confirm_command=f"gitnest install --confirm {path}",
     )
     return DownloadInstallInfo(download=download, handoff=handoff)
 
@@ -1726,8 +1726,8 @@ def test_install_download_prints_package_handoff(monkeypatch, capsys, tmp_path) 
     path = info.download.path
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err.startswith(f"{WARNING} gtr does not install system packages. Run:")
-    assert f"sudo apt install {path} && gtr install --confirm {path}" in captured.err
+    assert captured.err.startswith(f"{WARNING} gitnest does not install system packages. Run:")
+    assert f"sudo apt install {path} && gitnest install --confirm {path}" in captured.err
 
 
 def test_install_download_handoff_yaml(monkeypatch, capsys, tmp_path) -> None:
@@ -1747,7 +1747,7 @@ def test_install_download_handoff_yaml(monkeypatch, capsys, tmp_path) -> None:
 
 
 def test_local_deb_install_exits_1_with_command(monkeypatch, capsys, tmp_path) -> None:
-    from gtr import syspkg, utils
+    from gitnest import syspkg, utils
 
     class _AppConf:
         def get(self, key):
@@ -1764,8 +1764,8 @@ def test_local_deb_install_exits_1_with_command(monkeypatch, capsys, tmp_path) -
 
     assert exc.value.code == 1
     err = capsys.readouterr().err
-    assert "gtr does not install system packages" in err
-    assert f"sudo apt install {path} && gtr install --confirm {path}" in err
+    assert "gitnest does not install system packages" in err
+    assert f"sudo apt install {path} && gitnest install --confirm {path}" in err
 
 
 def test_install_confirm_prints_result(monkeypatch, capsys, tmp_path) -> None:
@@ -1808,7 +1808,7 @@ def test_install_confirm_conflicts(argv, message, capsys) -> None:
 
 
 def test_uninstall_system_package_prints_handoff_and_exits_0(monkeypatch, capsys, tmp_path) -> None:
-    command = "sudo apt remove app && gtr uninstall --confirm github/apple/swift-protobuf --id x"
+    command = "sudo apt remove app && gitnest uninstall --confirm github/apple/swift-protobuf --id x"
     info = UninstallInfo(
         name="apple/swift-protobuf", provider="github", owner="apple", repo="swift-protobuf",
         removed=(
@@ -1816,7 +1816,7 @@ def test_uninstall_system_package_prints_handoff_and_exits_0(monkeypatch, capsys
                 tag="v1.2.0", install_id="x", destination=tmp_path,
                 handoff=HandoffInfo(
                     package_manager="apt", command=command, package_name="app",
-                    confirm_command="gtr uninstall --confirm github/apple/swift-protobuf --id x",
+                    confirm_command="gitnest uninstall --confirm github/apple/swift-protobuf --id x",
                 ),
             ),
         ),
@@ -1827,7 +1827,7 @@ def test_uninstall_system_package_prints_handoff_and_exits_0(monkeypatch, capsys
 
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err.startswith(f"{WARNING} gtr does not remove system packages. Run:")
+    assert captured.err.startswith(f"{WARNING} gitnest does not remove system packages. Run:")
     assert command in captured.err
 
 
@@ -1851,7 +1851,7 @@ def test_help_describes_system_package_handoff(capsys) -> None:
         cli.main(["install", "--help"])
     install_help = " ".join(capsys.readouterr().out.split())
     assert "--confirm" in install_help
-    assert "gtr install -D github/OWNER/REPO/.deb" in install_help
+    assert "gitnest install -D github/OWNER/REPO/.deb" in install_help
     assert "never runs sudo" in install_help
     with pytest.raises(SystemExit):
         cli.main(["uninstall", "--help"])
@@ -1899,7 +1899,7 @@ def test_install_target_without_download_flag_suggests_d(monkeypatch, capsys, tm
         cli.main(["install", "github/OWNER/REPO"])
 
     assert exc.value.code == 1
-    assert "gtr install -D github/OWNER/REPO" in capsys.readouterr().err
+    assert "gitnest install -D github/OWNER/REPO" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -1924,7 +1924,7 @@ def test_direct_targets_explain_manual_install_without_network(argv, monkeypatch
     assert exc.value.code == 1
     err = " ".join(capsys.readouterr().err.split())
     assert "direct apps are downloaded manually" in err
-    assert "gtr install --untrusted --from direct/acme/tool/TAG PATH" in err
+    assert "gitnest install --untrusted --from direct/acme/tool/TAG PATH" in err
 
 
 def test_install_direct_target_without_download_flag_suggests_untrusted(monkeypatch, capsys, tmp_path) -> None:
@@ -1936,7 +1936,7 @@ def test_install_direct_target_without_download_flag_suggests_untrusted(monkeypa
 
     assert exc.value.code == 1
     err = " ".join(capsys.readouterr().err.split())
-    assert "gtr install --untrusted --from direct/acme/tool/1.2 PATH" in err
+    assert "gitnest install --untrusted --from direct/acme/tool/1.2 PATH" in err
     assert "-D" not in err
 
 
@@ -1993,8 +1993,8 @@ def test_install_from_nested_target_passes_the_nested_owner(monkeypatch, tmp_pat
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
-        (["install", "direct/acme/tools/cli/-/1.0"], "gtr install --untrusted --from direct/acme/tools/cli/-/1.0 PATH"),
-        (["download", "direct/acme/tools/cli/-/1.0"], "gtr install --untrusted --from direct/acme/tools/cli/-/TAG PATH"),
+        (["install", "direct/acme/tools/cli/-/1.0"], "gitnest install --untrusted --from direct/acme/tools/cli/-/1.0 PATH"),
+        (["download", "direct/acme/tools/cli/-/1.0"], "gitnest install --untrusted --from direct/acme/tools/cli/-/TAG PATH"),
         (["download", "github/a/b/c/-/v1"], "Provider github does not support nested groups: a/b"),
         (["download", "gitea/a/b/c/-/v1"], "Provider gitea does not support nested groups: a/b"),
         (["install", "--untrusted", "--from", "github/a/b/c/-/v1", "x.zip"], "does not support nested groups"),
@@ -2076,7 +2076,7 @@ def test_install_help_shows_direct_and_origin(capsys) -> None:
     out = " ".join(capsys.readouterr().out.split())
     assert "--origin TEXT" in out
     assert "not with -D" in out
-    assert "gtr install --untrusted --from direct/PUBLISHER/APP/VERSION --origin URL ./app.AppImage" in out
+    assert "gitnest install --untrusted --from direct/PUBLISHER/APP/VERSION --origin URL ./app.AppImage" in out
     assert "updates never keep the old origin" in out
 
 
@@ -2125,7 +2125,7 @@ def test_download_help_shows_targets(capsys) -> None:
         cli.main(["download", "--help"])
     out = " ".join(capsys.readouterr().out.split())
     assert "TARGET" in out
-    assert "gtr download github/OWNER/REPO" in out
+    assert "gitnest download github/OWNER/REPO" in out
     assert "'github/OWNER/REPO/v1.0.0/*musl*.tar.gz'" in out
     assert "--owner" not in out and "--url" not in out
 
@@ -2135,8 +2135,8 @@ def test_install_help_shows_from(capsys) -> None:
         cli.main(["install", "--help"])
     out = " ".join(capsys.readouterr().out.split())
     assert "--from PROVIDER/OWNER/REPO/TAG" in out
-    assert "gtr install --untrusted --from github/OWNER/REPO/v1.0.0 ./app.AppImage" in out
-    assert "gtr install -D github/OWNER/REPO" in out
+    assert "gitnest install --untrusted --from github/OWNER/REPO/v1.0.0 ./app.AppImage" in out
+    assert "gitnest install -D github/OWNER/REPO" in out
     for removed in ("--owner", "--repo", "--new-tag"):
         assert removed not in out
 
@@ -2155,7 +2155,7 @@ class _AppDirConf:
 
 
 def _local_zip(monkeypatch, tmp_path: Path) -> Path:
-    from gtr import utils
+    from gitnest import utils
 
     monkeypatch.setattr(utils, "CONF", _AppDirConf(tmp_path / "apps"))
     monkeypatch.setattr(utils.sys, "platform", "linux")
@@ -2187,7 +2187,7 @@ def test_install_reports_launchers_and_shortcuts(monkeypatch, capsys, tmp_path) 
 
     captured = capsys.readouterr()
     executable = archive.parent / "bin" / "tool"
-    shortcut = tmp_path / "home" / ".local" / "share" / "applications" / "gtr-swift-protobuf.desktop"
+    shortcut = tmp_path / "home" / ".local" / "share" / "applications" / "gitnest-swift-protobuf.desktop"
     assert captured.out == ""
     assert f"{SUCCESS} Installed tool.zip as archive into {archive.parent}" in captured.err
     assert f"{INFO} Launcher {tmp_path / 'bin' / 'swift-protobuf'} -> {executable}" in captured.err
@@ -2214,7 +2214,7 @@ def test_quiet_hides_status_but_keeps_handoff(monkeypatch, capsys, tmp_path, arg
 
     monkeypatch.setattr(cli, "install_from_url", lambda url, **kwargs: _handoff_info(tmp_path))
     cli.main([*argv, "-D", "https://github.com/apple/swift-protobuf"])
-    assert "gtr does not install system packages" in capsys.readouterr().err
+    assert "gitnest does not install system packages" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("argv", [["-v", "install"], ["install", "--verbose"]])
@@ -2253,7 +2253,7 @@ def test_error_notes_follow_the_error_on_stderr(monkeypatch, capsys, tmp_path) -
     def fail(url, **kwargs):
         error = ValueError("Install target already exists")
         error.add_note(f"Downloaded file kept at {tmp_path / 'tool.zip'}")
-        error.add_note("Retry with: gtr install PATH")
+        error.add_note("Retry with: gitnest install PATH")
         raise error
 
     monkeypatch.setattr(cli, "install_from_url", fail)
@@ -2267,14 +2267,14 @@ def test_error_notes_follow_the_error_on_stderr(monkeypatch, capsys, tmp_path) -
     lines = captured.err.splitlines()
     assert lines[0].rstrip() == f"{ERROR} Install target already exists"
     assert lines[1].strip() == f"Downloaded file kept at {tmp_path / 'tool.zip'}"
-    assert lines[2].strip() == "Retry with: gtr install PATH"
+    assert lines[2].strip() == "Retry with: gitnest install PATH"
 
 
 def test_version_prints_the_installed_version(capsys) -> None:
     cli.main(["--version"])
 
     captured = capsys.readouterr()
-    assert captured.out == f"gtr {version('gtr')}\n"
+    assert captured.out == f"gitnest {version('gitnest')}\n"
     assert captured.err == ""
 
 
@@ -2283,7 +2283,7 @@ def test_yaml_version_reports_the_schema_in_any_flag_order(argv, capsys) -> None
     cli.main(argv)
 
     payload = yaml.safe_load(capsys.readouterr().out)
-    assert payload == {"version": version("gtr"), "yaml_schema": YAML_SCHEMA}
+    assert payload == {"version": version("gitnest"), "yaml_schema": YAML_SCHEMA}
     assert isinstance(payload["version"], str)
     assert payload["yaml_schema"] == 2
 
@@ -2294,10 +2294,10 @@ class _Terminal(io.StringIO):
 
 
 def _patch_tui(monkeypatch) -> list[str]:
-    import gtr.tui
+    import gitnest.tui
 
     opened: list[str] = []
-    monkeypatch.setattr(gtr.tui, "run", lambda: opened.append("tui"))
+    monkeypatch.setattr(gitnest.tui, "run", lambda: opened.append("tui"))
     return opened
 
 
@@ -2305,7 +2305,7 @@ def _patch_tui(monkeypatch) -> list[str]:
     ("stdin_terminal", "stdout_terminal"),
     [(False, False), (True, False), (False, True)],
 )
-def test_bare_gtr_without_a_terminal_is_a_usage_error(capsys, monkeypatch, stdin_terminal, stdout_terminal) -> None:
+def test_bare_gitnest_without_a_terminal_is_a_usage_error(capsys, monkeypatch, stdin_terminal, stdout_terminal) -> None:
     opened = _patch_tui(monkeypatch)
     monkeypatch.setattr(cli, "_interactive_terminal", lambda: stdin_terminal and stdout_terminal)
 
@@ -2315,7 +2315,7 @@ def test_bare_gtr_without_a_terminal_is_a_usage_error(capsys, monkeypatch, stdin
     assert exc.value.code == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "usage: gtr" in captured.err
+    assert "usage: gitnest" in captured.err
     assert "a command is required" in captured.err
     assert opened == []
 
@@ -2332,7 +2332,7 @@ def test_interactive_terminal_needs_stdin_and_stdout(monkeypatch) -> None:
     assert cli._interactive_terminal() is False
 
 
-def test_bare_gtr_on_a_terminal_opens_the_ui_and_exits_0(capsys, monkeypatch) -> None:
+def test_bare_gitnest_on_a_terminal_opens_the_ui_and_exits_0(capsys, monkeypatch) -> None:
     opened = _patch_tui(monkeypatch)
     monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
 
@@ -2364,7 +2364,7 @@ def test_version_and_commands_on_a_terminal_do_not_open_the_ui(capsys, monkeypat
 
     assert opened == []
     out = capsys.readouterr().out
-    assert out.startswith("gtr ")
+    assert out.startswith("gitnest ")
     assert "providers: []" in out
 
 
@@ -2373,7 +2373,7 @@ def test_help_mentions_the_interactive_interface(capsys) -> None:
         cli.main(["--help"])
 
     out = " ".join(capsys.readouterr().out.split())
-    assert "Run gtr without a command on an interactive terminal to open the interactive interface" in out
+    assert "Run gitnest without a command on an interactive terminal to open the interactive interface" in out
 
 
 def test_help_lists_version(capsys) -> None:
@@ -2421,7 +2421,7 @@ def test_help_describes_nested_projects(command, expected, capsys) -> None:
 
 
 def test_dry_run_shows_gitlab_link_labels(monkeypatch, capsys) -> None:
-    from gtr.remotes import Gitlab
+    from gitnest.remotes import Gitlab
 
     asset = AssetInfo(1, "gitlab-runner_x86_64.rpm", None, "https://gitlab.com/x", None, None, None, {}, "package: RPM x86_64")
     release = ReleaseInfo(None, "v19.5.5", None, "https://gitlab.com/r", None, None, "stable", (asset,), {})
@@ -2587,7 +2587,7 @@ def test_switch_command_failure_exits_1(monkeypatch, capsys) -> None:
 
 def _two_versions(monkeypatch, tmp_path: Path) -> Path:
     """Install v1.0.0 (active) and v2.0.0 of github/apple/swift-protobuf for real under tmp_path."""
-    from gtr import utils
+    from gitnest import utils
 
     app_dir = tmp_path / "apps"
     monkeypatch.setattr(utils, "CONF", _Conf({"APP_DIR": str(app_dir)}))
@@ -2672,7 +2672,7 @@ def test_list_marks_the_active_version_and_warns_about_interrupted_switches(monk
                 owners=(OwnerListInfo(name="apple", repos=(RepoListInfo(owner="apple", name="swift-protobuf", tags=tags),)),),
             ),
         ),
-        notes=("Launchers of github/apple/swift-protobuf run v2.0.0 ... Run gtr switch github/apple/swift-protobuf v2.0.0",),
+        notes=("Launchers of github/apple/swift-protobuf run v2.0.0 ... Run gitnest switch github/apple/swift-protobuf v2.0.0",),
     )
     monkeypatch.setattr(cli, "list_apps", lambda *, installed: info)
 
@@ -2681,3 +2681,11 @@ def test_list_marks_the_active_version_and_warns_about_interrupted_switches(monk
     captured = capsys.readouterr()
     assert "v1.0.0  archive  active  id=x" in captured.out
     assert captured.err.startswith(f"{WARNING} Launchers of github/apple/swift-protobuf run v2.0.0")
+
+
+def test_console_script_runs_main() -> None:
+    from importlib.metadata import distribution
+
+    scripts = {ep.name: ep.value for ep in distribution("gitnest").entry_points if ep.group == "console_scripts"}
+
+    assert scripts == {"gitnest": "gitnest.__main__:main"}

@@ -24,10 +24,10 @@ from tui_support import (
     tag_dir,
 )
 
-from gtr import install, syspkg, ui, utils
-from gtr.tui import app as tui_app
-from gtr.tui.app import GtrApp, VersionTable
-from gtr.tui.dialogs import (
+from gitnest import install, syspkg, ui, utils
+from gitnest.tui import app as tui_app
+from gitnest.tui.app import GitnestApp, VersionTable
+from gitnest.tui.dialogs import (
     KEYS,
     ConfirmDialog,
     HandoffDialog,
@@ -46,7 +46,7 @@ def app_dir(monkeypatch, tmp_path) -> Path:
 class Notes:
     """Collects the app's notifications instead of showing them."""
 
-    def __init__(self, app: GtrApp, monkeypatch: Any) -> None:
+    def __init__(self, app: GitnestApp, monkeypatch: Any) -> None:
         self.items: list[tuple[str, str]] = []
         monkeypatch.setattr(app, "notify", self.add)
 
@@ -57,17 +57,17 @@ class Notes:
         return "\n".join(message for message, level in self.items if severity is None or level == severity)
 
 
-def _app(monkeypatch) -> tuple[GtrApp, Notes]:
-    app = GtrApp()
+def _app(monkeypatch) -> tuple[GitnestApp, Notes]:
+    app = GitnestApp()
     ui.attach_handler(app.handler)
     return app, Notes(app, monkeypatch)
 
 
-def _log(app: GtrApp) -> str:
+def _log(app: GitnestApp) -> str:
     return " ".join(" ".join(strip.text for strip in app.query_one("#log", RichLog).lines).split())
 
 
-def _static(app: GtrApp, selector: str) -> str:
+def _static(app: GitnestApp, selector: str) -> str:
     return str(app.screen.query_one(selector, Static).render())
 
 
@@ -77,17 +77,17 @@ async def _settle(pilot) -> None:
     await pilot.pause()
 
 
-def _rows(app: GtrApp) -> list[tuple[str, str]]:
+def _rows(app: GitnestApp) -> list[tuple[str, str]]:
     table = app.query_one(VersionTable)
     return [(str(table.get_row_at(index)[1]), str(table.get_row_at(index)[0])) for index in range(table.row_count)]
 
 
-def _tree_apps(app: GtrApp) -> list[str]:
+def _tree_apps(app: GitnestApp) -> list[str]:
     return [node.data for node in tui_app._leaves(app.query_one("#apps", Tree).root)]
 
 
 async def _select(pilot, repo_key: str, tag: str | None = None) -> None:
-    app: GtrApp = pilot.app
+    app: GitnestApp = pilot.app
     tree = app.query_one("#apps", Tree)
     tree.focus()
     tree.move_cursor(next(node for node in tui_app._leaves(tree.root) if node.data == repo_key))
@@ -155,7 +155,7 @@ async def test_empty_app_dir_explains_how_to_install(app_dir, monkeypatch) -> No
 
     async with app.run_test(size=SIZE) as pilot:
         await pilot.pause()
-        assert "gtr install -D PROVIDER/OWNER/REPO" in _static(app, "#empty")
+        assert "gitnest install -D PROVIDER/OWNER/REPO" in _static(app, "#empty")
         assert app.query_one(VersionTable).display is False
         await pilot.press("u")
         assert "Select an app first." in _notes.text("warning")
@@ -173,7 +173,7 @@ async def test_interrupted_switch_warning_is_shown(app_dir, tmp_path, monkeypatc
     async with app.run_test(size=SIZE) as pilot:
         await pilot.pause()
         assert app.query_one("#banner").display is True
-        assert f"gtr switch {FD} v9.0.0" in " ".join(_static(app, "#banner").split())
+        assert f"gitnest switch {FD} v9.0.0" in " ".join(_static(app, "#banner").split())
 
 
 async def test_help_lists_every_key(app_dir, monkeypatch) -> None:
@@ -439,7 +439,7 @@ async def test_system_package_handoff_copy_and_confirm(app_dir, monkeypatch) -> 
         await _settle(pilot)
         assert isinstance(app.screen, HandoffDialog)
         command = _static(app, "#command")
-        assert command.startswith("sudo apt remove fd-find && gtr uninstall --confirm github/sharkdp/fd --id deb-1")
+        assert command.startswith("sudo apt remove fd-find && gitnest uninstall --confirm github/sharkdp/fd --id deb-1")
 
         await pilot.press("c")
         assert copied == [command]
@@ -543,19 +543,19 @@ async def test_quit(app_dir, monkeypatch) -> None:
 
 
 def test_run_routes_log_records_to_the_pane_and_restores_stderr_afterwards(monkeypatch, capsys) -> None:
-    from gtr import tui
+    from gitnest import tui
 
     seen: list[logging.Handler] = []
 
-    def run(self: GtrApp) -> None:
+    def run(self: GitnestApp) -> None:
         seen.extend(logging.getLogger().handlers)
-        logging.getLogger("gtr.test").warning("inside the UI")
+        logging.getLogger("gitnest.test").warning("inside the UI")
 
-    monkeypatch.setattr(GtrApp, "run", run)
+    monkeypatch.setattr(GitnestApp, "run", run)
     tui.run()
 
     assert [type(handler) for handler in seen] == [tui_app.PaneHandler]
     assert capsys.readouterr() == ("", "")
-    logging.getLogger("gtr.test").warning("after the UI")
+    logging.getLogger("gitnest.test").warning("after the UI")
     assert "after the UI" in capsys.readouterr().err
 

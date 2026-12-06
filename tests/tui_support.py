@@ -11,8 +11,8 @@ from typing import Any
 import responses
 import yaml
 
-from gtr import install, platforms, remotes, switch, utils
-from gtr.platforms import Platform
+from gitnest import install, platforms, remotes, switch, utils
+from gitnest.platforms import Platform
 
 FD = "github/sharkdp/fd"
 RIPGREP = "github/BurntSushi/ripgrep"
@@ -33,7 +33,7 @@ class Conf:
 
 
 def isolate(monkeypatch: Any, tmp_path: Path) -> Path:
-    """Point gtr at ``tmp_path/apps`` with launchers in ``tmp_path/bin``, as a Linux x86_64 host."""
+    """Point gitnest at ``tmp_path/apps`` with launchers in ``tmp_path/bin``, as a Linux x86_64 host."""
     app_dir = tmp_path / "apps"
     monkeypatch.setattr(remotes, "CONF", Conf(app_dir))
     monkeypatch.setattr(utils, "CONF", Conf(app_dir))

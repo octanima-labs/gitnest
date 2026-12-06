@@ -15,8 +15,8 @@ from conftest import (
     HATCHLING_NEW,
     HATCHLING_OLD,
     Result,
-    gtr,
-    gtr_yaml,
+    gitnest,
+    gitnest_yaml,
     records,
     run,
     tag_dir,
@@ -41,12 +41,12 @@ def _remove_pipx_apps() -> Iterator[None]:
 @pytest.mark.incremental
 class TestPipxLifecycle:
     def test_wheel_needs_a_target(self) -> None:
-        result = gtr("install", "-D", "--ext", ".whl", f"{HATCH}/{HATCHLING_OLD}", expect=1)
+        result = gitnest("install", "-D", "--ext", ".whl", f"{HATCH}/{HATCHLING_OLD}", expect=1)
         assert "--venv is required when installing Python wheel files" in result.stderr
         assert "Downloaded file kept at" in result.stderr
 
     def test_pipx_install(self) -> None:
-        info = gtr_yaml("install", "-D", "--pipx", "--ext", ".whl", f"{HATCH}/{HATCHLING_OLD}")
+        info = gitnest_yaml("install", "-D", "--pipx", "--ext", ".whl", f"{HATCH}/{HATCHLING_OLD}")
         assert info["download"]["tag"] == HATCHLING_OLD
         assert (info["install"]["kind"], info["install"]["pipx_name"]) == ("pipx", "hatchling")
         assert pipx_apps() == ["hatchling 1.32.4"]
@@ -55,7 +55,7 @@ class TestPipxLifecycle:
         assert (record["pipx_name"], record["pipx_suffix"]) == ("hatchling", None)
 
     def test_update_keeps_the_app_name(self) -> None:
-        info = gtr_yaml("install", "--update", "-D", f"{HATCH}/{HATCHLING_NEW}")
+        info = gitnest_yaml("install", "--update", "-D", f"{HATCH}/{HATCHLING_NEW}")
         assert info["download"]["filename"] == "hatchling-1.33.0-py3-none-any.whl"
         assert info["update"]["install"]["kind"] == "pipx"
         assert (info["update"]["switch"], [item["tag"] for item in info["update"]["removed"]]) == (None, [HATCHLING_OLD])
@@ -63,7 +63,7 @@ class TestPipxLifecycle:
         assert [record["tag"] for record in records(HATCH)] == [HATCHLING_NEW]
 
     def test_uninstall_removes_the_pipx_app(self) -> None:
-        [info] = gtr_yaml("uninstall", HATCH)["removed"]
+        [info] = gitnest_yaml("uninstall", HATCH)["removed"]
         assert (info["pipx_name"], info["pipx_exit_code"]) == ("hatchling", 0)
         assert pipx_apps() == []
         assert not (BIN_DIR / "hatchling").exists()
@@ -76,21 +76,21 @@ class TestPipxSuffix:
 
     def test_an_app_pipx_already_has_is_not_adopted(self) -> None:
         run(sys.executable, "-m", "pipx", "install", "hatchling==1.32.4")
-        result = gtr("install", "-D", "--pipx", "--ext", ".whl", f"{HATCH}/{HATCHLING_OLD}", expect=1)
+        result = gitnest("install", "-D", "--pipx", "--ext", ".whl", f"{HATCH}/{HATCHLING_OLD}", expect=1)
         assert "the app is already installed" in result.stderr
         assert records(HATCH) == []
 
     def test_install_with_suffix(self) -> None:
-        info = gtr_yaml("install", "-D", "--pipx", "--suffix", "x", "--ext", ".whl", f"{HATCH}/{HATCHLING_OLD}")
+        info = gitnest_yaml("install", "-D", "--pipx", "--suffix", "x", "--ext", ".whl", f"{HATCH}/{HATCHLING_OLD}")
         assert (info["install"]["pipx_name"], info["install"]["pipx_suffix"]) == ("hatchlingx", "x")
         assert pipx_apps() == ["hatchling 1.32.4", "hatchlingx 1.32.4"]
 
     def test_update_keeps_the_suffix(self) -> None:
-        gtr("install", "--update", "-D", f"{HATCH}/{HATCHLING_NEW}")
+        gitnest("install", "--update", "-D", f"{HATCH}/{HATCHLING_NEW}")
         assert pipx_apps() == ["hatchling 1.32.4", "hatchlingx 1.33.0"]
 
     def test_uninstall_removes_only_the_suffixed_app(self) -> None:
-        [info] = gtr_yaml("uninstall", HATCH)["removed"]
+        [info] = gitnest_yaml("uninstall", HATCH)["removed"]
         assert (info["pipx_name"], info["pipx_exit_code"]) == ("hatchlingx", 0)
         assert pipx_apps() == ["hatchling 1.32.4"]
         assert records(HATCH) == []
@@ -108,11 +108,11 @@ class TestVenvWheel:
     result: ClassVar[Result | None] = None
 
     def test_venv_must_be_a_venv(self, tmp_path: Path) -> None:
-        result = gtr("install", "-D", "--venv", tmp_path, "--ext", ".whl", f"{HATCH}/{HATCHLING_OLD}", expect=1)
+        result = gitnest("install", "-D", "--venv", tmp_path, "--ext", ".whl", f"{HATCH}/{HATCHLING_OLD}", expect=1)
         assert "Virtual environment root must contain pyvenv.cfg" in result.stderr
 
     def test_install_into_venv(self, venv: Path) -> None:
-        type(self).result = gtr("--yaml", "install", "-D", "--venv", venv, "--ext", ".whl", f"{HATCH}/{HATCHLING_OLD}")
+        type(self).result = gitnest("--yaml", "install", "-D", "--venv", venv, "--ext", ".whl", f"{HATCH}/{HATCHLING_OLD}")
         assert installed_version(venv / "bin" / "python", "hatchling") == "1.32.4"
         [record] = records(HATCH)
         assert record["kind"] == "python_wheel"
@@ -124,16 +124,16 @@ class TestVenvWheel:
         assert "Successfully installed hatchling-1.32.4" in self.result.stderr
 
     def test_update_is_rejected_before_downloading(self) -> None:
-        result = gtr("install", "--update", "-D", f"{HATCH}/{HATCHLING_NEW}", expect=1)
+        result = gitnest("install", "--update", "-D", f"{HATCH}/{HATCHLING_NEW}", expect=1)
         assert "Wheels installed with --venv cannot be updated" in result.stderr
         assert "Retry with" not in result.stderr
         assert not tag_dir(HATCH, HATCHLING_NEW).exists()
 
     def test_uninstall_leaves_the_package_and_says_how_to_remove_it(self, venv: Path) -> None:
-        [info] = gtr_yaml("uninstall", HATCH)["removed"]
+        [info] = gitnest_yaml("uninstall", HATCH)["removed"]
         assert info["notes"] == [
             (
-                f"gtr does not remove packages from virtual environments: hatchling is still installed in {venv}. "
+                f"gitnest does not remove packages from virtual environments: hatchling is still installed in {venv}. "
                 f"Remove it with {venv / 'bin' / 'python'} -m pip uninstall hatchling."
             )
         ]

@@ -6,11 +6,11 @@ from typing import Protocol
 
 from confease import Confease
 
-APP_NAME = "gtr"
-DEFAULT_APP_DIR = "~/.gtr"
+APP_NAME = "gitnest"
+DEFAULT_APP_DIR = "~/.gitnest"
 DEFAULT_KEEP_VERSIONS = 3
 
-# Confease resolves the platform user file (e.g. ~/.config/gtr/conf.yaml) and read-only system files.
+# Confease resolves the platform user file (e.g. ~/.config/gitnest/conf.yaml) and read-only system files.
 CONF = Confease.for_app(
     APP_NAME,
     filename="conf.yaml",
@@ -39,7 +39,7 @@ class _ConfigReader(Protocol):
 
 
 def app_dir(conf: _ConfigReader) -> Path:
-    """Return the app directory from ``APP_DIR`` in ``conf``, defaulting to ``~/.gtr``.
+    """Return the app directory from ``APP_DIR`` in ``conf``, defaulting to ``~/.gitnest``.
 
     Callers pass their own module-level ``CONF`` so tests can replace it per module.
     """
@@ -57,7 +57,7 @@ def keep_versions(conf: _ConfigReader) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(
             f"Invalid KEEP_VERSIONS setting: {value!r}. Use a whole number of at least 1, or null to keep "
-            "every installed version (gtr config)."
+            "every installed version (gitnest config)."
         )
     return value
 

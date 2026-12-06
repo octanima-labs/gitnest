@@ -11,8 +11,17 @@ from pathlib import Path
 import pytest
 import yaml
 
-from gtr import install, list_apps, platforms, remotes, switch, uninstall, update, utils
-from gtr.platforms import Platform
+from gitnest import (
+    install,
+    list_apps,
+    platforms,
+    remotes,
+    switch,
+    uninstall,
+    update,
+    utils,
+)
+from gitnest.platforms import Platform
 
 REPO = "github/acme/tool"
 
@@ -72,7 +81,7 @@ def _link(tmp_path: Path, name: str = "tool") -> Path:
 
 
 def _desktop(tmp_path: Path, name: str = "tool") -> Path:
-    return tmp_path / "home" / ".local" / "share" / "applications" / f"gtr-{name}.desktop"
+    return tmp_path / "home" / ".local" / "share" / "applications" / f"gitnest-{name}.desktop"
 
 
 def _records(app_dir: Path) -> list[dict]:
@@ -116,7 +125,7 @@ def test_another_version_installs_inactive_without_questions(app_dir, tmp_path, 
     info = install(_archive(app_dir, "v2"))
 
     assert info.link_paths == ()
-    assert any(f"gtr switch {REPO} v2" in note for note in info.notes)
+    assert any(f"gitnest switch {REPO} v2" in note for note in info.notes)
     assert _runs(tmp_path, app_dir, "v1")
     assert _active_tags() == ["v1"]
     assert _record(app_dir, "v2")["link_paths"] == []
@@ -285,7 +294,7 @@ def test_interrupted_switch_is_reported_and_rerunning_completes_it(app_dir, tmp_
     notes = list_apps().notes
 
     assert len(notes) == 1
-    assert f"gtr switch {REPO} v2" in notes[0]
+    assert f"gitnest switch {REPO} v2" in notes[0]
     assert _record(app_dir, "v1")["link_paths"] == [str(link)]
 
     switch("tool", "v2")
@@ -317,7 +326,7 @@ def test_update_with_no_links_installs_the_new_version_inactive(app_dir, tmp_pat
     result = update(_archive(app_dir, "v2"), no_links=True)
 
     assert result.switch is None
-    assert any(f"gtr switch {REPO} v2" in note for note in result.notes)
+    assert any(f"gitnest switch {REPO} v2" in note for note in result.notes)
     assert _runs(tmp_path, app_dir, "v1")
 
 
@@ -326,7 +335,7 @@ def test_update_to_an_installed_inactive_version_suggests_switch(app_dir) -> Non
     install(_archive(app_dir, "v2"))
     (_destination(app_dir, "v2") / "again.zip").write_bytes(b"zip")
 
-    with pytest.raises(ValueError, match=f"already installed: v2. It is not active; run gtr switch {REPO} v2"):
+    with pytest.raises(ValueError, match=f"already installed: v2. It is not active; run gitnest switch {REPO} v2"):
         update(_destination(app_dir, "v2") / "again.zip")
 
 
@@ -429,7 +438,7 @@ def test_uninstall_succeeds_without_an_active_version_when_promotion_fails(app_d
     result = uninstall("tool", tag="v1")
 
     assert result.promoted is None
-    assert any("No version of github/acme/tool is active now" in note and "gtr switch" in note for note in result.notes)
+    assert any("No version of github/acme/tool is active now" in note and "gitnest switch" in note for note in result.notes)
     assert not _link(tmp_path).is_symlink()
     assert [record["tag"] for record in _records(app_dir)] == ["v2"]
     assert _active_tags() == []

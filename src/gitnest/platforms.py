@@ -70,7 +70,7 @@ ARCH_ALIASES = {
 LIBC_ALIASES = {"gnu": LIBC_GNU, "glibc": LIBC_GNU, "musl": LIBC_MUSL}
 
 # Tokens found in release asset names. Values outside OS_VALUES/ARCH_VALUES name
-# platforms gtr does not target; they only serve to exclude assets.
+# platforms gitnest does not target; they only serve to exclude assets.
 _NAME_OS_TOKENS = {
     "linux": OS_LINUX,
     "linux64": OS_LINUX,
@@ -680,7 +680,7 @@ def resolve_platform(os_name: str | None = None, arch: str | None = None, libc: 
 
 
 def is_host_platform(target: Platform) -> bool:
-    """Return whether ``target`` is the machine gtr runs on (OS and architecture)."""
+    """Return whether ``target`` is the machine gitnest runs on (OS and architecture)."""
     try:
         host = detect_platform()
     except ValueError:
@@ -897,7 +897,7 @@ def platform_mismatch(name: str, target: Platform) -> str | None:
     source archive, a pure-Python wheel) fits any target, and the fallbacks
     selection accepts (32-bit x86 on x86_64, musl on glibc, Rosetta, Windows ARM64
     emulation) fit too. Wheel interpreter tags are not checked: the target Python
-    may not be the one running gtr.
+    may not be the one running gitnest.
     """
     traits = _asset_traits(name)
     if traits.oses and target.os not in traits.oses:
@@ -947,7 +947,7 @@ def select_assets(
 
     Stages, in order: drop sidecar files; keep names matching ``pattern``
     (whole name, case-insensitive ``*``/``?``/``[...]``); keep the ``ext`` kind
-    (or kinds gtr can install on the target OS); apply ``filters`` (``^`` prefix
+    (or kinds gitnest can install on the target OS); apply ``filters`` (``^`` prefix
     excludes); keep the target OS, then the best architecture tier, then the best
     Linux libc tier. Assets naming no OS are used only when no OS-specific asset
     fits. Wheels are judged by their compatibility tags, and by the running
@@ -1185,7 +1185,7 @@ def no_match_message(result: SelectionResult[Any]) -> str:
         }
     )
     if unsupported:
-        parts.append(f"Formats gtr cannot install yet: {', '.join(unsupported)}")
+        parts.append(f"Formats gitnest cannot install yet: {', '.join(unsupported)}")
     parts.append(SELECTION_HINT)
     return "\n".join(parts)
 

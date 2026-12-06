@@ -1,4 +1,4 @@
-"""Terminal output of the gtr CLI.
+"""Terminal output of the gitnest CLI.
 
 Data goes to stdout through :func:`out`. Status messages, progress indicators, and questions go to
 stderr through :data:`CONSOLE`, which the log handler and the progress displays share so that
@@ -9,7 +9,7 @@ Library modules log through ``logging.getLogger(__name__)`` and call :func:`prog
 it once per command), indicators do nothing and questions use a plain console prompt.
 
 A front end that owns the terminal (such as the terminal UI) installs a :class:`Reporter` with
-:func:`use_reporter`: progress, spinners, and the output of processes gtr starts then go to it
+:func:`use_reporter`: progress, spinners, and the output of processes gitnest starts then go to it
 instead of stderr, and questions on the terminal raise instead of reading stdin.
 """
 
@@ -41,7 +41,7 @@ QUIET = -1
 NORMAL = 0
 VERBOSE = 1
 
-CLI_LOGGER = "gtr.cli"
+CLI_LOGGER = "gitnest.cli"
 CONSOLE = Console(stderr=True)
 """The single stderr console shared by log records, progress displays, and questions."""
 
@@ -66,7 +66,7 @@ class ProgressHandle(Protocol):
 
 
 class Reporter(Protocol):
-    """Receives gtr's progress, spinners, and child process output instead of the terminal."""
+    """Receives gitnest's progress, spinners, and child process output instead of the terminal."""
 
     def progress(self, description: str, total: int | None, cancellable: bool) -> AbstractContextManager[ProgressHandle]:
         """Show a progress for the duration of the returned context; ``total`` may be unknown."""
@@ -75,7 +75,7 @@ class Reporter(Protocol):
         """Show that ``description`` is running for the duration of the returned context."""
 
     def process_output(self, line: str) -> None:
-        """Show one line of output of a process gtr started (pip, pipx, an installer)."""
+        """Show one line of output of a process gitnest started (pip, pipx, an installer)."""
 
 
 class _State:
@@ -96,7 +96,7 @@ class _Handler(tuning.TunedHandler):
 
 
 def configure(verbosity: int = NORMAL) -> None:
-    """Send gtr log records to :data:`CONSOLE` and enable progress indicators.
+    """Send gitnest log records to :data:`CONSOLE` and enable progress indicators.
 
     ``verbosity`` is :data:`QUIET` (warnings and errors, no indicators), :data:`NORMAL`
     (information and success too), or :data:`VERBOSE` (debug detail too). Indicators appear only
@@ -110,22 +110,22 @@ def configure(verbosity: int = NORMAL) -> None:
         CONSOLE.width = _NO_WRAP_WIDTH
     handler = _Handler(console=CONSOLE, markup=False, show_time=False, show_path=False)
     tuning.basicConfig(handlers=[handler], level=logging.WARNING, force=True)
-    logging.getLogger("gtr").setLevel(_LEVELS[verbosity])
+    logging.getLogger("gitnest").setLevel(_LEVELS[verbosity])
     _State.configured = True
     _State.indicators = terminal and verbosity != QUIET
     _State.attached = False
 
 
 def attach_handler(handler: logging.Handler) -> None:
-    """Send gtr log records to ``handler`` alone, for a program that owns the whole terminal.
+    """Send gitnest log records to ``handler`` alone, for a program that owns the whole terminal.
 
-    gtr records from information level up reach ``handler``, and other libraries' records from
+    gitnest records from information level up reach ``handler``, and other libraries' records from
     warning level up. Progress indicators are off and nothing is written to stderr. Until
     :func:`configure` runs again, :func:`ask`, :func:`choose`, and :func:`confirm` raise
     ``RuntimeError`` instead of reading the terminal.
     """
     tuning.basicConfig(handlers=[handler], level=logging.WARNING, force=True)
-    logging.getLogger("gtr").setLevel(logging.INFO)
+    logging.getLogger("gitnest").setLevel(logging.INFO)
     _State.configured = False
     _State.indicators = False
     _State.attached = True
@@ -133,7 +133,7 @@ def attach_handler(handler: logging.Handler) -> None:
 
 def _check_terminal_free(question: str) -> None:
     if _State.attached or _State.reporter is not None:
-        raise RuntimeError(f"gtr cannot ask on the terminal while another program owns it: {question}")
+        raise RuntimeError(f"gitnest cannot ask on the terminal while another program owns it: {question}")
 
 
 @contextmanager
@@ -142,7 +142,7 @@ def use_reporter(reporter: Reporter) -> Iterator[Reporter]:
 
     The reporter is process-wide, so install it around work that runs one operation at a time.
     :func:`progress_bytes` and :func:`spinner` delegate to it whether or not :func:`configure` ran,
-    processes gtr starts get their output read line by line and passed to
+    processes gitnest starts get their output read line by line and passed to
     :meth:`Reporter.process_output` (with stdin closed), and :func:`ask`, :func:`choose`, and
     :func:`confirm` raise ``RuntimeError`` naming the question instead of reading stdin.
     """

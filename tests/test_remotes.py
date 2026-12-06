@@ -5,10 +5,10 @@ import pytest
 import requests
 import responses
 
-from gtr import AssetInfo, CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, RemoteURLTarget, TagInfo
-from gtr import platforms, remotes
-from gtr.platforms import AssetSelectionError, Platform, SelectionInputs
-from gtr.sessions import clear_provider_sessions, get_provider_session
+from gitnest import AssetInfo, CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, RemoteURLTarget, TagInfo
+from gitnest import platforms, remotes
+from gitnest.platforms import AssetSelectionError, Platform, SelectionInputs
+from gitnest.sessions import clear_provider_sessions, get_provider_session
 
 ASSET_API = "https://api.github.com/repos/apple/swift-protobuf/releases/assets"
 
@@ -21,7 +21,7 @@ class _ConfEntry:
 class _Conf:
     def __init__(self, **values: object) -> None:
         self._values = {
-            "APP_DIR": "~/.gtr",
+            "APP_DIR": "~/.gitnest",
             "github.token": None,
             "gitlab.token": None,
             "gitea.token": None,
@@ -167,7 +167,7 @@ def test_require_release_support_explains_manual_install_for_direct(monkeypatch)
     with pytest.raises(ValueError, match="direct apps are downloaded manually and have no forge to query") as excinfo:
         remotes.require_release_support(direct, "Download")
 
-    assert "gtr install --untrusted --from direct/acme/tool/TAG PATH" in str(excinfo.value)
+    assert "gitnest install --untrusted --from direct/acme/tool/TAG PATH" in str(excinfo.value)
 
 
 def test_require_release_support_names_unsupported_provider(monkeypatch) -> None:
@@ -373,7 +373,7 @@ def test_github_instances_share_provider_session_without_credentials(monkeypatch
     monkeypatch.setattr(remotes, "CONF", _conf(**{"github.token": "secret"}))
 
     first = Github(owner="apple", repo="swift-protobuf")
-    second = Github(owner="octanima-labs", repo="gtr")
+    second = Github(owner="octanima-labs", repo="gitnest")
 
     assert first._session() is second._session()
     assert first._session() is get_provider_session("github")
@@ -1308,7 +1308,7 @@ def test_download_logs_selection_and_result(monkeypatch, tmp_path, caplog) -> No
     monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     responses.get(LATEST_URL, json=_multi_platform_payload(), status=200)
     responses.get(f"{ASSET_API}/tool-x86_64-unknown-linux-gnu.tar.gz", body=b"data", status=200)
-    caplog.set_level(logging.DEBUG, logger="gtr")
+    caplog.set_level(logging.DEBUG, logger="gitnest")
 
     result = Github(owner="apple", repo="swift-protobuf").download_asset()
 

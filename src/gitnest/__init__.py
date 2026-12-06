@@ -54,11 +54,11 @@ from .utils import (
     update,
 )
 
-# Library callers see no gtr messages unless they configure logging; the CLI configures it in gtr.ui.
+# Library callers see no gitnest messages unless they configure logging; the CLI configures it in gitnest.ui.
 logging.getLogger(__name__).addHandler(logging.NullHandler())
 
 YAML_SCHEMA = 2
-"""Schema number of every CLI ``--yaml`` document, reported by ``gtr --yaml --version``.
+"""Schema number of every CLI ``--yaml`` document, reported by ``gitnest --yaml --version``.
 
 Fields documented for a schema keep their name, nesting, type, and meaning. Adding
 fields keeps the number; renaming, removing, retyping, or changing the meaning of a

@@ -293,8 +293,8 @@ class HandoffDialog(Dialog[str | None]):
             yield Label(Text(f"Remove {self.label}"), classes="title")
             yield Static(
                 Text(
-                    "gtr does not remove system packages. Run this command in a shell; it removes the "
-                    "package and then confirms the removal to gtr. Or remove the package your own way "
+                    "gitnest does not remove system packages. Run this command in a shell; it removes the "
+                    "package and then confirms the removal to gitnest. Or remove the package your own way "
                     "and press f here."
                 )
             )
@@ -347,9 +347,9 @@ class HelpDialog(Dialog[None]):
         lines.append("  cancels a download or closes the panel.")
         lines.append("Dialogs: Tab moves between buttons, Enter presses one, Escape cancels.")
         lines.append("Confirmations: y confirms, n cancels. The mouse works too.")
-        lines.append("Scripts keep using the CLI: gtr --help lists its commands.")
+        lines.append("Scripts keep using the CLI: gitnest --help lists its commands.")
         with Vertical():
-            yield Label("gtr keys", classes="title")
+            yield Label("gitnest keys", classes="title")
             with VerticalScroll():
                 yield Static(Text("\n".join(lines)), id="keys")
             with Horizontal(classes="buttons"):

@@ -1,7 +1,7 @@
-"""The gtr terminal UI: browse installed and downloaded apps and switch, uninstall, or clean them.
+"""The gitnest terminal UI: browse installed and downloaded apps and switch, uninstall, or clean them.
 
-``gtr`` without a command opens it on an interactive terminal. :mod:`gtr.tui.model` holds the
-Textual-free view model and action rules; :mod:`gtr.tui.app` and :mod:`gtr.tui.dialogs` hold the
+``gitnest`` without a command opens it on an interactive terminal. :mod:`gitnest.tui.model` holds the
+Textual-free view model and action rules; :mod:`gitnest.tui.app` and :mod:`gitnest.tui.dialogs` hold the
 Textual application. Textual is imported only when :func:`run` is called.
 """
 
@@ -17,12 +17,12 @@ def run() -> None:
 
     The UI lists the apps in ``APP_DIR`` grouped by provider and owner, shows each app's versions
     (active, installed, downloaded only, or missing), and switches, uninstalls, deletes, or cleans
-    them with the same rules and results as the CLI commands. While it runs, gtr's log records go
+    them with the same rules and results as the CLI commands. While it runs, gitnest's log records go
     to its log pane and nothing else writes to the terminal; afterwards they go to stderr again.
     """
-    from .app import GtrApp
+    from .app import GitnestApp
 
-    app = GtrApp()
+    app = GitnestApp()
     ui.attach_handler(app.handler)
     try:
         app.run()

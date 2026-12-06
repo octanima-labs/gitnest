@@ -1,7 +1,7 @@
 """View model of the terminal UI: apps, their versions, and which actions apply to them.
 
-Everything here is plain data and pure rules built on the library (:func:`gtr.list_apps` and
-:func:`gtr.installed_versions`), so it is tested without a terminal and imports no Textual.
+Everything here is plain data and pure rules built on the library (:func:`gitnest.list_apps` and
+:func:`gitnest.installed_versions`), so it is tested without a terminal and imports no Textual.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ STATE_LABELS = {
 }
 """Symbol and word for each state, so states never depend on color alone."""
 
-EMPTY_MESSAGE = "No apps found. Install one with: gtr install -D PROVIDER/OWNER/REPO"
+EMPTY_MESSAGE = "No apps found. Install one with: gitnest install -D PROVIDER/OWNER/REPO"
 
 
 @dataclass(frozen=True)
@@ -60,11 +60,11 @@ class VersionView:
     """Install record ID; ``None`` for downloaded-only versions."""
     origin: str | None = None
     channel: str | None = None
-    """Release channel recorded by ``gtr install -D`` (``stable`` or ``prerelease``), else ``None``."""
+    """Release channel recorded by ``gitnest install -D`` (``stable`` or ``prerelease``), else ``None``."""
     launchers: tuple[Path, ...] = ()
     shortcuts: tuple[Path, ...] = ()
     switchable: bool = False
-    """Whether the kind can switch versions (see :data:`gtr.utils.SWITCHABLE_KINDS`)."""
+    """Whether the kind can switch versions (see :data:`gitnest.utils.SWITCHABLE_KINDS`)."""
     path: Path | None = None
     """Install destination, or the downloaded tag directory."""
     installed_at: str | None = None
@@ -78,7 +78,7 @@ class VersionView:
 
     @property
     def system_package(self) -> bool:
-        """``True`` for ``.deb``/``.rpm`` versions, which gtr hands off to the package manager."""
+        """``True`` for ``.deb``/``.rpm`` versions, which gitnest hands off to the package manager."""
         return self.kind == INSTALL_SYSTEM_PACKAGE
 
 
@@ -105,7 +105,7 @@ class AppView:
 
 @dataclass(frozen=True)
 class BrowseModel:
-    """Every app found in ``APP_DIR`` plus the warnings ``gtr list`` reports."""
+    """Every app found in ``APP_DIR`` plus the warnings ``gitnest list`` reports."""
 
     app_dir: Path
     apps: tuple[AppView, ...]
@@ -324,15 +324,15 @@ def panel_transition(state: PanelState, event: str) -> PanelState:
 
 
 DOWNLOAD = "download"
-"""Download the checked asset only, as ``gtr download``."""
+"""Download the checked asset only, as ``gitnest download``."""
 INSTALL = "install"
-"""Install the checked asset as the app's first version, as ``gtr install -D``."""
+"""Install the checked asset as the app's first version, as ``gitnest install -D``."""
 UPDATE = "update"
-"""Install it as the new version, as ``gtr install --update -D``."""
+"""Install it as the new version, as ``gitnest install --update -D``."""
 SIDE_BY_SIDE = "side_by_side"
 """Install it beside the installed versions, inactive."""
 SWITCH = "switch"
-"""Make the installed checked tag active, as ``gtr switch``."""
+"""Make the installed checked tag active, as ``gitnest switch``."""
 
 ACTION_LABELS = {
     DOWNLOAD: "Download",

@@ -21,9 +21,9 @@ from tui_support import (
     tag_dir,
 )
 
-from gtr import check_install_options, install
-from gtr.tui import model
-from gtr.tui.model import (
+from gitnest import check_install_options, install
+from gitnest.tui import model
+from gitnest.tui.model import (
     ACTIVE,
     DOWNLOAD,
     DOWNLOADED,
@@ -68,7 +68,7 @@ def _version(app: AppView, tag: str) -> VersionView:
 
 
 def test_model_and_cli_do_not_import_textual() -> None:
-    code = "import sys, gtr.tui.model, gtr.__main__; sys.exit('textual' in sys.modules)"
+    code = "import sys, gitnest.tui.model, gitnest.__main__; sys.exit('textual' in sys.modules)"
 
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
 
@@ -96,7 +96,7 @@ def test_versions_have_states_newest_installed_first_then_downloads(app_dir, tmp
     assert [version.tag for version in app.installed] == ["v10.2.0", "v9.0.0"]
 
 
-def test_apps_are_grouped_like_gtr_list(app_dir) -> None:
+def test_apps_are_grouped_like_gitnest_list(app_dir) -> None:
     fd_versions(app_dir)
     archive(app_dir, RIPGREP, "14.1.0")
 
@@ -164,14 +164,14 @@ def test_interrupted_switch_notes(app_dir, tmp_path) -> None:
 
     [note] = load_model().notes
 
-    assert f"gtr switch {FD} v9.0.0" in note
+    assert f"gitnest switch {FD} v9.0.0" in note
 
 
 def test_empty_app_dir(app_dir) -> None:
     listing = load_model()
 
     assert listing.apps == ()
-    assert "gtr install -D PROVIDER/OWNER/REPO" in model.EMPTY_MESSAGE
+    assert "gitnest install -D PROVIDER/OWNER/REPO" in model.EMPTY_MESSAGE
 
 
 def test_downloaded_directory_of_an_installed_tag_is_not_a_second_version(app_dir) -> None:
@@ -248,14 +248,14 @@ def test_delete_and_clean_rules() -> None:
 
 def test_error_text_has_notes_and_http_explanations() -> None:
     error = ValueError("Switch failed")
-    error.add_note("Retry with: gtr switch fd v1")
+    error.add_note("Retry with: gitnest switch fd v1")
     response = requests.Response()
     response.status_code = 404
     response.url = "https://api.github.com/repos/sharkdp/fd/releases/tags/v9"
     response.request = requests.Request("GET", response.url).prepare()
     http_error = requests.HTTPError("404 Client Error", response=response)
 
-    assert error_text(error) == "Switch failed\nRetry with: gtr switch fd v1"
+    assert error_text(error) == "Switch failed\nRetry with: gitnest switch fd v1"
     assert error_text(RuntimeError()) == "RuntimeError"
     assert error_text(http_error).startswith("Not found on github")
 

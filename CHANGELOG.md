@@ -6,12 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-06
+
+### Breaking Changes
+
+- The project is renamed from gtr to gitnest (the name `gtr` is taken on PyPI): the distribution is `gitnest` (`pipx install gitnest`), the Python package is `gitnest` (`import gitnest`), and the CLI is `gitnest`. Hints and handoff commands print `gitnest ...`; the logger is `gitnest`.
+- The app directory defaults to `~/.gitnest` and the user configuration moved to the `gitnest` config directory (`~/.config/gitnest/conf.yaml` on Linux). Nothing is migrated: records and launchers hold absolute paths into the old directory, so either move `~/.config/gtr/conf.yaml` to the new location and set `APP_DIR: ~/.gtr` in it to keep managing existing installs, or uninstall them with gtr before switching. New Windows Start Menu shortcuts go to a `gitnest` folder, and the integration-test variables are `GITNEST_INTEGRATION*`.
+
 ### Added
 
-- `gtr` without a command on an interactive terminal opens an interactive interface: browse installed and downloaded apps by provider and owner, see each version's state (active, installed, downloaded only, missing), kind, channel, origin, and launchers, and switch (`s`/Enter), uninstall a version (`u`) or the app (`U`), delete a downloaded-only version (`x`), or clean the app's unused downloads (`c`) with the same rules and results as the CLI. Destructive actions ask for confirmation; system package versions show the removal command with copy and confirm actions. Without a terminal, or with `--yaml`, bare `gtr` stays a usage error (exit 2).
+- `gitnest` without a command on an interactive terminal opens an interactive interface: browse installed and downloaded apps by provider and owner, see each version's state (active, installed, downloaded only, missing), kind, channel, origin, and launchers, and switch (`s`/Enter), uninstall a version (`u`) or the app (`U`), delete a downloaded-only version (`x`), or clean the app's unused downloads (`c`) with the same rules and results as the CLI. Destructive actions ask for confirmation; system package versions show the removal command with copy and confirm actions. Without a terminal, or with `--yaml`, bare `gitnest` stays a usage error (exit 2).
 - Textual is a direct dependency (`textual>=8,<9`); it was already installed through Confease.
 - Install panel in the interactive interface (`i`): check a release target, URL, or local file (with its `--from` release and origin) without side effects, pick among tied assets, then Download, Install, Update, Install side by side, or Switch, with launcher names asked in a dialog, cancellable download progress, pip/pipx/installer output in the Messages pane, and the `.deb`/`.rpm` handoff with Copy and Confirm install.
-- Library hooks for front ends: `choose_links=` on `install()`, `install_from_url()`, and `update()` (asked instead of the terminal); `install_from_url(expect_asset=)` installs exactly a checked asset or refuses before downloading; `resolution_names()`, `check_install_source()`, `check_install_options()`, and `gtr.remotes.parse_from_target()`; `gtr.ui.use_reporter()` routes progress, spinners, and child process output to a front end, and a cancellable download raises `gtr.ui.Cancelled`.
+- Library hooks for front ends: `choose_links=` on `install()`, `install_from_url()`, and `update()` (asked instead of the terminal); `install_from_url(expect_asset=)` installs exactly a checked asset or refuses before downloading; `resolution_names()`, `check_install_source()`, `check_install_options()`, and `gitnest.remotes.parse_from_target()`; `gitnest.ui.use_reporter()` routes progress, spinners, and child process output to a front end, and a cancellable download raises `gitnest.ui.Cancelled`.
 
 ## [0.4.0] - 2026-12-06
 

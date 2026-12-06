@@ -15,7 +15,7 @@ from conftest import (
     NVIM_OLD,
     conf,
     dry_run,
-    gtr,
+    gitnest,
 )
 
 F = f"{FRIDA}/{FRIDA_TAG}"
@@ -111,7 +111,7 @@ def test_ambiguous(args: list[str], candidates: list[str]) -> None:
 
 
 def test_ambiguity_fails_without_a_terminal() -> None:
-    result = gtr("download", f"{NVIM}/{NVIM_OLD}", expect=1)
+    result = gitnest("download", f"{NVIM}/{NVIM_OLD}", expect=1)
     assert "nvim-linux-x86_64.appimage" in result.stderr
 
 
@@ -208,7 +208,7 @@ def test_ext_replaces_preferences() -> None:
 
 def test_invalid_preferences_are_rejected() -> None:
     with conf({"assets": {"bogus": {}}}):
-        result = gtr("download", "--dry-run", f"{NVIM}/{NVIM_OLD}", expect=1)
+        result = gitnest("download", "--dry-run", f"{NVIM}/{NVIM_OLD}", expect=1)
     assert "assets.bogus" in result.stderr
 
 
@@ -222,11 +222,11 @@ def test_invalid_preferences_are_rejected() -> None:
         pytest.param([f"{URL}/commit/{'a' * 40}"], "Commit URLs cannot be downloaded", id="commit-url"),
         pytest.param([f"{F}/.zip", "--ext", ".zip"], "its selector already sets the asset kind", id="selector-and-ext"),
         pytest.param(["frida/frida"], "Did you mean github/frida/frida?", id="missing-provider"),
-        pytest.param(["direct/frida/frida/1.0"], "gtr install --untrusted --from direct/frida/frida/TAG", id="direct"),
+        pytest.param(["direct/frida/frida/1.0"], "gitnest install --untrusted --from direct/frida/frida/TAG", id="direct"),
         pytest.param(["gitea/frida/frida/1.0"], "not implemented for provider", id="gitea"),
         pytest.param([f"{FRIDA}/does-not-exist"], "Not found on github", id="unknown-tag"),
     ],
 )
 def test_rejected_targets(args: list[str], message: str) -> None:
-    result = gtr("download", "--dry-run", *args, expect=1)
+    result = gitnest("download", "--dry-run", *args, expect=1)
     assert message in result.stderr

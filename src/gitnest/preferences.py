@@ -1,4 +1,4 @@
-"""Load per-OS asset preferences from the gtr configuration."""
+"""Load per-OS asset preferences from the gitnest configuration."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from .platforms import OS_VALUES, AssetPreferences
 
 PREFERENCE_KEYS = ("preferred_extensions", "preferred_variants")
 
-# Invalid configuration is reported as ValueError throughout gtr, including wrong
+# Invalid configuration is reported as ValueError throughout gitnest, including wrong
 # value types (hence the TRY004 suppressions below).
 
 
@@ -24,7 +24,7 @@ def _strings(value: Any, key: str) -> tuple[str, ...]:
 def load_preferences(os_name: str, conf: Any = None) -> AssetPreferences:
     """Return the configured :class:`AssetPreferences` for ``os_name``.
 
-    Reads the ``assets`` section of ``conf`` (default: the gtr configuration).
+    Reads the ``assets`` section of ``conf`` (default: the gitnest configuration).
     Keys under ``assets`` must be ``linux``, ``windows``, or ``macos``, and each
     OS section may only contain ``preferred_extensions`` and ``preferred_variants``
     lists of strings.

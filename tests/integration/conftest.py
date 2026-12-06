@@ -1,7 +1,7 @@
-"""Integration suite: the installed ``gtr`` CLI against live GitHub and GitLab releases.
+"""Integration suite: the installed ``gitnest`` CLI against live GitHub and GitLab releases.
 
 Runs only inside the Docker image built by ``tests/integration/run.sh``; it writes to
-the real HOME (``~/.gtr``, ``~/.local/bin``, ``~/.config/gtr``) and runs ``sudo apt``.
+the real HOME (``~/.gitnest``, ``~/.local/bin``, ``~/.config/gitnest``) and runs ``sudo apt``.
 
 Test classes are ordered lifecycles marked ``incremental``: once a step fails, the
 remaining steps of that class xfail instead of reporting follow-on failures.
@@ -22,11 +22,11 @@ import pytest
 import yaml
 
 HOME = Path.home()
-APP_DIR = HOME / ".gtr"
+APP_DIR = HOME / ".gitnest"
 BIN_DIR = HOME / ".local" / "bin"
-CONF_FILE = HOME / ".config" / "gtr" / "conf.yaml"
+CONF_FILE = HOME / ".config" / "gitnest" / "conf.yaml"
 METADATA_FILE = APP_DIR / "installs.yaml"
-GTR = shutil.which("gtr") or "gtr"
+GITNEST = shutil.which("gitnest") or "gitnest"
 
 # Pinned releases keep results repeatable; only explicit "latest" tests follow upstream.
 FRIDA = "github/frida/frida"
@@ -83,17 +83,17 @@ def run(*args: str | Path, expect: int | None = 0, env: dict[str, str] | None = 
     return result
 
 
-def gtr(*args: str | Path, expect: int | None = 0) -> Result:
-    return run(GTR, *args, expect=expect)
+def gitnest(*args: str | Path, expect: int | None = 0) -> Result:
+    return run(GITNEST, *args, expect=expect)
 
 
-def gtr_yaml(*args: str | Path) -> Any:
-    return gtr("--yaml", *args).yaml()
+def gitnest_yaml(*args: str | Path) -> Any:
+    return gitnest("--yaml", *args).yaml()
 
 
 def dry_run(*args: str | Path) -> dict[str, Any]:
-    """Selection report of ``gtr download --dry-run`` (no download)."""
-    return gtr_yaml("download", "--dry-run", *args)
+    """Selection report of ``gitnest download --dry-run`` (no download)."""
+    return gitnest_yaml("download", "--dry-run", *args)
 
 
 def records(repo_key: str) -> list[dict[str, Any]]:
@@ -130,7 +130,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    if os.environ.get("GTR_INTEGRATION") == "1":
+    if os.environ.get("GITNEST_INTEGRATION") == "1":
         return
     skip = pytest.mark.skip(reason="integration tests run in Docker: tests/integration/run.sh")
     for item in items:

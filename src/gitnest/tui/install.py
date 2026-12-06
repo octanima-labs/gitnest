@@ -1,10 +1,10 @@
 """Install panel of the terminal UI: check a release target, URL, or local file, then act on the result.
 
-The panel follows :class:`gtr.tui.model.PanelState`: editing, checking, checked, running, then done
-or failed. A check resolves without side effects (:func:`gtr.resolve_install_url` or
-:func:`gtr.check_install_source`); the actions offered by :func:`gtr.tui.model.offered_actions`
-then run the same library calls as ``gtr download``, ``gtr install -D``, ``gtr install --update -D``,
-``gtr install --untrusted --from``, and ``gtr switch``, installing exactly the checked asset
+The panel follows :class:`gitnest.tui.model.PanelState`: editing, checking, checked, running, then done
+or failed. A check resolves without side effects (:func:`gitnest.resolve_install_url` or
+:func:`gitnest.check_install_source`); the actions offered by :func:`gitnest.tui.model.offered_actions`
+then run the same library calls as ``gitnest download``, ``gitnest install -D``, ``gitnest install --update -D``,
+``gitnest install --untrusted --from``, and ``gitnest switch``, installing exactly the checked asset
 (``expect_asset``).
 """
 
@@ -81,14 +81,14 @@ from .model import (
 )
 
 if TYPE_CHECKING:
-    from .app import GtrApp, ProgressState
+    from .app import GitnestApp, ProgressState
 
-log = logging.getLogger("gtr.tui")
+log = logging.getLogger("gitnest.tui")
 
 RELEASE_MODE = "release-mode"
 FILE_MODE = "file-mode"
 CONFIRM_INSTALL = "confirm_install"
-CHECK_HINT = "Press Enter in a field (or Check) to see what gtr would install. Nothing is downloaded yet."
+CHECK_HINT = "Press Enter in a field (or Check) to see what gitnest would install. Nothing is downloaded yet."
 
 
 @dataclass(frozen=True)
@@ -200,9 +200,9 @@ class InstallScreen(Screen[None]):
         """An explanation that stays shown while the user edits, until the next check."""
 
     @property
-    def gtr(self) -> GtrApp:
-        """The running :class:`gtr.tui.app.GtrApp`."""
-        return cast("GtrApp", self.app)
+    def gitnest(self) -> GitnestApp:
+        """The running :class:`gitnest.tui.app.GitnestApp`."""
+        return cast("GitnestApp", self.app)
 
     # --- layout -----------------------------------------------------------------------
 
@@ -338,7 +338,7 @@ class InstallScreen(Screen[None]):
     def action_check(self) -> None:
         """Check the target or file without changing anything, and show what would be installed."""
         if self.state in {PanelState.CHECKING, PanelState.RUNNING}:
-            self.gtr.notify("Wait for the running step to finish.", severity="warning", markup=False)
+            self.gitnest.notify("Wait for the running step to finish.", severity="warning", markup=False)
             return
         if self._mode() == RELEASE_MODE:
             self._check_release()
@@ -351,7 +351,7 @@ class InstallScreen(Screen[None]):
         self._return_focus = self.focused
         self.state = panel_transition(self.state, event)
         self._render_actions()
-        if not self.gtr.run_operation(description, job, done, failed):
+        if not self.gitnest.run_operation(description, job, done, failed):
             self.state = previous
             self._render_actions()
 
@@ -380,7 +380,7 @@ class InstallScreen(Screen[None]):
             self._switch_to_file_mode(text, target.tag)
             return
         repo_key = make_repo_key(provider, owner, repo)
-        as_update = checks_as_update(self.gtr.model.app(repo_key))
+        as_update = checks_as_update(self.gitnest.model.app(repo_key))
         self._clear_result("Checking…")
         self._start(
             "check",
@@ -431,7 +431,7 @@ class InstallScreen(Screen[None]):
         assert resolution is not None
         report = resolution.report()
         asset = self._asset()
-        self.offer = offered_actions(report, self.gtr.model.app(self.repo_key), asset)
+        self.offer = offered_actions(report, self.gitnest.model.app(self.repo_key), asset)
         table = self.query_one("#assets", DataTable)
         table.clear()
         for item in report["assets"]:
@@ -513,15 +513,15 @@ class InstallScreen(Screen[None]):
             except ValueError as error:  # no supported package manager on this machine
                 self.state = panel_transition(self.state, "edit")
                 self._clear_result()
-                self._summary(f"gtr does not install system packages, and {error}.", error=True)
+                self._summary(f"gitnest does not install system packages, and {error}.", error=True)
                 return
             self.handoff = _Handoff(source.path, origin, command, context)
-            lines.append("gtr does not install system packages. Run this in a shell, then Confirm install:")
+            lines.append("gitnest does not install system packages. Run this in a shell, then Confirm install:")
             lines.append(f"  {self.handoff.command}")
             self.offer = Offer()
         else:
             offer = offered_actions(
-                {"release": source.tag, "result": "selected"}, self.gtr.model.app(source.repo_key), source.path.name
+                {"release": source.tag, "result": "selected"}, self.gitnest.model.app(source.repo_key), source.path.name
             )
             self.offer = Offer(tuple(action for action in offer.actions if action != DOWNLOAD), offer.notice)
             if offer.notice:
@@ -551,7 +551,7 @@ class InstallScreen(Screen[None]):
             self._confirm_install(self.handoff)
             return
         if self.state != PanelState.CHECKED or action not in self.offer.actions:
-            self.gtr.notify("Check again before acting: the inputs changed.", severity="warning", markup=False)
+            self.gitnest.notify("Check again before acting: the inputs changed.", severity="warning", markup=False)
             return
         job = self._local_job(action) if self.local is not None else self._release_job(action)
         self._start("run", f"{ACTION_LABELS[action]} {self.repo_key}", job, self._done, self._failed)
@@ -567,7 +567,7 @@ class InstallScreen(Screen[None]):
             tag = tag_dir_name(resolution.release.tag_name)
             repo_key = self.repo_key
             assert repo_key is not None
-            return lambda: switch(repo_key, tag, choose_links=self.gtr._choose_launchers)
+            return lambda: switch(repo_key, tag, choose_links=self.gitnest._choose_launchers)
         common = self._common()
         options = self._release_options()
         return lambda: install_from_url(
@@ -581,7 +581,7 @@ class InstallScreen(Screen[None]):
             ignore_platform=common["ignore_platform"],
             update=action != INSTALL,
             no_links=action == SIDE_BY_SIDE,
-            choose_links=self.gtr.choose_install_launchers,
+            choose_links=self.gitnest.choose_install_launchers,
             expect_asset=asset,
         )
 
@@ -589,7 +589,7 @@ class InstallScreen(Screen[None]):
         source = self.local
         assert source is not None
         if action == SWITCH:
-            return lambda: switch(source.repo_key, source.tag, choose_links=self.gtr._choose_launchers)
+            return lambda: switch(source.repo_key, source.tag, choose_links=self.gitnest._choose_launchers)
         release = self._value("#from")
         context = parse_from_target(release) if release else None
         untrusted: dict[str, Any] = {}
@@ -604,7 +604,7 @@ class InstallScreen(Screen[None]):
             update=action != INSTALL,
             no_links=action == SIDE_BY_SIDE,
             origin=origin,
-            choose_links=self.gtr.choose_install_launchers,
+            choose_links=self.gitnest.choose_install_launchers,
             **common,
             **untrusted,
         )
@@ -618,19 +618,19 @@ class InstallScreen(Screen[None]):
             self.handoff = _Handoff(download.path, download.source_url, handoff.command)
             lines = [
                 (
-                    f"Downloaded {download.filename}. gtr does not install system packages. Run this in a shell, "
+                    f"Downloaded {download.filename}. gitnest does not install system packages. Run this in a shell, "
                     "then Confirm install:"
                 ),
                 f"  {handoff.command}",
             ]
-            log.warning("gtr does not install system packages. Run:\n  %s", handoff.command)
+            log.warning("gitnest does not install system packages. Run:\n  %s", handoff.command)
         else:
             log.log(ui.SUCCESS, "%s", lines[0])
             for line in lines[1:]:
                 log.info("%s", line)
         self._summary("\n".join(lines))
         if self.repo_key is not None:
-            self.gtr.prefer_app(self.repo_key)
+            self.gitnest.prefer_app(self.repo_key)
         self._render_actions()
         self._restore_focus()
 
@@ -660,22 +660,22 @@ class InstallScreen(Screen[None]):
             self.handoff = None
             line = f"Confirmed {info.package_manager} package {info.package_name} {info.package_version}"
             log.log(ui.SUCCESS, "%s into %s", line, info.destination)
-            self._summary(f"{line}; gtr recorded it.")
+            self._summary(f"{line}; gitnest recorded it.")
             if self.repo_key is not None:
-                self.gtr.prefer_app(self.repo_key)
+                self.gitnest.prefer_app(self.repo_key)
             self._render_actions()
 
         def failed(error: BaseException) -> None:
             self._summary(error_text(error), error=True)
             self._render_actions()
 
-        self.gtr.run_operation(f"Confirming {handoff.path.name}", confirm, confirmed, failed)
+        self.gitnest.run_operation(f"Confirming {handoff.path.name}", confirm, confirmed, failed)
 
     def _copy(self) -> None:
         if self.handoff is None:
             return
         self.app.copy_to_clipboard(self.handoff.command)
-        self.gtr.notify(
+        self.gitnest.notify(
             "Copied the command. Some terminals ignore clipboard requests; select the text instead.", markup=False
         )
 
@@ -699,25 +699,25 @@ class InstallScreen(Screen[None]):
         row.set_class(progress is not None or activity is not None, "shown")
 
     def _cancel_download(self) -> None:
-        progress = self.gtr.progress
+        progress = self.gitnest.progress
         if progress is not None and progress.cancellable:
             progress.cancel()
-            self.gtr.notify("Cancelling the download…", markup=False)
+            self.gitnest.notify("Cancelling the download…", markup=False)
 
     def action_close(self) -> None:
         """Cancel a running download, or close the panel when nothing runs."""
-        progress = self.gtr.progress
+        progress = self.gitnest.progress
         if self.state == PanelState.RUNNING and progress is not None and progress.cancellable:
             self._cancel_download()
             return
-        if self.state in {PanelState.CHECKING, PanelState.RUNNING} or self.gtr.busy is not None:
-            self.gtr.notify(f"Wait: {self.gtr.busy or 'the step'} is still running.", severity="warning", markup=False)
+        if self.state in {PanelState.CHECKING, PanelState.RUNNING} or self.gitnest.busy is not None:
+            self.gitnest.notify(f"Wait: {self.gitnest.busy or 'the step'} is still running.", severity="warning", markup=False)
             return
         self.dismiss(None)
 
 
 def _download(text: str, resolution: AssetResolution, asset: str) -> DownloadInfo:
-    """Download the checked file into ``APP_DIR`` as ``gtr download`` does; record nothing."""
+    """Download the checked file into ``APP_DIR`` as ``gitnest download`` does; record nothing."""
     remote = require_release_support(Remote.parse_target(text).remote, "Download")
     tag = resolution.release.tag_name
     if resolution.asset is None and resolution.source_url is not None:
@@ -726,7 +726,7 @@ def _download(text: str, resolution: AssetResolution, asset: str) -> DownloadInf
 
 
 def _install_command(source: InstallSource, context: tuple[str, str, str, str] | None, origin: str | None) -> str:
-    """Return the install-and-confirm command of a local package, as ``gtr install PACKAGE`` prints it."""
+    """Return the install-and-confirm command of a local package, as ``gitnest install PACKAGE`` prints it."""
     manager = syspkg.manager_for(str(syspkg.package_kind(source.path)))
     release = format_target(*context) if context is not None else None
     return syspkg.install_handoff_command(manager, source.path, release, origin=origin)

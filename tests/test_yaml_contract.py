@@ -7,7 +7,7 @@ list document's items are ``[]``. A ``(prefix, SECTION)`` entry embeds another
 section's paths under ``prefix``.
 
 A failing check here means a documented field was renamed, removed, or moved:
-restore it, or raise ``gtr.YAML_SCHEMA`` and record the breaking change.
+restore it, or raise ``gitnest.YAML_SCHEMA`` and record the breaking change.
 """
 
 from __future__ import annotations
@@ -22,10 +22,10 @@ from typing import Any
 import pytest
 import yaml
 
-from gtr import YAML_SCHEMA, syspkg, utils
-from gtr import __main__ as cli
-from gtr.platforms import Platform, SelectionInputs, select_assets
-from gtr.remotes import (
+from gitnest import YAML_SCHEMA, syspkg, utils
+from gitnest import __main__ as cli
+from gitnest.platforms import Platform, SelectionInputs, select_assets
+from gitnest.remotes import (
     AssetInfo,
     AssetResolution,
     CommitInfo,
@@ -34,7 +34,7 @@ from gtr.remotes import (
     ReleaseInfo,
     TagInfo,
 )
-from gtr.utils import (
+from gitnest.utils import (
     AppListInfo,
     CleanInfo,
     CleanPath,
@@ -272,11 +272,11 @@ def key_paths(value: Any, prefix: str = "") -> set[str]:
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr("gtr.platforms.detect_platform", lambda: Platform("linux", "x86_64", "gnu"))
+    monkeypatch.setattr("gitnest.platforms.detect_platform", lambda: Platform("linux", "x86_64", "gnu"))
     monkeypatch.setenv("HOME", str(tmp_path.joinpath("home")))
     monkeypatch.setenv("XDG_BIN_HOME", str(tmp_path.joinpath("bin")))
-    monkeypatch.setattr("gtr.remotes.host_package_kinds", lambda: frozenset())
-    monkeypatch.setattr("gtr.remotes.CONF", _Conf(tmp_path.joinpath("apps")))
+    monkeypatch.setattr("gitnest.remotes.host_package_kinds", lambda: frozenset())
+    monkeypatch.setattr("gitnest.remotes.CONF", _Conf(tmp_path.joinpath("apps")))
 
 
 class _Conf:
@@ -330,8 +330,8 @@ def _install(tmp_path: Path) -> InstallInfo:
 
 def _handoff() -> HandoffInfo:
     return HandoffInfo(
-        package_manager="apt", command="sudo apt remove app && gtr uninstall --confirm github/o/r --id x",
-        confirm_command="gtr uninstall --confirm github/o/r --id x", package_name="app",
+        package_manager="apt", command="sudo apt remove app && gitnest uninstall --confirm github/o/r --id x",
+        confirm_command="gitnest uninstall --confirm github/o/r --id x", package_name="app",
     )
 
 
@@ -539,7 +539,7 @@ def test_readme_documents_every_contract_path() -> None:
 def test_readme_states_the_schema_number() -> None:
     reference = _yaml_reference()
     assert f"YAML schema {YAML_SCHEMA}" in reference
-    assert "gtr --yaml --version" in reference
+    assert "gitnest --yaml --version" in reference
 
 
 # --- outcomes ----------------------------------------------------------------------
@@ -584,7 +584,7 @@ def test_uninstall_handoff_yaml_from_a_real_record(monkeypatch, capsys, tmp_path
     cli.main(["uninstall", "--yaml", "github/o/r"])
 
     payload = yaml.safe_load(capsys.readouterr().out)
-    confirm = f"gtr uninstall --confirm github/o/r --id {shlex.quote(record_id)}"
+    confirm = f"gitnest uninstall --confirm github/o/r --id {shlex.quote(record_id)}"
     [removed] = payload["removed"]
     assert removed["handoff"] == {
         "package_manager": "apt",
