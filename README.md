@@ -665,8 +665,6 @@ run downloads it again. Library calls still raise their original exceptions.
 
 Downloads are saved under `APP_DIR/{provider}/{owner}/{repo}/{tag}/{filename}`, for example `~/.gitnest/github/astral-sh/uv/0.5.0/uv-x86_64-unknown-linux-gnu.tar.gz`. `APP_DIR` defaults to `~/.gitnest` on every OS and is managed by gitnest; set `APP_DIR` in the configuration to move it. `{provider}` is `github`, `direct` (see [Apps without a forge](#apps-without-a-forge)), or the name of a configured custom provider, so the same `owner/repo` on two providers never shares a directory. If a tag contains `/`, only the directory name replaces `/` with `-`; API lookups still use the exact tag.
 
-> **Upgrading from gtr:** gitnest was named gtr up to 0.4.0 and does not migrate its data. gtr 0.1.0 to 0.4.0 kept apps in `~/.gtr` and its configuration in `~/.config/gtr/conf.yaml`: either move that file to the gitnest configuration directory and set `APP_DIR: ~/.gtr` in it to keep managing those installs with gitnest, or uninstall them with gtr (`gtr list --installed` shows them) and reinstall them with `gitnest install -D github/OWNER/REPO`. Installs of gtr versions before 0.1.0 (the `~/Apps` default, records in `APP_DIR/.gtr`, launchers in `APP_DIR/bin`) are not read either; uninstall them with that version, then delete leftover files by hand.
-
 #### Release targets
 
 `gitnest download` and `gitnest install -D` take one argument, `TARGET`: a release target or a URL.

@@ -1113,9 +1113,7 @@ def _parser() -> ArgumentParser:
             "gitnest config) then uninstalls the oldest inactive versions; the active one is never\n"
             "removed. --no-links installs the new version inactive. pipx updates replace the\n"
             "old version. --venv wheels and system installers cannot be updated.\n"
-            "APP_DIR defaults to ~/.gitnest and install records live in APP_DIR/installs.yaml.\n"
-            "Apps installed by gtr, the former name of gitnest, stay in ~/.gtr and are not migrated:\n"
-            "set APP_DIR: ~/.gtr to keep managing them (see the README)."
+            "APP_DIR defaults to ~/.gitnest and install records live in APP_DIR/installs.yaml."
         ),
     )
     install_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
