@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-06
+
 ### Breaking Changes
 
 - The project is renamed from gtr to gitnest (the name `gtr` is taken on PyPI): the distribution is `gitnest` (`pipx install gitnest`), the Python package is `gitnest` (`import gitnest`), and the CLI is `gitnest`. Hints and handoff commands print `gitnest ...`; the logger is `gitnest`.
