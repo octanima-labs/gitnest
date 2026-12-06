@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
 ### Breaking Changes
 
 - `gtr uninstall --yaml` for a system package record reports a `handoff` mapping (`package_manager`, `package_name`, `command`, `confirm_command`) instead of the flat `handoff_command` string; read `handoff.command` where you read `handoff_command`. In the Python API, `UninstallInfo.handoff_command` is replaced by `UninstallInfo.handoff` (a `HandoffInfo`).
