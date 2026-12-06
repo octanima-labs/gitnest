@@ -1,7 +1,7 @@
 """System package (``.deb``/``.rpm``) metadata, installed-state queries, and handoff commands.
 
-gtr never installs or removes system packages itself. It builds copy-paste
-commands that pair the privileged package manager step with a gtr
+gitnest never installs or removes system packages itself. It builds copy-paste
+commands that pair the privileged package manager step with a gitnest
 confirmation, and it reads package state through the distribution's own
 read-only tools (``dpkg-deb``/``dpkg-query`` or ``rpm``).
 """
@@ -120,7 +120,7 @@ def remove_command(manager: str, name: str) -> str:
 
 
 def confirm_install_command(path: str | Path, context: str | None = None, *, origin: str | None = None) -> str:
-    """Return the ``gtr install --confirm`` command for ``path``.
+    """Return the ``gitnest install --confirm`` command for ``path``.
 
     ``context`` is the ``PROVIDER/OWNER/REPO/TAG`` release target for sources outside
     the downloaded layout; it is passed with ``--untrusted --from``. ``origin`` (the
@@ -131,7 +131,7 @@ def confirm_install_command(path: str | Path, context: str | None = None, *, ori
         options += ["--untrusted", "--from", shlex.quote(context)]
     if origin is not None:
         options += ["--origin", shlex.quote(origin)]
-    return f"gtr install {' '.join(options)} {shlex.quote(str(Path(path).absolute()))}"
+    return f"gitnest install {' '.join(options)} {shlex.quote(str(Path(path).absolute()))}"
 
 
 def install_handoff_command(
@@ -142,8 +142,8 @@ def install_handoff_command(
 
 
 def confirm_uninstall_command(repo_key: str, install_id: str) -> str:
-    """Return ``gtr uninstall --confirm PROVIDER/OWNER/REPO --id ID``, which deletes the record."""
-    return f"gtr uninstall --confirm {shlex.quote(repo_key)} --id {shlex.quote(install_id)}"
+    """Return ``gitnest uninstall --confirm PROVIDER/OWNER/REPO --id ID``, which deletes the record."""
+    return f"gitnest uninstall --confirm {shlex.quote(repo_key)} --id {shlex.quote(install_id)}"
 
 
 def uninstall_handoff_command(manager: str, name: str, repo_key: str, install_id: str) -> str:

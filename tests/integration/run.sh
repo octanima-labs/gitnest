@@ -10,7 +10,7 @@ if [[ -z "${GITHUB_TOKEN:-}" ]]; then
 fi
 
 cd "$(dirname "$0")/../.."
-image="${GTR_INTEGRATION_IMAGE:-gtr-integration}"
+image="${GITNEST_INTEGRATION_IMAGE:-gitnest-integration}"
 
 # An explicit tar context keeps the build small and works with or without BuildKit.
 tar --create --exclude=__pycache__ pyproject.toml README.md LICENSE src tests/integration \
@@ -18,4 +18,4 @@ tar --create --exclude=__pycache__ pyproject.toml README.md LICENSE src tests/in
 
 # Each run starts from a fresh container: empty HOME, APP_DIR, and launcher directory.
 # Pass a value-less -e so the token stays out of the process list.
-exec docker run --rm --platform linux/amd64 -e GITHUB_TOKEN ${GTR_INTEGRATION_TTY:+-it} "$image" "$@"
+exec docker run --rm --platform linux/amd64 -e GITHUB_TOKEN ${GITNEST_INTEGRATION_TTY:+-it} "$image" "$@"

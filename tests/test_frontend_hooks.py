@@ -23,7 +23,7 @@ from tui_support import (
     zip_bytes,
 )
 
-from gtr import (
+from gitnest import (
     check_install_source,
     install,
     install_from_url,
@@ -32,7 +32,7 @@ from gtr import (
     update,
     utils,
 )
-from gtr.remotes import parse_from_target
+from gitnest.remotes import parse_from_target
 
 
 class _TTY(io.StringIO):
@@ -54,7 +54,7 @@ class Handle:
 
 
 class Recorder:
-    """A reporter that records everything gtr reports."""
+    """A reporter that records everything gitnest reports."""
 
     def __init__(self, cancel_after: int | None = None) -> None:
         self.progress_calls: list[tuple[str, int | None, bool]] = []

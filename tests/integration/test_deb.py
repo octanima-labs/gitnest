@@ -1,11 +1,11 @@
-"""System package handoff with a real apt/dpkg: gtr prints commands, the tests run them verbatim."""
+"""System package handoff with a real apt/dpkg: gitnest prints commands, the tests run them verbatim."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 import pytest
-from conftest import FD, FD_DEB_TAG, gtr, gtr_yaml, records, run, tag_dir
+from conftest import FD, FD_DEB_TAG, gitnest, gitnest_yaml, records, run, tag_dir
 
 TAG = FD_DEB_TAG
 VERSION = TAG.removeprefix("v")
@@ -23,34 +23,34 @@ class TestDebHandoff:
     remove_command = ""
 
     def test_foreign_architecture_is_refused_before_downloading(self) -> None:
-        result = gtr("install", "-D", "--arch", "arm64", f"{FD}/{TAG}/.deb", expect=1)
+        result = gitnest("install", "-D", "--arch", "arm64", f"{FD}/{TAG}/.deb", expect=1)
         assert f"fd_{VERSION}_arm64.deb is built for arm64, not for this machine" in result.stderr
         assert not tag_dir(FD, TAG).exists()
         assert records(FD) == []
 
     def test_download_prints_the_handoff(self) -> None:
-        info = gtr_yaml("install", "-D", f"{FD}/{TAG}/.deb")
+        info = gitnest_yaml("install", "-D", f"{FD}/{TAG}/.deb")
         path = tag_dir(FD, TAG) / DEB
         assert info["download"]["path"] == str(path)
         assert info.get("install") is None
         assert info["handoff"]["package_manager"] == "apt"
         assert info["handoff"]["command"] == (
-            f"sudo apt install {path} && gtr install --confirm --origin {URL} {path}"
+            f"sudo apt install {path} && gitnest install --confirm --origin {URL} {path}"
         )
         assert records(FD) == []
 
     def test_local_package_install_fails_with_the_command(self) -> None:
         path = tag_dir(FD, TAG) / DEB
-        result = gtr("install", path, expect=1)
-        assert f"sudo apt install {path} && gtr install --confirm {path}" in result.stderr
+        result = gitnest("install", path, expect=1)
+        assert f"sudo apt install {path} && gitnest install --confirm {path}" in result.stderr
 
     def test_confirm_requires_the_installed_package(self) -> None:
-        result = gtr("install", "--confirm", tag_dir(FD, TAG) / DEB, expect=1)
+        result = gitnest("install", "--confirm", tag_dir(FD, TAG) / DEB, expect=1)
         assert f"Package fd {VERSION} is not installed" in result.stderr
 
     def test_run_handoff_and_confirm(self) -> None:
         path = tag_dir(FD, TAG) / DEB
-        shell(f"sudo apt install {path} && gtr install --confirm --origin {URL} {path}")
+        shell(f"sudo apt install {path} && gitnest install --confirm --origin {URL} {path}")
         assert run(SYSTEM_FD, "--version").stdout.strip() == f"fd {VERSION}"
         [record] = records(FD)
         assert (record["kind"], record["package_name"], record["package_version"], record["package_manager"]) == (
@@ -60,8 +60,8 @@ class TestDebHandoff:
 
     def test_uninstall_prints_the_handoff_and_keeps_the_record(self) -> None:
         [record] = records(FD)
-        [info] = gtr_yaml("uninstall", FD)["removed"]
-        confirm = f"gtr uninstall --confirm {FD} --id {record['id']}"
+        [info] = gitnest_yaml("uninstall", FD)["removed"]
+        confirm = f"gitnest uninstall --confirm {FD} --id {record['id']}"
         assert info["handoff"] == {
             "package_manager": "apt",
             "command": f"sudo apt remove fd && {confirm}",
@@ -74,7 +74,7 @@ class TestDebHandoff:
         type(self).remove_command = info["handoff"]["command"]
 
     def test_uninstall_confirm_requires_removal(self) -> None:
-        result = gtr("uninstall", "--confirm", FD, expect=1)
+        result = gitnest("uninstall", "--confirm", FD, expect=1)
         assert "Package fd is still installed" in result.stderr
 
     def test_run_removal_handoff(self) -> None:

@@ -6,11 +6,11 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from gtr import __main__ as cli
-from gtr import config
+from gitnest import __main__ as cli
+from gitnest import config
 
 DEFAULTS = {
-    "APP_DIR": "~/.gtr",
+    "APP_DIR": "~/.gitnest",
     "BIN_DIR": None,
     "KEEP_VERSIONS": 3,
     "github": {"token": None},
@@ -27,14 +27,14 @@ DEFAULTS = {
 @pytest.fixture
 def system_config(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_DIRS", str(tmp_path / "etc-xdg"))
-    return tmp_path / "etc-xdg" / "gtr" / "conf.yaml"
+    return tmp_path / "etc-xdg" / "gitnest" / "conf.yaml"
 
 
 @pytest.fixture
 def user_config(monkeypatch, tmp_path, system_config):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
-    return tmp_path / ".config" / "gtr" / "conf.yaml"
+    return tmp_path / ".config" / "gitnest" / "conf.yaml"
 
 
 def _fresh_conf():
@@ -44,12 +44,12 @@ def _fresh_conf():
 def test_defaults_load_without_creating_user_file(user_config) -> None:
     conf = _fresh_conf()
 
-    assert conf.get("APP_DIR") == "~/.gtr"
+    assert conf.get("APP_DIR") == "~/.gitnest"
     assert conf.get("github.token") is None
     assert conf.get("gitlab.token") is None
     assert conf.get("gitea.token") is None
     assert conf.get("custom_repo.provider") is None
-    assert conf.app == "gtr"
+    assert conf.app == "gitnest"
     assert conf._path == user_config
     assert not user_config.parent.exists()
 
@@ -100,7 +100,7 @@ def test_accepting_unchanged_defaults_buffer_keeps_runtime_defaults(user_config)
 
     assert user_config.read_text().startswith("# Built-in defaults.")
     assert yaml.safe_load(user_config.read_text()) is None
-    assert conf.get("APP_DIR") == "~/.gtr"
+    assert conf.get("APP_DIR") == "~/.gitnest"
     assert conf.get("github.token") is None
 
 
@@ -143,8 +143,8 @@ def test_config_editor_can_create_repair_or_cancel(
 
 
 def test_asset_preference_defaults(user_config) -> None:
-    from gtr.platforms import AssetPreferences
-    from gtr.preferences import load_preferences
+    from gitnest.platforms import AssetPreferences
+    from gitnest.preferences import load_preferences
 
     conf = _fresh_conf()
 
@@ -153,8 +153,8 @@ def test_asset_preference_defaults(user_config) -> None:
 
 
 def test_asset_preferences_from_user_file_replace_default_lists(user_config) -> None:
-    from gtr.platforms import AssetPreferences
-    from gtr.preferences import load_preferences
+    from gitnest.platforms import AssetPreferences
+    from gitnest.preferences import load_preferences
 
     user_config.parent.mkdir(parents=True)
     user_config.write_text(
@@ -180,7 +180,7 @@ def test_asset_preferences_from_user_file_replace_default_lists(user_config) -> 
     ],
 )
 def test_invalid_asset_preferences_name_the_key(user_config, content, message) -> None:
-    from gtr.preferences import load_preferences
+    from gitnest.preferences import load_preferences
 
     user_config.parent.mkdir(parents=True)
     user_config.write_text(content)
@@ -192,10 +192,10 @@ def test_invalid_asset_preferences_name_the_key(user_config, content, message) -
         assert "linux, windows, macos" in str(exc.value)
 
 
-def test_app_dir_defaults_to_home_gtr(monkeypatch, tmp_path) -> None:
+def test_app_dir_defaults_to_home_gitnest(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
 
-    assert config.app_dir(SimpleNamespace(get=lambda key: None)) == tmp_path.joinpath(".gtr")
+    assert config.app_dir(SimpleNamespace(get=lambda key: None)) == tmp_path.joinpath(".gitnest")
     assert config.app_dir(SimpleNamespace(get=lambda key: "~/Apps")) == tmp_path.joinpath("Apps")
 
 

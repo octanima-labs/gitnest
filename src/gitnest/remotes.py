@@ -119,7 +119,7 @@ class RemoteURLTarget:
 
 @dataclass(frozen=True)
 class ProviderInfo:
-    """A provider instance gtr knows: ``name`` names directories and records, ``type`` its API.
+    """A provider instance gitnest knows: ``name`` names directories and records, ``type`` its API.
 
     ``base_url`` is the instance's web URL and ``api_url`` its API root; both are
     ``None`` for :data:`DIRECT`, which no URL resolves to. ``token_key`` is the
@@ -384,7 +384,7 @@ def _remote_for_info(info: ProviderInfo, owner: str | None, repo: str | None) ->
 def remote_for(provider: str, owner: str, repo: str) -> Remote:
     """Return the remote for ``owner/repo`` on the provider instance named ``provider``.
 
-    Providers whose type gtr implements (built-in or custom) return a
+    Providers whose type gitnest implements (built-in or custom) return a
     :class:`ReleaseRemote`, such as :class:`Github` for ``github`` and GitHub Enterprise
     instances; other providers return a :class:`Remote` without release operations.
 
@@ -398,7 +398,7 @@ def remote_for(provider: str, owner: str, repo: str) -> Remote:
 
 
 def require_release_support(remote: Remote, command: str) -> ReleaseRemote:
-    """Return ``remote`` when gtr supports its release operations, else raise ``ValueError``.
+    """Return ``remote`` when gitnest supports its release operations, else raise ``ValueError``.
 
     Call it before any network access. For :data:`DIRECT` the error explains that direct
     apps have no forge and how to install a manually downloaded file; for other providers
@@ -415,7 +415,7 @@ def require_release_support(remote: Remote, command: str) -> ReleaseRemote:
         raise ValueError(
             f"{command} is not available for the direct provider: direct apps are downloaded manually "
             f"and have no forge to query. Install the downloaded file with: "
-            f"gtr install --untrusted --from {context} PATH"
+            f"gitnest install --untrusted --from {context} PATH"
         )
     raise ValueError(f"{command} is not implemented for provider: {remote.name}")
 
@@ -575,7 +575,7 @@ def _unknown_host_error(url: str) -> ValueError:
     guessed = next((kind for kind in PROVIDER_TYPES if kind in host), None)
     provider = guessed or f"TYPE    # one of {', '.join(PROVIDER_TYPES)}"
     return ValueError(
-        f"No provider is configured for host {host}. Add a custom provider with gtr config, for example:\n"
+        f"No provider is configured for host {host}. Add a custom provider with gitnest config, for example:\n"
         f"{name}:\n  url: {split.scheme}://{split.netloc}\n  provider: {provider}"
     )
 
@@ -583,7 +583,7 @@ def _unknown_host_error(url: str) -> ValueError:
 class Remote:
     """A repository on a provider instance, and the parsers for URLs and release targets.
 
-    Plain ``Remote`` objects name repositories on providers whose release operations gtr
+    Plain ``Remote`` objects name repositories on providers whose release operations gitnest
     does not implement (``direct``, ``gitlab``, ``gitea``); :class:`ReleaseRemote`
     subclasses add them. Build remotes with :func:`remote_for`, :meth:`parse_url`,
     :meth:`parse_url_target`, or :meth:`parse_target`.
@@ -663,7 +663,7 @@ class Remote:
             raise ValueError(
                 f"Invalid commit URL: {url}. Expected a URL ending in /commit/SHA, "
                 "not a repository or release URL. "
-                "Use gtr track --repo PROVIDER/OWNER/REPO SHA if you have a commit ID."
+                "Use gitnest track --repo PROVIDER/OWNER/REPO SHA if you have a commit ID."
             )
         return CommitTarget(remote=target.remote, commit_id=target.commit_id)
 
@@ -874,7 +874,7 @@ class InstanceToken(AuthBase):
 
 
 class ReleaseRemote(Remote):
-    """A repository on a provider instance whose release API gtr implements.
+    """A repository on a provider instance whose release API gitnest implements.
 
     Holds the provider-neutral behavior (asset resolution and selection, downloads into
     ``APP_DIR``, reuse, partial-file cleanup, credentials). Subclasses implement the API
@@ -995,7 +995,7 @@ class ReleaseRemote(Remote):
         if path.exists():
             if not reuse:
                 raise FileExistsError(
-                    f"Download destination already exists: {path}. Install it with gtr install {path}, "
+                    f"Download destination already exists: {path}. Install it with gitnest install {path}, "
                     "or remove it to download again."
                 )
             size = path.stat().st_size
@@ -1029,7 +1029,7 @@ class ReleaseRemote(Remote):
         """Download ``url`` to ``path`` with a progress bar; ``path`` appears only once complete.
 
         Chunks go to ``path.part``, which replaces ``path`` at the end and is removed on any
-        failure or interruption, including :class:`gtr.ui.Cancelled` when a reporter cancels the
+        failure or interruption, including :class:`gitnest.ui.Cancelled` when a reporter cancels the
         download.
         """
         partial = path.with_name(f"{path.name}{PARTIAL_SUFFIX}")
@@ -1290,14 +1290,14 @@ class Github(ReleaseRemote):
         if status in {403, 429} and response.headers.get("X-RateLimit-Remaining") == "0":
             return (
                 f"{info.name} API rate limit exceeded ({message}). "
-                f"Set {info.token_key} with gtr config to raise the limit."
+                f"Set {info.token_key} with gitnest config to raise the limit."
             )
         if status == 401:
-            return f"{info.name} rejected the configured token ({message}). Check {info.token_key} with gtr config."
+            return f"{info.name} rejected the configured token ({message}). Check {info.token_key} with gitnest config."
         if status == 404:
             return (
                 f"Not found on {info.name}: {response.url or message}. Check the owner, repository, tag, or commit; "
-                f"tags match exactly (v1.2.0 is not 1.2.0), and gtr tag list {info.name}/OWNER/REPO shows the "
+                f"tags match exactly (v1.2.0 is not 1.2.0), and gitnest tag list {info.name}/OWNER/REPO shows the "
                 f"existing ones. Private repositories also need {info.token_key}."
             )
         return None
@@ -1504,14 +1504,14 @@ class Gitlab(ReleaseRemote):
         if status == 429 or (status == 403 and exhausted):
             return (
                 f"{info.name} API rate limit exceeded ({message}). "
-                f"Set {info.token_key} with gtr config to raise the limit."
+                f"Set {info.token_key} with gitnest config to raise the limit."
             )
         if status == 401:
-            return f"{info.name} rejected the configured token ({message}). Check {info.token_key} with gtr config."
+            return f"{info.name} rejected the configured token ({message}). Check {info.token_key} with gitnest config."
         if status == 404:
             return (
                 f"Not found on {info.name}: {response.url or message}. Check the group, project, tag, or commit; "
-                f"tags match exactly (v1.2.0 is not 1.2.0), and gtr tag list {info.name}/GROUP/PROJECT shows the "
+                f"tags match exactly (v1.2.0 is not 1.2.0), and gitnest tag list {info.name}/GROUP/PROJECT shows the "
                 f"existing ones. Private projects need {info.token_key}."
             )
         return None
@@ -1671,7 +1671,7 @@ class Gitlab(ReleaseRemote):
 
 
 _REMOTE_CLASSES: dict[str, type[ReleaseRemote]] = {GITHUB: Github, GITLAB: Gitlab}
-"""Provider types whose release operations gtr implements."""
+"""Provider types whose release operations gitnest implements."""
 
 
 def explain_http_error(error: requests.HTTPError) -> str | None:

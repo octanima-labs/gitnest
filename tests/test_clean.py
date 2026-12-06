@@ -1,4 +1,4 @@
-"""gtr clean: deleting downloads that no installed version uses."""
+"""gitnest clean: deleting downloads that no installed version uses."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from gtr import __main__ as cli
-from gtr import clean_downloads, plan_clean, remotes, ui, utils
-from gtr.metadata import match_repo_key, resolve_repo_key
+from gitnest import __main__ as cli
+from gitnest import clean_downloads, plan_clean, remotes, ui, utils
+from gitnest.metadata import match_repo_key, resolve_repo_key
 
 
 class _Conf:

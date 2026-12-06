@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "gtr"
+name = "gitnest"
 version = "0.4.0"
 description = "Grab the release. Give it a home."
 readme = "README.md"
@@ -35,13 +35,13 @@ dependencies = [
 
 
 [project.scripts]
-gtr = "gtr.__main__:main"
+gitnest = "gitnest.__main__:main"
 
 
 [project.urls]
-Repository = "REPO_URL"
-Documentation = "DOCS_URL"
-Issues = "ISSUES_URL"
+Repository = "https://github.com/octanima-labs/gitnest"
+Documentation = "https://github.com/octanima-labs/gitnest#readme"
+Issues = "https://github.com/octanima-labs/gitnest/issues"
 
 [dependency-groups]
 dev = [
@@ -99,7 +99,7 @@ dependencies = [
 build = "sphinx-build -W -b html docs docs/_build/html"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/gtr"]
+packages = ["src/gitnest"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

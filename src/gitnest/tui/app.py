@@ -1,9 +1,9 @@
 """The Textual application of the terminal UI: panes, key bindings, background operations, and results.
 
 Each action is one library call with the same rules and results as the matching CLI command. It runs
-in a thread worker so the UI stays responsive; only one runs at a time. gtr's log records reach the
+in a thread worker so the UI stays responsive; only one runs at a time. gitnest's log records reach the
 log pane through :class:`PaneHandler`, and library callbacks that need an answer (launcher names)
-ask through :meth:`GtrApp.ask`, which shows a dialog from the worker thread and waits for it.
+ask through :meth:`GitnestApp.ask`, which shows a dialog from the worker thread and waits for it.
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ from .model import (
     uninstall_problem,
 )
 
-log = logging.getLogger("gtr.tui")
+log = logging.getLogger("gitnest.tui")
 
 Result = TypeVar("Result")
 
@@ -93,7 +93,7 @@ def record_line(record: logging.LogRecord) -> Text:
 class PaneHandler(logging.Handler):
     """Forward log records to the app's log pane, from the UI thread or from worker threads."""
 
-    def __init__(self, app: GtrApp) -> None:
+    def __init__(self, app: GitnestApp) -> None:
         super().__init__()
         self.app = app
 
@@ -109,7 +109,7 @@ class ProgressState:
 
     UPDATE_INTERVAL = 0.1
 
-    def __init__(self, app: GtrApp, description: str, total: int | None, cancellable: bool) -> None:
+    def __init__(self, app: GitnestApp, description: str, total: int | None, cancellable: bool) -> None:
         self.app = app
         self.description = description
         self.total = total
@@ -131,7 +131,7 @@ class ProgressState:
         return self._cancel.is_set()
 
     def cancel(self) -> None:
-        """Ask the download to stop; its next chunk raises :class:`gtr.ui.Cancelled`."""
+        """Ask the download to stop; its next chunk raises :class:`gitnest.ui.Cancelled`."""
         self._cancel.set()
 
     @property
@@ -149,9 +149,9 @@ class ProgressState:
 
 
 class TuiReporter:
-    """:class:`gtr.ui.Reporter` of the terminal UI: progress, running processes, and their output."""
+    """:class:`gitnest.ui.Reporter` of the terminal UI: progress, running processes, and their output."""
 
-    def __init__(self, app: GtrApp) -> None:
+    def __init__(self, app: GitnestApp) -> None:
         self.app = app
 
     @contextmanager
@@ -187,10 +187,10 @@ class FilterInput(Input):
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "app.clear_filter", "Clear filter", show=False)]
 
 
-class GtrApp(App[None]):
+class GitnestApp(App[None]):
     """Browse the apps in ``APP_DIR`` and switch, uninstall, delete, or clean them."""
 
-    TITLE = "gtr"
+    TITLE = "gitnest"
     ENABLE_COMMAND_PALETTE = False
     CSS = """
     #main {
@@ -558,7 +558,7 @@ class GtrApp(App[None]):
         self._operate(job, done, failed)
         return True
 
-    @work(thread=True, exclusive=True, group="gtr")
+    @work(thread=True, exclusive=True, group="gitnest")
     def _operate(
         self,
         job: Callable[[], Result],
@@ -613,7 +613,7 @@ class GtrApp(App[None]):
         return answers[0] if answers else None
 
     def _choose_launchers(self, destination: Path, candidates: Sequence[Path], repo: str) -> tuple[tuple[str, Path], ...]:
-        """``choose_links`` callback of :func:`gtr.switch`: ask in a dialog; Escape chooses none."""
+        """``choose_links`` callback of :func:`gitnest.switch`: ask in a dialog; Escape chooses none."""
         app = self.selected_app()
         label = app.repo_key if app is not None else repo
         return self.ask(LaunchersDialog(label, destination, candidates, repo)) or ()
@@ -653,7 +653,7 @@ class GtrApp(App[None]):
         return True
 
     def action_switch(self) -> None:
-        """Make the selected version the active one, as ``gtr switch`` does."""
+        """Make the selected version the active one, as ``gitnest switch`` does."""
         selection = self._idle() and self._selection()
         if not selection:
             return
@@ -679,7 +679,7 @@ class GtrApp(App[None]):
         _log_notes(info.notes)
 
     def action_uninstall(self) -> None:
-        """Uninstall the selected version after confirmation, as ``gtr uninstall NAME --id ID`` does."""
+        """Uninstall the selected version after confirmation, as ``gitnest uninstall NAME --id ID`` does."""
         selection = self._idle() and self._selection()
         if not selection:
             return
@@ -711,7 +711,7 @@ class GtrApp(App[None]):
         self.push_screen(ConfirmDialog(f"Uninstall {app.repo_key} {version.tag}?", lines, confirm_label="Uninstall"), answered)
 
     def action_uninstall_app(self) -> None:
-        """Uninstall every installed version of the selected app after confirmation, as ``gtr uninstall NAME -y``."""
+        """Uninstall every installed version of the selected app after confirmation, as ``gitnest uninstall NAME -y``."""
         app = self.selected_app() if self._idle() else None
         if app is None:
             if self.busy is None:
@@ -748,7 +748,7 @@ class GtrApp(App[None]):
         name = f"{info.provider}/{info.owner}/{info.repo}"
         for removed in info.removed:
             if removed.handoff is not None:
-                log.warning("gtr does not remove system packages. Run:\n  %s", removed.handoff.command)
+                log.warning("gitnest does not remove system packages. Run:\n  %s", removed.handoff.command)
                 self._show_handoff(name, removed.tag, removed.install_id, removed.handoff.command)
                 continue
             log.log(ui.SUCCESS, "Uninstalled %s %s (id %s)", name, removed.tag, removed.install_id)
@@ -772,7 +772,7 @@ class GtrApp(App[None]):
         self.push_screen(HandoffDialog(f"{name} {tag}", command), answered)
 
     def action_delete(self) -> None:
-        """Delete the selected downloaded-only version after confirmation, as ``gtr clean NAME --tag TAG -y``."""
+        """Delete the selected downloaded-only version after confirmation, as ``gitnest clean NAME --tag TAG -y``."""
         selection = self._idle() and self._selection()
         if not selection:
             return
@@ -784,7 +784,7 @@ class GtrApp(App[None]):
         self._plan_clean(app, version.tag)
 
     def action_clean(self) -> None:
-        """Delete the selected app's unused downloads after confirmation, as ``gtr clean NAME -y``."""
+        """Delete the selected app's unused downloads after confirmation, as ``gitnest clean NAME -y``."""
         app = self.selected_app() if self._idle() else None
         if app is None:
             if self.busy is None:

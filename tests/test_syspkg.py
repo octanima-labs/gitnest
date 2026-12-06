@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from gtr import syspkg
-from gtr.syspkg import PackageInfo
+from gitnest import syspkg
+from gitnest.syspkg import PackageInfo
 
 
 def _fake_run(monkeypatch, responses: dict[str, tuple[int, str, str]]) -> list[list[str]]:
@@ -82,7 +82,7 @@ def test_commands_quote_paths_with_spaces() -> None:
     path = Path("/home/u/My Apps/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb")
     assert syspkg.install_handoff_command("apt", path) == (
         "sudo apt install '/home/u/My Apps/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb' && "
-        "gtr install --confirm '/home/u/My Apps/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb'"
+        "gitnest install --confirm '/home/u/My Apps/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb'"
     )
 
 
@@ -93,14 +93,14 @@ def test_install_command_uses_absolute_path(tmp_path, monkeypatch) -> None:
 
 def test_untrusted_confirm_command_includes_context() -> None:
     command = syspkg.confirm_install_command("/tmp/app.deb", "PROVIDER/OWNER/REPO/TAG")
-    assert command == "gtr install --confirm --untrusted --from PROVIDER/OWNER/REPO/TAG /tmp/app.deb"
+    assert command == "gitnest install --confirm --untrusted --from PROVIDER/OWNER/REPO/TAG /tmp/app.deb"
 
 
 def test_confirm_command_quotes_origin() -> None:
     origin = "https://example.test/app 1.2.deb?a=1&b=2"
     command = syspkg.install_handoff_command("apt", "/tmp/app.deb", "direct/o/r/1", origin=origin)
     assert command == (
-        "sudo apt install /tmp/app.deb && gtr install --confirm --untrusted --from direct/o/r/1 "
+        "sudo apt install /tmp/app.deb && gitnest install --confirm --untrusted --from direct/o/r/1 "
         "--origin 'https://example.test/app 1.2.deb?a=1&b=2' /tmp/app.deb"
     )
     assert shlex.split(command.split(" && ")[1])[-2] == origin
@@ -108,13 +108,13 @@ def test_confirm_command_quotes_origin() -> None:
 
 def test_uninstall_handoff_command() -> None:
     assert syspkg.uninstall_handoff_command("zypper", "app", "owner/repo", "v1:app.rpm:t") == (
-        "sudo zypper remove app && gtr uninstall --confirm owner/repo --id v1:app.rpm:t"
+        "sudo zypper remove app && gitnest uninstall --confirm owner/repo --id v1:app.rpm:t"
     )
 
 
 def test_confirm_uninstall_command_quotes_and_closes_the_handoff() -> None:
     confirm = syspkg.confirm_uninstall_command("gitlab/g1/g2/my app", "v1:app.deb:t")
-    assert confirm == "gtr uninstall --confirm 'gitlab/g1/g2/my app' --id v1:app.deb:t"
+    assert confirm == "gitnest uninstall --confirm 'gitlab/g1/g2/my app' --id v1:app.deb:t"
     handoff = syspkg.uninstall_handoff_command("apt", "app", "gitlab/g1/g2/my app", "v1:app.deb:t")
     assert handoff == f"sudo apt remove app && {confirm}"
 

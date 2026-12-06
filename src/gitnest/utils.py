@@ -244,7 +244,7 @@ class HandoffInfo:
     command: str
     """The package manager step joined with ``&&`` to ``confirm_command``."""
     confirm_command: str
-    """The ``gtr install --confirm`` or ``gtr uninstall --confirm`` command alone."""
+    """The ``gitnest install --confirm`` or ``gitnest uninstall --confirm`` command alone."""
     package_name: str | None = None
     """The recorded package name; set for uninstall handoffs, ``None`` for install handoffs."""
 
@@ -537,7 +537,7 @@ def _run_installer(command: list[str]) -> tuple[int, int]:
 def _run_process(command: list[str]) -> tuple[int, int]:
     """Run ``command`` with its stdout streamed to stderr, or to the reporter when one is installed.
 
-    Progress stays visible, while gtr's own stdout (for example ``--yaml``) stays parseable.
+    Progress stays visible, while gitnest's own stdout (for example ``--yaml``) stays parseable.
     """
     reporter = ui.current_reporter()
     if reporter is not None:
@@ -662,7 +662,7 @@ def _platform_problem(name: str, *, ignore_platform: bool) -> str | None:
     if reason is None:
         return None
     return (
-        f"{name} is {reason}, not for this machine ({host}). Use gtr download for files meant for "
+        f"{name} is {reason}, not for this machine ({host}). Use gitnest download for files meant for "
         "other platforms, or pass --ignore-platform to install it anyway (for example under Wine or emulation)."
     )
 
@@ -677,19 +677,19 @@ def _check_update_kind(kind: str) -> None:
     if kind == INSTALL_PYTHON_WHEEL:
         raise ValueError(
             "Wheels installed with --venv cannot be updated: install the new wheel with "
-            "gtr install --venv PATH, then remove the old record with gtr uninstall --tag OLD_TAG."
+            "gitnest install --venv PATH, then remove the old record with gitnest uninstall --tag OLD_TAG."
         )
     raise ValueError(f"Unsupported installed record for update: {kind}")
 
 
 SWITCHABLE_KINDS = frozenset({INSTALL_ARCHIVE, INSTALL_APPIMAGE, INSTALL_WINDOWS_EXECUTABLE})
-"""Kinds whose launchers gtr creates, so several versions can stay installed and switch."""
+"""Kinds whose launchers gitnest creates, so several versions can stay installed and switch."""
 
 LaunchersChooser = Callable[[Path, Sequence[Path], str], Sequence[tuple[str, Path]]]
 """Picks launcher names for a version without launchers: ``(destination, executables, repo)``
 to ``(name, executable)`` pairs. :func:`ask_launchers` asks on the terminal."""
 
-_LINK_CHOOSER: ContextVar[LaunchersChooser | None] = ContextVar("gtr_link_chooser", default=None)
+_LINK_CHOOSER: ContextVar[LaunchersChooser | None] = ContextVar("gitnest_link_chooser", default=None)
 """The ``choose_links`` callback of the install running in this thread (see :func:`_install_local`)."""
 
 
@@ -735,7 +735,7 @@ def _record_paths(record: InstallRecord, key: str) -> tuple[Path, ...]:
     if values is None:
         return ()
     if not isinstance(values, list):
-        raise ValueError(f"Invalid gtr metadata path list: {key}")
+        raise ValueError(f"Invalid gitnest metadata path list: {key}")
     return tuple(Path(str(value)).expanduser() for value in values)
 
 
@@ -833,7 +833,7 @@ def _carry_over_record(
 def _already_installed_error(record: InstallRecord) -> ValueError:
     message = f"Target tag is already installed: {record.tag}"
     if _is_switchable(record) and not _is_active(record):
-        message += f". It is not active; run gtr switch {record.repo_key} {record.tag} to use it."
+        message += f". It is not active; run gitnest switch {record.repo_key} {record.tag} to use it."
     return ValueError(message)
 
 
@@ -886,9 +886,9 @@ def _pipx_uninstall(pipx_name: str) -> tuple[int, int, str | None]:
 
 
 def _venv_uninstall_note(record: InstallRecord) -> str:
-    """Tell how to remove a wheel's package from its venv; gtr leaves venv contents alone.
+    """Tell how to remove a wheel's package from its venv; gitnest leaves venv contents alone.
 
-    The venv may have had the package (or depend on it) before gtr installed the wheel.
+    The venv may have had the package (or depend on it) before gitnest installed the wheel.
     """
     source_path = _record_path(record, "source_path")
     try:
@@ -899,12 +899,12 @@ def _venv_uninstall_note(record: InstallRecord) -> str:
     venv = record.data.get("venv")
     if not isinstance(venv, str) or not venv:
         return (
-            f"gtr does not remove packages from virtual environments: {package} is still installed. "
+            f"gitnest does not remove packages from virtual environments: {package} is still installed. "
             f"Remove it with VENV/bin/python -m pip uninstall {package}."
         )
     python = Path(venv) / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     return (
-        f"gtr does not remove packages from virtual environments: {package} is still installed in {venv}. "
+        f"gitnest does not remove packages from virtual environments: {package} is still installed in {venv}. "
         f"Remove it with {shlex.quote(str(python))} -m pip uninstall {package}."
     )
 
@@ -1088,7 +1088,7 @@ def _interrupted_switch_notes(data: dict[str, Any]) -> tuple[str, ...]:
         for owner in targets.values():
             notes.append(
                 f"Launchers of {repo_key} run {owner.tag} but are recorded for another version, as an "
-                f"interrupted switch leaves them. Run gtr switch {repo_key} {owner.tag} to complete it."
+                f"interrupted switch leaves them. Run gitnest switch {repo_key} {owner.tag} to complete it."
             )
     return tuple(notes)
 
@@ -1190,7 +1190,7 @@ def plan_clean(name: str | None = None, *, tag: str | None = None) -> CleanInfo:
         several.
     """
     if tag is not None and name is None:
-        raise ValueError("--tag needs NAME: gtr clean NAME --tag TAG")
+        raise ValueError("--tag needs NAME: gitnest clean NAME --tag TAG")
     app_dir = _app_dir()
     data = load_metadata(_metadata_file())
     repos = _downloaded_repos(app_dir)
@@ -1246,7 +1246,7 @@ def clean_downloads(
         return plan
     if not yes:
         raise ValueError(
-            f"gtr clean would delete {len(plan.paths)} path(s). Pass -y/--yes to delete them, "
+            f"gitnest clean would delete {len(plan.paths)} path(s). Pass -y/--yes to delete them, "
             "or --dry-run to list them."
         )
     app_dir = _app_dir()
@@ -1624,10 +1624,10 @@ def _create_bin_link(name: str, target: Path) -> Path:
 def _shortcut_path(name: str) -> Path:
     if sys.platform == "win32":
         appdata = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
-        return appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "GTR" / f"{name}.cmd"
+        return appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "gitnest" / f"{name}.cmd"
     if sys.platform == "darwin":
         return Path.home() / "Applications" / f"{name}.command"
-    return Path.home() / ".local" / "share" / "applications" / f"gtr-{name}.desktop"
+    return Path.home() / ".local" / "share" / "applications" / f"gitnest-{name}.desktop"
 
 
 def _desktop_exec_value(path: Path | str) -> str:
@@ -1672,7 +1672,7 @@ def _create_shortcut(name: str, target: Path) -> Path:
 
 
 def _switch_temporary(path: Path) -> Path:
-    temporary = path.with_name(f".{path.name}.gtr-switch")
+    temporary = path.with_name(f".{path.name}.gitnest-switch")
     if temporary.is_symlink() or temporary.exists():
         temporary.unlink()
     return temporary
@@ -1714,7 +1714,7 @@ def _path_taken(path: Path) -> bool:
 
 def _install_target_exists(path: Path) -> FileExistsError:
     return FileExistsError(
-        f"Install target already exists: {path}. This tag may already be installed (see gtr list "
+        f"Install target already exists: {path}. This tag may already be installed (see gitnest list "
         "--installed): uninstall it or remove the file, then retry."
     )
 
@@ -1744,7 +1744,7 @@ def _check_launcher_paths(paths: Sequence[Path], *, owned: Callable[[Path], bool
 
 
 def _launcher_owned(path: Path, destination: Path) -> bool:
-    """Return whether ``path`` is a gtr launcher or shortcut for files in ``destination``.
+    """Return whether ``path`` is a gitnest launcher or shortcut for files in ``destination``.
 
     Symlinks must point inside ``destination``; regular files (wrappers and shortcuts) must name a
     file inside it.
@@ -1857,7 +1857,7 @@ def _ensure_posix_path(target: Path) -> EnsurePathInfo:
         )
 
     shell_path = _posix_shell_path()
-    line = f"# Added by gtr ensurepath\nexport PATH=\"$PATH\":{shlex.quote(str(target))}\n"
+    line = f"# Added by gitnest ensurepath\nexport PATH=\"$PATH\":{shlex.quote(str(target))}\n"
     changed = _append_text_once(shell_path, target, line)
     return EnsurePathInfo(
         target_path=target,
@@ -1881,7 +1881,7 @@ def _powershell_profile_path() -> Path:
 def _powershell_path_line(target: Path) -> str:
     escaped = str(target).replace("'", "''")
     return (
-        "# Added by gtr ensurepath\n"
+        "# Added by gitnest ensurepath\n"
         f"if (($env:Path -split ';') -notcontains '{escaped}') "
         f"{{ $env:Path = \"$env:Path;{escaped}\" }}\n"
     )
@@ -1958,7 +1958,7 @@ def ensure_path() -> EnsurePathInfo:
     """Ensure the launcher directory is on the user PATH, creating it when missing.
 
     The launcher directory is ``BIN_DIR`` when configured, else ``$XDG_BIN_HOME``,
-    else ``~/.local/bin`` (see :func:`gtr.config.bin_dir`).
+    else ``~/.local/bin`` (see :func:`gitnest.config.bin_dir`).
     """
     target = _bin_dir()
     target.mkdir(parents=True, exist_ok=True)
@@ -1988,7 +1988,7 @@ def _local_package_error(
     try:
         manager = syspkg.manager_for(kind)
     except ValueError as exc:
-        return ValueError(f"gtr does not install system packages, and {exc}.")
+        return ValueError(f"gitnest does not install system packages, and {exc}.")
     context: str | None = None
     if untrusted:
         context = format_target(provider or "PROVIDER", owner or "OWNER", repo or "REPO", tag or "TAG")
@@ -1998,7 +1998,7 @@ def _local_package_error(
         except ValueError:
             context = "PROVIDER/OWNER/REPO/TAG"
     command = syspkg.install_handoff_command(manager, path, context)
-    return ValueError(f"gtr does not install system packages. Run:\n  {command}")
+    return ValueError(f"gitnest does not install system packages. Run:\n  {command}")
 
 
 def _system_package_uninstall_check(
@@ -2026,7 +2026,7 @@ def _system_package_uninstall_check(
             destination=record.destination,
             keep_source=keep_source,
             metadata_removed=False,
-            notes=(f"gtr does not remove system packages. Run: {command}",),
+            notes=(f"gitnest does not remove system packages. Run: {command}",),
             handoff=handoff,
         )
     remaining = syspkg.installed_versions(package, syspkg.MANAGER_KINDS[manager])
@@ -2065,7 +2065,7 @@ def _uninstall_version(
         if handoff is not None:
             return handoff
     elif confirm:
-        raise ValueError("--confirm only applies to system package records; run gtr uninstall without it")
+        raise ValueError("--confirm only applies to system package records; run gitnest uninstall without it")
     _check_shared_destination(data, record, keep_source=keep_source)
     remove_destination = _should_remove_destination(record, keep_source=keep_source)
 
@@ -2443,7 +2443,7 @@ def uninstall(
     Records with a ``pipx_name`` run ``pipx uninstall`` before anything else; if it fails (other than
     for an app pipx no longer has), ``RuntimeError`` is raised and that version stays.
 
-    For ``system_package`` records, gtr never removes the package: without ``confirm`` the version's
+    For ``system_package`` records, gitnest never removes the package: without ``confirm`` the version's
     entry carries a :class:`HandoffInfo` in ``handoff`` (package manager, package name,
     remove-and-confirm ``command``, and ``confirm_command`` alone) and keeps the record; with
     ``confirm`` it requires the package to be gone, then removes the record and (unless
@@ -2473,7 +2473,7 @@ def uninstall(
             except (ValueError, FileExistsError) as exc:
                 notes.append(
                     f"No version of {first.repo_key} is active now: {exc} Choose one with "
-                    f"gtr switch {first.repo_key} TAG."
+                    f"gitnest switch {first.repo_key} TAG."
                 )
                 data = load_metadata(_metadata_file())
                 first = next(record for record in _repo_records(data, first.repo_key) if record.id == first.id)
@@ -2578,7 +2578,7 @@ def update(
     old_kind = str(old_record.data.get("kind"))
     if old_kind == INSTALL_SYSTEM_PACKAGE:
         raise ValueError(
-            "System package records update through gtr install --update -D URL, which downloads the "
+            "System package records update through gitnest install --update -D URL, which downloads the "
             "new package and prints the install-and-confirm command."
         )
     old_pipx_name = old_record.data.get("pipx_name")
@@ -2632,7 +2632,7 @@ def update(
         )
         if no_links:
             notes.append(
-                f"{repo_key} {context.tag} is installed but not active; run gtr switch {repo_key} {context.tag} to use it."
+                f"{repo_key} {context.tag} is installed but not active; run gitnest switch {repo_key} {context.tag} to use it."
             )
     else:
         # The new source stays until the switch succeeded, so a failed switch can be retried from it.
@@ -2839,7 +2839,7 @@ def _source_kind(path: Path, *, pipx: bool) -> str:
     if _is_archive_path(path):
         return INSTALL_ARCHIVE
     if _check_file_ext(path, ".whl"):
-        raise ValueError(f"{path.name} is a wheel: install it with pipx, or with gtr install --venv PATH")
+        raise ValueError(f"{path.name} is a wheel: install it with pipx, or with gitnest install --venv PATH")
     if _check_file_ext(path, [".exe", ".msi"]):
         return _windows_kind(path)
     if _check_file_ext(path, [".appimage", ".AppImage"]):
@@ -2864,7 +2864,7 @@ def check_install_source(
 
     The file must exist. Trusted files take their release from ``APP_DIR/PROVIDER/OWNER/REPO/TAG/``;
     with ``untrusted=True``, ``provider``, ``owner``, ``repo``, and ``tag`` give it (see
-    :func:`gtr.remotes.parse_from_target` for ``--from`` text). The file name must fit this
+    :func:`gitnest.remotes.parse_from_target` for ``--from`` text). The file name must fit this
     machine unless ``ignore_platform``. ``.deb``/``.rpm`` files report the ``system_package``
     kind: they are recorded with :func:`confirm_system_package` after the package manager
     installed them.
@@ -2984,7 +2984,7 @@ def _install_local_with(
             no_links = True
             extra_notes.append(
                 f"{_version_label(active[-1])} stays active; {context.tag} is installed without launchers. "
-                f"Run gtr switch {repo_key} {context.tag} to use it."
+                f"Run gitnest switch {repo_key} {context.tag} to use it."
             )
     if pipx:
         info = install_pipx(
@@ -3409,7 +3409,7 @@ def install_from_url(
     except Exception as exc:
         if download.path.exists():
             exc.add_note(f"Downloaded file kept at {download.path}")
-            exc.add_note(f"Retry with: gtr install {shlex.quote(str(download.path))}")
+            exc.add_note(f"Retry with: gitnest install {shlex.quote(str(download.path))}")
         raise
     if isinstance(result, UpdateInfo):
         return DownloadInstallInfo(download=download, update=result)
@@ -3704,7 +3704,7 @@ def install_pipx(
     pipx_name: str | None = None
     if exit_code == 0:
         if "already installed" in output.lower():
-            # pipx exits 0 without touching the existing app; recording it would let gtr uninstall it later.
+            # pipx exits 0 without touching the existing app; recording it would let gitnest uninstall it later.
             raise ValueError(
                 f"pipx did not install {source_path.name}: the app is already installed. Remove it with "
                 "pipx uninstall, or pass --suffix to install a second copy."

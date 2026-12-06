@@ -4,9 +4,9 @@ import logging
 import pytest
 from rich.console import Console
 
-from gtr import ui
+from gitnest import ui
 
-log = logging.getLogger("gtr.test")
+log = logging.getLogger("gitnest.test")
 
 
 def _terminal(monkeypatch) -> None:

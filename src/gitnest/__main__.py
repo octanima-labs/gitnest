@@ -176,7 +176,7 @@ def _print_download_install(info: DownloadInstallInfo, *, yaml_output: bool) -> 
         return
     # The selection and the download are reported by the library when they happen.
     if info.handoff is not None:
-        log.warning("gtr does not install system packages. Run:\n  %s", info.handoff.command)
+        log.warning("gitnest does not install system packages. Run:\n  %s", info.handoff.command)
     elif info.update is not None:
         _print_update(info.update, yaml_output=False)
     elif info.install is not None:
@@ -313,12 +313,12 @@ def _print_switch(info: SwitchInfo, *, yaml_output: bool) -> None:
 
 
 def _print_version(*, yaml_output: bool) -> None:
-    """Print the gtr version, or with ``yaml_output`` a mapping with the version and the YAML schema."""
-    current = package_version("gtr")
+    """Print the gitnest version, or with ``yaml_output`` a mapping with the version and the YAML schema."""
+    current = package_version("gitnest")
     if yaml_output:
         _print_yaml({"version": current, "yaml_schema": YAML_SCHEMA})
         return
-    ui.out(f"gtr {current}")
+    ui.out(f"gitnest {current}")
 
 
 def _print_uninstall(info: UninstallInfo, *, yaml_output: bool) -> None:
@@ -328,7 +328,7 @@ def _print_uninstall(info: UninstallInfo, *, yaml_output: bool) -> None:
     name = f"{info.provider}/{info.owner}/{info.repo}"
     for removed in info.removed:
         if removed.handoff is not None:
-            log.warning("gtr does not remove system packages. Run:\n  %s", removed.handoff.command)
+            log.warning("gitnest does not remove system packages. Run:\n  %s", removed.handoff.command)
             continue
         log.log(ui.SUCCESS, "Uninstalled %s %s (id %s)", name, removed.tag, removed.install_id)
         for path in removed.removed_paths:
@@ -374,7 +374,7 @@ def _print_app_list(info: AppListInfo, *, yaml_output: bool) -> None:
     console = Console()
     if not info.providers:
         message = "No installed apps found." if info.installed_only else "No apps found."
-        console.print(Panel(message, title="gtr"))
+        console.print(Panel(message, title="gitnest"))
         return
 
     provider_panels = []
@@ -477,7 +477,7 @@ def _lookup_target(args: Namespace, command: str, *, tagged: bool) -> tuple[Rele
     if tagged and target.tag is None:
         raise ValueError(f"{group} get needs a tag: PROVIDER/OWNER/REPO/TAG, got {text}")
     if not tagged and target.tag is not None:
-        raise ValueError(f"{group} {action} takes no tag. To look up one tag, run: gtr {group} get {text}")
+        raise ValueError(f"{group} {action} takes no tag. To look up one tag, run: gitnest {group} get {text}")
     return remote, target.tag
 
 
@@ -706,7 +706,7 @@ def _install(args: Namespace) -> None:
     if _is_url(args.path):
         raise ValueError(
             f"PATH is a URL: {args.path}. Add -D/--download to fetch and install it "
-            f"(gtr install -D {args.path}), or run gtr download first."
+            f"(gitnest install -D {args.path}), or run gitnest download first."
         )
     if _looks_like_target(args.path):
         target = Remote.parse_release_target(args.path)
@@ -715,11 +715,11 @@ def _install(args: Namespace) -> None:
             context = format_target(DIRECT, direct_owner, direct_repo, target.tag or "TAG")
             raise ValueError(
                 f"PATH is a release target: {args.path}. Direct apps are downloaded manually; install the "
-                f"downloaded file with: gtr install --untrusted --from {context} PATH"
+                f"downloaded file with: gitnest install --untrusted --from {context} PATH"
             )
         raise ValueError(
             f"PATH is a release target: {args.path}. Add -D/--download to fetch and install it "
-            f"(gtr install -D {args.path}), or run gtr download first."
+            f"(gitnest install -D {args.path}), or run gitnest download first."
         )
     used = _selection_options(args, include_dry_run=True)
     if used:
@@ -865,7 +865,7 @@ def _add_selection_args(parser: ArgumentParser, *, scope: str) -> None:
 
 def _parser() -> ArgumentParser:
     parser = ArgumentParser(
-        prog="gtr",
+        prog="gitnest",
         description=(
             "Track commits, inspect releases, and download and manage app assets from GitHub\n"
             "and GitLab.\n\n"
@@ -876,21 +876,21 @@ def _parser() -> ArgumentParser:
         ),
         formatter_class=RawDescriptionHelpFormatter,
         epilog=(
-            "Run gtr without a command on an interactive terminal to open the interactive\n"
+            "Run gitnest without a command on an interactive terminal to open the interactive\n"
             "interface: browse installed and downloaded apps and switch, uninstall, or clean\n"
             "them. Scripts keep using the commands below.\n\n"
             "Examples:\n"
-            "  gtr\n"
-            "  gtr install -D github/astral-sh/uv\n"
-            "  gtr release latest github/astral-sh/uv\n"
-            "  gtr list --installed\n"
-            "  gtr switch uv 0.5.0\n"
-            "  gtr download --help\n\n"
-            "Use gtr COMMAND --help for command details.\n"
+            "  gitnest\n"
+            "  gitnest install -D github/astral-sh/uv\n"
+            "  gitnest release latest github/astral-sh/uv\n"
+            "  gitnest list --installed\n"
+            "  gitnest switch uv 0.5.0\n"
+            "  gitnest download --help\n\n"
+            "Use gitnest COMMAND --help for command details.\n"
             "For tag/release YAML output, place --yaml before the action:\n"
-            "  gtr tag --yaml latest github/astral-sh/uv\n"
+            "  gitnest tag --yaml latest github/astral-sh/uv\n"
             "Every --yaml document follows a numbered schema whose documented fields stay\n"
-            "stable; gtr --yaml --version reports the gtr version and that schema number.\n"
+            "stable; gitnest --yaml --version reports the gitnest version and that schema number.\n"
             "Exit status: 0 success (also a .deb/.rpm handoff, recognized by its handoff key),\n"
             "1 failure (stdout stays empty), 2 usage error, 130 interrupted.\n"
             "Remote operations support github.com, gitlab.com, and custom GitHub Enterprise\n"
@@ -901,7 +901,7 @@ def _parser() -> ArgumentParser:
     parser.add_argument(
         "--version",
         action="store_true",
-        help="print 'gtr VERSION' and exit; with --yaml (before or after), a mapping with version and yaml_schema",
+        help="print 'gitnest VERSION' and exit; with --yaml (before or after), a mapping with version and yaml_schema",
     )
     _add_verbosity_args(parser, default=False)
     # Optional so that --version needs no command; main() rejects a missing command otherwise.
@@ -913,8 +913,8 @@ def _parser() -> ArgumentParser:
         "in the repository given with --repo PROVIDER/OWNER/REPO.",
         formatter_class=RawDescriptionHelpFormatter,
         epilog="Examples:\n"
-        "  gtr track --repo github/astral-sh/uv HEAD\n"
-        "  gtr track https://github.com/astral-sh/uv/commit/SHA",
+        "  gitnest track --repo github/astral-sh/uv HEAD\n"
+        "  gitnest track https://github.com/astral-sh/uv/commit/SHA",
     )
     track.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     track.add_argument(
@@ -936,8 +936,8 @@ def _parser() -> ArgumentParser:
         description="Inspect repository tags. Place --yaml before list, latest, or get.",
         formatter_class=RawDescriptionHelpFormatter,
         epilog="Examples:\n"
-        "  gtr tag latest github/astral-sh/uv\n"
-        "  gtr tag --yaml get github/astral-sh/uv/0.5.0\n\n" + lookup_epilog,
+        "  gitnest tag latest github/astral-sh/uv\n"
+        "  gitnest tag --yaml get github/astral-sh/uv/0.5.0\n\n" + lookup_epilog,
     )
     tag.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     tag_subparsers = tag.add_subparsers(dest="tag_command", required=True)
@@ -957,7 +957,7 @@ def _parser() -> ArgumentParser:
         "get", help="Look up an exact tag",
         description="Look up an exact tag name, including any v prefix.\nTARGET is PROVIDER/OWNER/REPO/TAG or a URL naming the tag.",
         formatter_class=RawDescriptionHelpFormatter,
-        epilog="Examples:\n  gtr tag get github/astral-sh/uv/0.5.0\n  gtr tag --yaml get github/astral-sh/uv/0.5.0",
+        epilog="Examples:\n  gitnest tag get github/astral-sh/uv/0.5.0\n  gitnest tag --yaml get github/astral-sh/uv/0.5.0",
     )
     _add_lookup_target(tag_get, tagged=True)
     tag_get.set_defaults(func=_tag)
@@ -968,8 +968,8 @@ def _parser() -> ArgumentParser:
         "Place --yaml before list, latest, or get.",
         formatter_class=RawDescriptionHelpFormatter,
         epilog="Examples:\n"
-        "  gtr release latest github/astral-sh/uv\n"
-        "  gtr release --yaml get github/astral-sh/uv/0.5.0\n\n" + lookup_epilog,
+        "  gitnest release latest github/astral-sh/uv\n"
+        "  gitnest release --yaml get github/astral-sh/uv/0.5.0\n\n" + lookup_epilog,
     )
     release.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     release_subparsers = release.add_subparsers(dest="release_command", required=True)
@@ -993,7 +993,7 @@ def _parser() -> ArgumentParser:
         "get", help="Look up a release by exact tag",
         description="Look up a release by exact tag.\nTARGET is PROVIDER/OWNER/REPO/TAG or a URL naming the tag.",
         formatter_class=RawDescriptionHelpFormatter,
-        epilog="Examples:\n  gtr release get github/astral-sh/uv/0.5.0\n  gtr release --yaml get github/astral-sh/uv/0.5.0",
+        epilog="Examples:\n  gitnest release get github/astral-sh/uv/0.5.0\n  gitnest release --yaml get github/astral-sh/uv/0.5.0",
     )
     _add_lookup_target(release_get, tagged=True)
     release_get.set_defaults(func=_release)
@@ -1002,14 +1002,14 @@ def _parser() -> ArgumentParser:
         "download", help="Download a release asset or source archive",
         description=(
             "Download into APP_DIR/PROVIDER/OWNER/REPO/TAG/FILENAME. TARGET is a release\n"
-            "target PROVIDER/OWNER/REPO[/TAG][/SELECTOR] or a URL. Without TAG, gtr uses\n"
+            "target PROVIDER/OWNER/REPO[/TAG][/SELECTOR] or a URL. Without TAG, gitnest uses\n"
             "the newest stable release (--pre includes pre-releases). SELECTOR is an\n"
             "extension such as .tar.gz (like --ext) or a quoted asset-name pattern such as\n"
             "'*musl*.tar.gz' (* ? [...], any case).\n\n"
-            "gtr picks the release asset for this machine (OS, architecture, Linux libc);\n"
+            "gitnest picks the release asset for this machine (OS, architecture, Linux libc);\n"
             "--ext, --os, --arch, --asset-name, and a pattern narrow or override that choice.\n"
             "Patterns never pick an asset for another platform; use --os/--arch for that.\n"
-            "Configured assets.<os> preferences (gtr config) choose the kind and break ties;\n"
+            "Configured assets.<os> preferences (gitnest config) choose the kind and break ties;\n"
             "--ext or a selector replaces the kind list. Remaining ties prompt on an\n"
             "interactive terminal and fail otherwise. Release asset URLs download that exact\n"
             "file; archive URLs download the source archive. Existing destinations cause an\n"
@@ -1018,15 +1018,15 @@ def _parser() -> ArgumentParser:
         formatter_class=RawDescriptionHelpFormatter,
         epilog=(
             "Examples (replace OWNER/REPO):\n"
-            "  gtr download github/OWNER/REPO\n"
-            "  gtr download github/OWNER/REPO/v1.0.0/.zip\n"
-            "  gtr download 'github/OWNER/REPO/v1.0.0/*musl*.tar.gz'\n"
-            "  gtr download --os macos --arch arm64 github/OWNER/REPO\n"
-            "  gtr download --dry-run https://github.com/OWNER/REPO/releases/tag/v1.0.0\n\n"
+            "  gitnest download github/OWNER/REPO\n"
+            "  gitnest download github/OWNER/REPO/v1.0.0/.zip\n"
+            "  gitnest download 'github/OWNER/REPO/v1.0.0/*musl*.tar.gz'\n"
+            "  gitnest download --os macos --arch arm64 github/OWNER/REPO\n"
+            "  gitnest download --dry-run https://github.com/OWNER/REPO/releases/tag/v1.0.0\n\n"
             "Tags may contain '/': github/OWNER/REPO/cli/v1.2.0/.zip uses tag cli/v1.2.0.\n"
-            "Without TAG, gtr uses the newest stable release; --pre includes pre-releases\n"
+            "Without TAG, gitnest uses the newest stable release; --pre includes pre-releases\n"
             "(GitHub's flag; on GitLab, tags such as -rc1, b2, or .dev3 and future releases).\n"
-            "A tag in TARGET always wins, pre-release or not. gtr tag latest has no channel.\n"
+            "A tag in TARGET always wins, pre-release or not. gitnest tag latest has no channel.\n"
             "Projects in nested groups (gitlab, direct) end their path with '-', as in GitLab\n"
             "URLs: gitlab/GROUP/SUBGROUP/REPO/-/v1.0.0 names owner GROUP/SUBGROUP.\n"
             "Without a matching release asset, source archive kinds (.zip, .tar.gz; on GitLab\n"
@@ -1034,7 +1034,7 @@ def _parser() -> ArgumentParser:
             "PROVIDER is github, gitlab, or a configured custom provider. GitLab release links\n"
             "are selected by the file they deliver; --dry-run also shows their labels.\n"
             "direct (apps without a supported forge) has no downloads: download the file\n"
-            "manually and use gtr install --untrusted --from direct/PUBLISHER/APP/VERSION PATH."
+            "manually and use gitnest install --untrusted --from direct/PUBLISHER/APP/VERSION PATH."
         ),
     )
     download.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
@@ -1055,18 +1055,18 @@ def _parser() -> ArgumentParser:
             "--from direct/PUBLISHER/APP/VERSION. --origin records where the file came from;\n"
             "-D records the download URL itself, and updates never keep the old origin.\n"
             "With -D, PATH is a release target PROVIDER/OWNER/REPO[/TAG][/SELECTOR] or a URL:\n"
-            "gtr downloads the asset for this machine into APP_DIR first, then installs it\n"
-            "(see gtr download --help for targets).\n"
+            "gitnest downloads the asset for this machine into APP_DIR first, then installs it\n"
+            "(see gitnest download --help for targets).\n"
             "Without a tag, -D uses the newest stable release; --pre includes pre-releases and\n"
             "records the prerelease channel, which --update -D keeps (--pre also switches a\n"
             "stable record). To return to stable, uninstall and install again without --pre.\n"
             "Archives are extracted; installer-like Windows files execute. Successful installs\n"
             "normally remove disposable sources unless --keep-source is set.\n"
             "Files whose names mark another OS, architecture, or libc (e.g. --os/--arch picks,\n"
-            "or a foreign-arch .deb) are refused before download or install; use gtr download\n"
+            "or a foreign-arch .deb) are refused before download or install; use gitnest download\n"
             "for them, or --ignore-platform to install anyway (Wine, emulation).\n\n"
-            "System packages (.deb/.rpm) are never installed by gtr, and gtr never runs sudo.\n"
-            "-D downloads them and prints 'sudo apt install PATH && gtr install --confirm PATH'\n"
+            "System packages (.deb/.rpm) are never installed by gitnest, and gitnest never runs sudo.\n"
+            "-D downloads them and prints 'sudo apt install PATH && gitnest install --confirm PATH'\n"
             "(apt, dnf, or zypper; exit 0, no record); the confirm part adds --origin with\n"
             "the download URL. A local .deb/.rpm PATH exits 1 with the same command (without\n"
             "--origin). --confirm verifies the installed name and version, then\n"
@@ -1075,19 +1075,19 @@ def _parser() -> ArgumentParser:
         formatter_class=RawDescriptionHelpFormatter,
         epilog=(
             "Examples (replace paths and repository metadata):\n"
-            "  gtr install -D github/OWNER/REPO\n"
-            "  gtr install -D github/OWNER/REPO/v1.0.0 --asset-name musl\n"
-            "  gtr install -D 'github/OWNER/REPO/*musl*.tar.gz'\n"
-            "  gtr install -D https://github.com/OWNER/REPO\n"
-            "  gtr install -D --dry-run github/OWNER/REPO\n"
-            "  gtr install --update -D github/OWNER/REPO\n"
-            "  gtr install --no-links ~/.gtr/github/OWNER/REPO/v1.0.0/app.zip\n"
-            "  gtr install --untrusted --from github/OWNER/REPO/v1.0.0 ./app.AppImage\n"
-            "  gtr install --untrusted --from direct/PUBLISHER/APP/VERSION --origin URL ./app.AppImage\n"
-            "  gtr install --pipx ~/.gtr/github/OWNER/REPO/v1.0.0/app.whl\n"
-            "  gtr install --update --tag v1.0.0 ~/.gtr/github/OWNER/REPO/v2.0.0/app.zip\n"
-            "  gtr install -D github/OWNER/REPO/.deb\n"
-            "  gtr install --confirm ~/.gtr/github/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb\n\n"
+            "  gitnest install -D github/OWNER/REPO\n"
+            "  gitnest install -D github/OWNER/REPO/v1.0.0 --asset-name musl\n"
+            "  gitnest install -D 'github/OWNER/REPO/*musl*.tar.gz'\n"
+            "  gitnest install -D https://github.com/OWNER/REPO\n"
+            "  gitnest install -D --dry-run github/OWNER/REPO\n"
+            "  gitnest install --update -D github/OWNER/REPO\n"
+            "  gitnest install --no-links ~/.gitnest/github/OWNER/REPO/v1.0.0/app.zip\n"
+            "  gitnest install --untrusted --from github/OWNER/REPO/v1.0.0 ./app.AppImage\n"
+            "  gitnest install --untrusted --from direct/PUBLISHER/APP/VERSION --origin URL ./app.AppImage\n"
+            "  gitnest install --pipx ~/.gitnest/github/OWNER/REPO/v1.0.0/app.whl\n"
+            "  gitnest install --update --tag v1.0.0 ~/.gitnest/github/OWNER/REPO/v2.0.0/app.zip\n"
+            "  gitnest install -D github/OWNER/REPO/.deb\n"
+            "  gitnest install --confirm ~/.gitnest/github/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb\n\n"
             "-D also accepts repository, /releases/latest, /releases/tag/TAG, /tree/TAG,\n"
             "/releases/download/TAG/FILE (exact file), and /archive/refs/tags/TAG.ext URLs.\n"
             "An already downloaded file of the expected size is reused; if the install\n"
@@ -1102,20 +1102,20 @@ def _parser() -> ArgumentParser:
             "again. Non-interactive installs skip links. Every launcher also gets a user-menu\n"
             "shortcut of the same name; the result lists both. Installing another version of\n"
             "an app with an active version (one with launchers) adds it inactive, without\n"
-            "launchers or questions; gtr switch NAME TAG activates it.\n"
-            "Launchers go to the launcher directory (see gtr ensurepath --help). If a launcher\n"
+            "launchers or questions; gitnest switch NAME TAG activates it.\n"
+            "Launchers go to the launcher directory (see gitnest ensurepath --help). If a launcher\n"
             "name is taken, the install fails before creating any launcher: pick another\n"
             "name with --link NAME:PATH or use --no-links.\n"
             "Updates of archives, AppImages, and standalone .exe files install the new version\n"
-            "beside the old one and move the active version's launchers to it (gtr switch);\n"
+            "beside the old one and move the active version's launchers to it (gitnest switch);\n"
             "the old version stays installed, inactive, for rollback. If the switch fails, the\n"
             "new version is removed and the old one stays active. KEEP_VERSIONS (default 3,\n"
-            "gtr config) then uninstalls the oldest inactive versions; the active one is never\n"
+            "gitnest config) then uninstalls the oldest inactive versions; the active one is never\n"
             "removed. --no-links installs the new version inactive. pipx updates replace the\n"
             "old version. --venv wheels and system installers cannot be updated.\n"
-            "APP_DIR defaults to ~/.gtr and install records live in APP_DIR/installs.yaml.\n"
-            "Apps installed by earlier gtr versions (~/Apps, APP_DIR/.gtr, APP_DIR/bin) must be\n"
-            "uninstalled with that version and reinstalled."
+            "APP_DIR defaults to ~/.gitnest and install records live in APP_DIR/installs.yaml.\n"
+            "Apps installed by gtr, the former name of gitnest, stay in ~/.gtr and are not migrated:\n"
+            "set APP_DIR: ~/.gtr to keep managing them (see the README)."
         ),
     )
     install_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
@@ -1144,7 +1144,7 @@ def _parser() -> ArgumentParser:
     install_parser.add_argument(
         "-t", "--tag", help="with --update: installed tag whose selection options and kind carry over (default: the active version)"
     )
-    install_parser.add_argument("--id", help="with --update: install record ID whose settings carry over; see gtr list --installed")
+    install_parser.add_argument("--id", help="with --update: install record ID whose settings carry over; see gitnest list --installed")
     install_parser.add_argument(
         "--update", action="store_true", help="install PATH as the new version of an installed app and make it active"
     )
@@ -1175,21 +1175,21 @@ def _parser() -> ArgumentParser:
     uninstall_parser = subparsers.add_parser(
         "uninstall", help="Remove an installed app, or one of its versions",
         description="Without --tag or --id, remove every installed version of the app; when that is more than one, "
-        "gtr lists them and asks on an interactive terminal (-y/--yes skips the question; without a terminal and "
+        "gitnest lists them and asks on an interactive terminal (-y/--yes skips the question; without a terminal and "
         "without -y nothing is removed and the command fails). --tag/--id remove one version; if it was the active "
         "version (the one with launchers), its launchers move to the most recently installed remaining version, "
-        "which gtr reports as now active. "
+        "which gitnest reports as now active. "
         "Each version's recorded launchers, metadata, and normally its whole repo/tag directory are removed; "
         "launchers that no longer point to the app (e.g. replaced by another tool) are kept with a note; "
         "pipx uninstall runs first when recorded (if it fails, that version stays). Windows system installers "
         "require manual system uninstall. "
-        "For .deb/.rpm system packages, gtr prints 'sudo apt remove PKG && gtr uninstall --confirm "
+        "For .deb/.rpm system packages, gitnest prints 'sudo apt remove PKG && gitnest uninstall --confirm "
         "PROVIDER/OWNER/REPO --id ID' "
         "(exit 0) and keeps the record; --confirm checks the package is gone, then removes the record. "
         "With --yaml, each removed version is an item of 'removed'; a system package handoff is its 'handoff' "
-        "mapping with package_manager, package_name, command, and confirm_command (the gtr uninstall --confirm "
+        "mapping with package_manager, package_name, command, and confirm_command (the gitnest uninstall --confirm "
         "part alone).",
-        epilog="Examples: gtr uninstall github/OWNER/REPO -y; gtr uninstall REPO --tag v1.0.0.",
+        epilog="Examples: gitnest uninstall github/OWNER/REPO -y; gitnest uninstall REPO --tag v1.0.0.",
     )
     uninstall_parser.add_argument(
         "--yaml",
@@ -1202,7 +1202,7 @@ def _parser() -> ArgumentParser:
     uninstall_parser.add_argument(
         "-y", "--yes", action="store_true", help="remove several versions without asking"
     )
-    uninstall_parser.add_argument("--id", help="select an install record ID; see gtr list --installed")
+    uninstall_parser.add_argument("--id", help="select an install record ID; see gitnest list --installed")
     uninstall_parser.add_argument(
         "--confirm",
         action="store_true",
@@ -1225,17 +1225,17 @@ def _parser() -> ArgumentParser:
         ".exe files can switch. Nothing changes when an executable is missing in TAG or a launcher\n"
         "name is held by a file that is not a launcher of this app.\n\n"
         "-l NAME:PATH gives TAG exactly those launchers (PATH inside TAG); other launchers of the\n"
-        "previous version are removed. With no active version, gtr asks which executables get\n"
+        "previous version are removed. With no active version, gitnest asks which executables get\n"
         "launchers on an interactive terminal; otherwise pass -l.",
         formatter_class=RawDescriptionHelpFormatter,
         epilog="Examples:\n"
-        "  gtr switch fd v9.0.0                          # roll back to v9.0.0\n"
-        "  gtr switch github/OWNER/REPO v2.0.0 -l tool:bin/tool\n\n"
-        "gtr list --installed marks the active version; it also warns about an interrupted\n"
-        "switch and names the gtr switch command that completes it.",
+        "  gitnest switch fd v9.0.0                          # roll back to v9.0.0\n"
+        "  gitnest switch github/OWNER/REPO v2.0.0 -l tool:bin/tool\n\n"
+        "gitnest list --installed marks the active version; it also warns about an interrupted\n"
+        "switch and names the gitnest switch command that completes it.",
     )
     switch_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
-    switch_parser.add_argument("--id", help="install record ID, when several records have TAG; see gtr list --installed")
+    switch_parser.add_argument("--id", help="install record ID, when several records have TAG; see gitnest list --installed")
     switch_parser.add_argument(
         "-l", "--link", action="append", metavar="NAME:PATH",
         help="give TAG exactly these launchers, PATH relative to TAG; repeatable",
@@ -1254,7 +1254,7 @@ def _parser() -> ArgumentParser:
         "'active' marks the version whose launchers are in use. "
         "Downloads are read from APP_DIR/PROVIDER/OWNER/REPO/TAG; other directories in APP_DIR are ignored. "
         "Missing APP_DIR or metadata is an empty result.",
-        epilog="Examples: gtr list; gtr list --installed --yaml",
+        epilog="Examples: gitnest list; gitnest list --installed --yaml",
     )
     list_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     list_parser.add_argument("-i", "--installed", action="store_true", help="show metadata-installed records only, including missing destinations")
@@ -1264,17 +1264,17 @@ def _parser() -> ArgumentParser:
         "clean", help="Delete downloads that no installed version uses",
         description="Delete unused downloads: tag directories APP_DIR/PROVIDER/OWNER/REPO/TAG that no install\n"
         "record uses, and partial downloads (*.part). Installed versions, active or not, are never\n"
-        "deleted, nor is anything inside them except partial downloads; use gtr uninstall for them.\n"
+        "deleted, nor is anything inside them except partial downloads; use gitnest uninstall for them.\n"
         "Directories outside the provider layout are ignored. Repository, owner, and provider\n"
         "directories left empty are removed.\n\n"
-        "gtr lists the paths with their sizes and asks on an interactive terminal; -y/--yes skips\n"
+        "gitnest lists the paths with their sizes and asks on an interactive terminal; -y/--yes skips\n"
         "the question. Without a terminal and without -y, nothing is deleted and the command\n"
         "fails. --dry-run only lists the paths. Do not run it while a download is in progress.",
         formatter_class=RawDescriptionHelpFormatter,
         epilog="Examples:\n"
-        "  gtr clean --dry-run\n"
-        "  gtr clean NAME -y\n"
-        "  gtr clean github/OWNER/REPO --tag v1.0.0",
+        "  gitnest clean --dry-run\n"
+        "  gitnest clean NAME -y\n"
+        "  gitnest clean github/OWNER/REPO --tag v1.0.0",
     )
     clean_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     clean_parser.add_argument("--tag", help="clean only this tag directory; requires NAME")
@@ -1295,23 +1295,23 @@ def _parser() -> ArgumentParser:
         "The launcher directory is BIN_DIR from the configuration, else $XDG_BIN_HOME, else ~/.local/bin "
         "(%USERPROFILE%\\.local\\bin on Windows); it is shared with tools such as pipx and uv. "
         "Updates shell startup files on POSIX or the user registry/PowerShell profile on Windows.",
-        epilog="Open a new shell after changes. Example: gtr ensurepath",
+        epilog="Open a new shell after changes. Example: gitnest ensurepath",
     )
     ensurepath.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     ensurepath.set_defaults(func=_ensure_path)
 
     config = subparsers.add_parser(
         "config", help="Edit the user configuration",
-        description="Open the user configuration file (on Linux, ~/.config/gtr/conf.yaml) in Confease's "
+        description="Open the user configuration file (on Linux, ~/.config/gitnest/conf.yaml) in Confease's "
         "embedded terminal editor. A missing file opens with the built-in defaults as comments. "
-        "Configure APP_DIR (default ~/.gtr), BIN_DIR (launcher directory), github.token, and per-OS assets.<os>.preferred_extensions/"
+        "Configure APP_DIR (default ~/.gitnest), BIN_DIR (launcher directory), github.token, and per-OS assets.<os>.preferred_extensions/"
         "preferred_variants here; malformed files can be repaired. A custom provider is a top-level entry NAME with "
         "url, provider (github, gitlab, or gitea), and optional api_url and token; provider: github is a GitHub "
         "Enterprise instance with its API at url/api/v3, provider: gitlab a self-managed GitLab with its API at "
         "url/api/v4. Each instance has its own token (github.token for "
         "github.com, gitlab.token for gitlab.com, NAME.token for NAME), sent only to that instance's web and API hosts.",
         epilog="F2/F3 validates and saves; Ctrl-Q cancels without changes. An interactive terminal is required. "
-        "Example: gtr config. --yaml reports the config path, not configuration values.",
+        "Example: gitnest config. --yaml reports the config path, not configuration values.",
     )
     config.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     config.set_defaults(func=_config)
@@ -1373,10 +1373,10 @@ def _verbosity(args: Namespace, parser: ArgumentParser) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Run the gtr CLI: status on stderr, data on stdout, exit 1 on errors, 2 on usage, 130 on Ctrl-C.
+    """Run the gitnest CLI: status on stderr, data on stdout, exit 1 on errors, 2 on usage, 130 on Ctrl-C.
 
     Without a command, ``--yaml``, or ``--version``, and with stdin and stdout on a terminal, it opens
-    the terminal UI (:func:`gtr.tui.run`) and returns when the user quits it.
+    the terminal UI (:func:`gitnest.tui.run`) and returns when the user quits it.
     """
     parser = _parser()
     ui.configure(ui.NORMAL)

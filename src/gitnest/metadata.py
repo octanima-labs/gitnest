@@ -95,7 +95,7 @@ def metadata_path() -> Path:
 def load_metadata(path: Path | None = None) -> dict[str, Any]:
     """Load the install metadata file, or an empty registry when it is missing.
 
-    :raises ValueError: for malformed files and files with a format version this gtr does not read.
+    :raises ValueError: for malformed files and files with a format version this gitnest does not read.
     """
     registry_path = path or metadata_path()
     if not registry_path.exists():
@@ -104,17 +104,17 @@ def load_metadata(path: Path | None = None) -> dict[str, Any]:
     if data is None:
         return {"version": METADATA_VERSION, "repos": {}}
     if not isinstance(data, dict):
-        raise ValueError(f"Invalid gtr metadata file: {registry_path}")
+        raise ValueError(f"Invalid gitnest metadata file: {registry_path}")
     repos = data.get("repos")
     if repos is None:
         data["repos"] = {}
     elif not isinstance(repos, dict):
-        raise ValueError(f"Invalid gtr metadata repos: {registry_path}")
+        raise ValueError(f"Invalid gitnest metadata repos: {registry_path}")
     version = data.get("version", METADATA_VERSION)
     if version != METADATA_VERSION:
         raise ValueError(
-            f"gtr metadata file {registry_path} uses format version {version}, which this gtr version does not "
-            "read. Uninstall those apps with the gtr version that wrote it (or remove the file and the app "
+            f"gitnest metadata file {registry_path} uses format version {version}, which this gitnest version does not "
+            "read. Uninstall those apps with the gitnest version that wrote it (or remove the file and the app "
             "directories it lists), then reinstall them."
         )
     data["version"] = version
@@ -133,7 +133,7 @@ def record_install(metadata: InstallMetadata, path: Path | None = None) -> None:
     data = load_metadata(path)
     repos = data.setdefault("repos", {})
     if not isinstance(repos, dict):
-        raise ValueError("Invalid gtr metadata repos")
+        raise ValueError("Invalid gitnest metadata repos")
 
     repo_key = make_repo_key(metadata.provider, metadata.owner, metadata.repo)
     repo_data = repos.setdefault(
@@ -141,10 +141,10 @@ def record_install(metadata: InstallMetadata, path: Path | None = None) -> None:
         {"provider": metadata.provider, "owner": metadata.owner, "repo": metadata.repo, "installs": []},
     )
     if not isinstance(repo_data, dict):
-        raise ValueError(f"Invalid gtr metadata repo entry: {repo_key}")
+        raise ValueError(f"Invalid gitnest metadata repo entry: {repo_key}")
     installs = repo_data.setdefault("installs", [])
     if not isinstance(installs, list):
-        raise ValueError(f"Invalid gtr metadata installs for: {repo_key}")
+        raise ValueError(f"Invalid gitnest metadata installs for: {repo_key}")
 
     installs.append(_install_metadata_model(metadata))
     save_metadata(data, path)
@@ -153,23 +153,23 @@ def record_install(metadata: InstallMetadata, path: Path | None = None) -> None:
 def installed_records(data: dict[str, Any]) -> list[InstallRecord]:
     repos = data.get("repos", {})
     if not isinstance(repos, dict):
-        raise ValueError("Invalid gtr metadata repos")
+        raise ValueError("Invalid gitnest metadata repos")
     records: list[InstallRecord] = []
     for repo_key, repo_data in repos.items():
         if not isinstance(repo_key, str) or not isinstance(repo_data, dict):
-            raise ValueError(f"Invalid gtr metadata repo entry: {repo_key}")
+            raise ValueError(f"Invalid gitnest metadata repo entry: {repo_key}")
         key_parts = repo_key.split("/", maxsplit=2)
         if len(key_parts) != 3:
-            raise ValueError(f"Invalid gtr metadata repo key (expected provider/owner/repo): {repo_key}")
+            raise ValueError(f"Invalid gitnest metadata repo key (expected provider/owner/repo): {repo_key}")
         provider = str(repo_data.get("provider") or key_parts[0])
         owner = str(repo_data.get("owner") or key_parts[1])
         repo = str(repo_data.get("repo") or key_parts[2])
         installs = repo_data.get("installs", [])
         if not isinstance(installs, list):
-            raise ValueError(f"Invalid gtr metadata installs for: {repo_key}")
+            raise ValueError(f"Invalid gitnest metadata installs for: {repo_key}")
         for install_record in installs:
             if not isinstance(install_record, dict):
-                raise ValueError(f"Invalid gtr metadata install record for: {repo_key}")
+                raise ValueError(f"Invalid gitnest metadata install record for: {repo_key}")
             if install_record.get("status") == "installed":
                 records.append(
                     InstallRecord(
@@ -195,7 +195,7 @@ def resolve_repo_key(data: dict[str, Any], name: str) -> str:
     """
     repos = data.get("repos", {})
     if not isinstance(repos, dict):
-        raise ValueError("Invalid gtr metadata repos")
+        raise ValueError("Invalid gitnest metadata repos")
     if name in repos:
         return name
     keys = [repo_key for repo_key, repo_data in repos.items() if isinstance(repo_key, str) and isinstance(repo_data, dict)]
@@ -226,13 +226,13 @@ def match_repo_key(keys: Iterable[str], name: str, *, kind: str = "installed rep
 def delete_install_record(data: dict[str, Any], repo_key: str, install_id: str) -> None:
     repos = data.get("repos", {})
     if not isinstance(repos, dict):
-        raise ValueError("Invalid gtr metadata repos")
+        raise ValueError("Invalid gitnest metadata repos")
     repo_data = repos.get(repo_key)
     if not isinstance(repo_data, dict):
         raise ValueError(f"No installed repo matches: {repo_key}")
     installs = repo_data.get("installs", [])
     if not isinstance(installs, list):
-        raise ValueError(f"Invalid gtr metadata installs for: {repo_key}")
+        raise ValueError(f"Invalid gitnest metadata installs for: {repo_key}")
     repo_data["installs"] = [
         install_record
         for install_record in installs

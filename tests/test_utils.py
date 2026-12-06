@@ -15,10 +15,10 @@ import pytest
 import responses
 import yaml
 
-from gtr import DownloadInfo, HandoffInfo, InstallInfo, ReleaseInfo, install, install_from_url, list_apps, resolve_install_url
-from gtr import confirm_system_package, platforms, remotes, syspkg, uninstall, update, utils
-from gtr.platforms import Platform
-from gtr.syspkg import PackageInfo
+from gitnest import DownloadInfo, HandoffInfo, InstallInfo, ReleaseInfo, install, install_from_url, list_apps, resolve_install_url
+from gitnest import confirm_system_package, platforms, remotes, syspkg, uninstall, update, utils
+from gitnest.platforms import Platform
+from gitnest.syspkg import PackageInfo
 
 
 class _Conf:
@@ -131,7 +131,7 @@ def _write_install_record(
     (destination / "bin").mkdir(exist_ok=True)
     executable = destination / "bin" / "tool"
     executable.write_bytes(b"run")
-    # Launchers that do not exist yet are created as gtr would, pointing to the executable.
+    # Launchers that do not exist yet are created as gitnest would, pointing to the executable.
     for link in link_paths:
         if not (link.exists() or link.is_symlink()):
             link.parent.mkdir(parents=True, exist_ok=True)
@@ -510,7 +510,7 @@ def test_install_zip_creates_explicit_shortcut_and_bin_link(monkeypatch, tmp_pat
 
     executable = app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "bin" / "run"
     link = tmp_path / "bin" / "Toolbox"
-    shortcut = home / ".local" / "share" / "applications" / "gtr-Toolbox.desktop"
+    shortcut = home / ".local" / "share" / "applications" / "gitnest-Toolbox.desktop"
     assert result.executable_paths == (executable,)
     assert result.link_paths == (link,)
     assert result.shortcut_paths == (shortcut,)
@@ -529,7 +529,7 @@ class _TTY(io.StringIO):
 def test_uninstall_removes_launchers_destination_and_metadata(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     link = tmp_path / "bin" / "Toolbox"
-    shortcut = tmp_path / "home" / ".local" / "share" / "applications" / "gtr-Toolbox.desktop"
+    shortcut = tmp_path / "home" / ".local" / "share" / "applications" / "gitnest-Toolbox.desktop"
     destination = _write_install_record(
         app_dir,
         link_paths=(link,),
@@ -900,7 +900,7 @@ def test_uninstall_wheel_says_how_to_remove_the_package(monkeypatch, tmp_path, r
     where = f" in {venv}. Remove it with {venv / 'bin' / 'python'}" if recorded_venv else ". Remove it with VENV/bin/python"
     assert result.notes == (
         (
-            f"gtr does not remove packages from virtual environments: my-tool is still installed{where} "
+            f"gitnest does not remove packages from virtual environments: my-tool is still installed{where} "
             "-m pip uninstall my-tool."
         ),
     )
@@ -1527,7 +1527,7 @@ def test_install_untrusted_standalone_exe_creates_windows_wrappers(monkeypatch, 
 
     installed_path = app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "tool.exe"
     link = tmp_path / "bin" / "Toolbox.cmd"
-    shortcut = appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "GTR" / "Toolbox.cmd"
+    shortcut = appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "gitnest" / "Toolbox.cmd"
     assert result.executable_paths == (installed_path,)
     assert result.link_paths == (link,)
     assert result.shortcut_paths == (shortcut,)
@@ -1761,8 +1761,8 @@ def test_install_wheel_rejects_invalid_venv(monkeypatch, tmp_path) -> None:
         install(path, venv=tmp_path / "venv")
 
 
-def test_run_process_keeps_stdout_for_gtr(capfd) -> None:
-    # pip's progress must not end up in gtr's stdout, where it would corrupt --yaml output.
+def test_run_process_keeps_stdout_for_gitnest(capfd) -> None:
+    # pip's progress must not end up in gitnest's stdout, where it would corrupt --yaml output.
     _process_id, exit_code = utils._run_process([sys.executable, "-c", "print('pip progress')"])
 
     out, err = capfd.readouterr()
@@ -2383,7 +2383,7 @@ def test_install_from_url_failure_keeps_download_and_retry_reuses_it(monkeypatch
 
     notes = "\n".join(getattr(exc.value, "__notes__", ()))
     assert f"Downloaded file kept at {downloaded}" in notes
-    assert "Retry with: gtr install" in notes
+    assert "Retry with: gitnest install" in notes
     assert downloaded.exists()
     assert not (app_dir / "installs.yaml").exists()
 
@@ -2664,8 +2664,8 @@ def test_install_from_url_hands_off_preferred_deb(monkeypatch, tmp_path) -> None
     assert result.handoff is not None
     assert result.handoff.package_manager == "apt"
     origin = "https://example.test/v1.2.0/app_1.2.0_amd64.deb"
-    assert result.handoff.command == f"sudo apt install {path} && gtr install --confirm --origin {origin} {path}"
-    assert result.handoff.confirm_command == f"gtr install --confirm --origin {origin} {path}"
+    assert result.handoff.command == f"sudo apt install {path} && gitnest install --confirm --origin {origin} {path}"
+    assert result.handoff.confirm_command == f"gitnest install --confirm --origin {origin} {path}"
     assert path.read_bytes() == b"deb-bytes"
     assert not (app_dir / "installs.yaml").exists()
 
@@ -2716,7 +2716,7 @@ def test_local_package_install_prints_handoff(monkeypatch, tmp_path) -> None:
         install(path)
 
     assert str(exc.value) == (
-        f"gtr does not install system packages. Run:\n  sudo apt install {path} && gtr install --confirm {path}"
+        f"gitnest does not install system packages. Run:\n  sudo apt install {path} && gitnest install --confirm {path}"
     )
 
 
@@ -2801,7 +2801,7 @@ def test_uninstall_system_package_hands_off_then_confirms(monkeypatch, tmp_path)
     [handoff] = uninstall("apple/swift-protobuf").removed
 
     assert handoff.metadata_removed is False
-    confirm = f"gtr uninstall --confirm github/apple/swift-protobuf --id {shlex.quote(record_id)}"
+    confirm = f"gitnest uninstall --confirm github/apple/swift-protobuf --id {shlex.quote(record_id)}"
     assert handoff.handoff == HandoffInfo(
         package_manager="apt",
         command=f"sudo apt remove app && {confirm}",
@@ -2864,7 +2864,7 @@ def _linux_launcher_env(monkeypatch, app_dir: Path) -> None:
 
 
 def _desktop_path(tmp_path: Path, name: str) -> Path:
-    return tmp_path / "home" / ".local" / "share" / "applications" / f"gtr-{name}.desktop"
+    return tmp_path / "home" / ".local" / "share" / "applications" / f"gitnest-{name}.desktop"
 
 
 def test_launcher_directory_follows_configured_bin_dir(monkeypatch, tmp_path) -> None:

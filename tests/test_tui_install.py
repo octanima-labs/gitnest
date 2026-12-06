@@ -26,12 +26,12 @@ from tui_support import (
     zip_bytes,
 )
 
-from gtr import syspkg, ui, utils
-from gtr.syspkg import PackageInfo
-from gtr.tui.app import GtrApp, ProgressState
-from gtr.tui.dialogs import LaunchersDialog
-from gtr.tui.install import FILE_MODE, InstallScreen
-from gtr.tui.model import PanelState
+from gitnest import syspkg, ui, utils
+from gitnest.syspkg import PackageInfo
+from gitnest.tui.app import GitnestApp, ProgressState
+from gitnest.tui.dialogs import LaunchersDialog
+from gitnest.tui.install import FILE_MODE, InstallScreen
+from gitnest.tui.model import PanelState
 
 SIZE = (80, 24)
 GNU = "fd-v10.4.0-x86_64-unknown-linux-gnu.zip"
@@ -64,7 +64,7 @@ def _fd_release(tmp_path: Path, tag: str = "v10.4.0", *, latest: bool = True) ->
 
 
 class Notes:
-    def __init__(self, app: GtrApp, monkeypatch: Any) -> None:
+    def __init__(self, app: GitnestApp, monkeypatch: Any) -> None:
         self.items: list[tuple[str, str]] = []
         monkeypatch.setattr(app, "notify", self.add)
 
@@ -75,8 +75,8 @@ class Notes:
         return "\n".join(message for message, level in self.items if severity is None or level == severity)
 
 
-def _app(monkeypatch) -> tuple[GtrApp, Notes]:
-    app = GtrApp()
+def _app(monkeypatch) -> tuple[GitnestApp, Notes]:
+    app = GitnestApp()
     ui.attach_handler(app.handler)
     return app, Notes(app, monkeypatch)
 
@@ -95,17 +95,17 @@ async def _until(pilot, condition, attempts: int = 50) -> None:
     raise AssertionError("condition never became true")
 
 
-def _panel(app: GtrApp) -> InstallScreen:
+def _panel(app: GitnestApp) -> InstallScreen:
     screen = app.screen
     assert isinstance(screen, InstallScreen)
     return screen
 
 
-def _summary(app: GtrApp) -> str:
+def _summary(app: GitnestApp) -> str:
     return " ".join(str(_panel(app).query_one("#summary", Static).render()).split())
 
 
-def _offered(app: GtrApp) -> list[str]:
+def _offered(app: GitnestApp) -> list[str]:
     panel = _panel(app)
     return [
         str(button.id).removeprefix("do-")
@@ -114,7 +114,7 @@ def _offered(app: GtrApp) -> list[str]:
     ]
 
 
-def _log(app: GtrApp) -> str:
+def _log(app: GitnestApp) -> str:
     return " ".join(" ".join(strip.text for strip in app.query_one("#log", RichLog).lines).split())
 
 
@@ -430,7 +430,7 @@ async def test_escape_cancels_a_running_download_instead_of_closing(app_dir, mon
 
 
 async def test_progress_text_shows_size_and_speed(monkeypatch) -> None:
-    app = GtrApp()
+    app = GitnestApp()
     state = ProgressState(app, "fd.zip", 4 * 1024 * 1024, True)
     state.completed = 1024 * 1024
 
@@ -509,7 +509,7 @@ async def test_local_file_outside_app_dir_needs_a_release(app_dir, tmp_path, mon
 
 async def test_deb_handoff_and_confirm(app_dir, tmp_path, monkeypatch, http) -> None:
     installed: dict[str, tuple[str, ...]] = {}
-    monkeypatch.setattr("gtr.remotes.host_package_kinds", lambda: frozenset({".deb"}))
+    monkeypatch.setattr("gitnest.remotes.host_package_kinds", lambda: frozenset({".deb"}))
     monkeypatch.setattr(syspkg, "detect_linux_family", lambda: "debian")
     monkeypatch.setattr(
         syspkg, "read_package", lambda path: PackageInfo(name="fd", version="10.4.0", arch="amd64", kind=".deb")
