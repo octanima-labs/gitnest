@@ -1,5 +1,14 @@
 # gitnest
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/octanima-labs/gitnest/main/docs/logo_with_title_white.png">
+    <img src="https://raw.githubusercontent.com/octanima-labs/gitnest/main/docs/logo_with_title.png" alt="gitnest" height="180">
+  </picture>
+</p>
+
+<p align="center"><em>Grab the release. Give it a home.</em></p>
+
 A CLI and Python library to track commits, inspect releases, and download and manage app assets
 from github.com, gitlab.com, GitHub Enterprise, and self-managed GitLab instances.
 Gitea operations are not implemented yet.

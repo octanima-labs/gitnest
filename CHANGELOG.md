@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- The README shows the gitnest logo, with a white variant for dark themes.
+- Package metadata lists Python 3.14, console and installation topics, and keywords; the source distribution no longer ships the logo images.
+
 ## [0.5.0] - 2026-12-06
 
 ### Breaking Changes
