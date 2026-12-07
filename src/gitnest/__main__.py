@@ -1,3 +1,9 @@
+"""The ``gitnest`` command line: argument parsing, questions, and output around :mod:`gitnest.utils`.
+
+:func:`main` is the console script entry point and the CLI's exception boundary: command
+errors become ``[!]`` messages and exit status 1, usage errors exit 2, Ctrl-C exits 130.
+"""
+
 from __future__ import annotations
 
 import csv
@@ -64,6 +70,8 @@ log = ui.cli_logger()
 
 @dataclass(frozen=True)
 class ConfigEditInfo:
+    """Result of ``gitnest config``: the user configuration file that was opened."""
+
     path: Path | None
 
 
@@ -867,8 +875,9 @@ def _parser() -> ArgumentParser:
     parser = ArgumentParser(
         prog="gitnest",
         description=(
-            "Track commits, inspect releases, and download and manage app assets from GitHub\n"
-            "and GitLab.\n\n"
+            "Install apps from GitHub and GitLab releases, keep several versions side by side,\n"
+            "and switch, update, or uninstall them. Also inspects tags and releases and tracks\n"
+            "commits.\n\n"
             "Data (tag, release, track, list, --dry-run reports, and every --yaml document)\n"
             "goes to stdout. Status messages, progress bars, spinners, questions, warnings,\n"
             "and errors go to stderr; progress appears only when stderr is a terminal.\n"
@@ -1047,21 +1056,22 @@ def _parser() -> ArgumentParser:
     download.set_defaults(func=_download)
 
     install_parser = subparsers.add_parser(
-        "install", help="Install a local asset, or update an existing app",
+        "install", help="Install or update an app from a release (-D) or a local file",
         description=(
-            "Install from APP_DIR/PROVIDER/OWNER/REPO/TAG/FILENAME, or use --untrusted --from\n"
-            "PROVIDER/OWNER/REPO/TAG for other local files. For apps without a supported forge\n"
-            "(SourceForge, vendor sites, file-sharing links) use the direct provider:\n"
-            "--from direct/PUBLISHER/APP/VERSION. --origin records where the file came from;\n"
-            "-D records the download URL itself, and updates never keep the old origin.\n"
+            "Install an app from a release (-D) or from a local file, or update an installed app.\n\n"
             "With -D, PATH is a release target PROVIDER/OWNER/REPO[/TAG][/SELECTOR] or a URL:\n"
             "gitnest downloads the asset for this machine into APP_DIR first, then installs it\n"
             "(see gitnest download --help for targets).\n"
             "Without a tag, -D uses the newest stable release; --pre includes pre-releases and\n"
             "records the prerelease channel, which --update -D keeps (--pre also switches a\n"
-            "stable record). To return to stable, uninstall and install again without --pre.\n"
+            "stable record). To return to stable, uninstall and install again without --pre.\n\n"
+            "Without -D, PATH is a file under APP_DIR/PROVIDER/OWNER/REPO/TAG/FILENAME, or any\n"
+            "local file with --untrusted --from PROVIDER/OWNER/REPO/TAG. For apps without a\n"
+            "supported forge (SourceForge, vendor sites, file-sharing links) use the direct\n"
+            "provider: --from direct/PUBLISHER/APP/VERSION. --origin records where the file came\n"
+            "from; -D records the download URL itself, and updates never keep the old origin.\n\n"
             "Archives are extracted; installer-like Windows files execute. Successful installs\n"
-            "normally remove disposable sources unless --keep-source is set.\n"
+            "remove disposable sources unless --keep-source is set.\n"
             "Files whose names mark another OS, architecture, or libc (e.g. --os/--arch picks,\n"
             "or a foreign-arch .deb) are refused before download or install; use gitnest download\n"
             "for them, or --ignore-platform to install anyway (Wine, emulation).\n\n"

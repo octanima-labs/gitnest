@@ -1,7 +1,7 @@
 """Guard the documented ``--yaml`` fields (YAML schema 2).
 
-``SECTIONS`` mirrors the "YAML output" reference in README.md: one entry per
-``####`` heading, listing the key paths that section documents. ``a.b`` is key
+``SECTIONS`` mirrors the YAML output reference in docs/yaml-output.md: one entry per
+``##`` heading, listing the key paths that section documents. ``a.b`` is key
 ``b`` inside mapping ``a``; ``a[].b`` is key ``b`` in each item of list ``a``; a
 list document's items are ``[]``. A ``(prefix, SECTION)`` entry embeds another
 section's paths under ``prefix``.
@@ -53,7 +53,7 @@ from gitnest.utils import (
     UpdateInfo,
 )
 
-README = Path(__file__).resolve().parents[1].joinpath("README.md")
+YAML_REFERENCE = Path(__file__).resolve().parents[1].joinpath("docs", "yaml-output.md")
 
 Entry = str | tuple[str, str]
 
@@ -507,23 +507,20 @@ def test_every_section_has_a_document_case() -> None:
 
 
 def _yaml_reference() -> str:
-    text = README.read_text(encoding="utf-8")
-    start = text.index("\n### YAML output\n")
-    end = text.find("\n### ", start + 1)
-    return text[start:end if end != -1 else None]
+    return YAML_REFERENCE.read_text(encoding="utf-8")
 
 
-def _readme_sections() -> dict[str, str]:
-    parts = re.split(r"^#### (.+)$", _yaml_reference(), flags=re.MULTILINE)
+def _reference_sections() -> dict[str, str]:
+    parts = re.split(r"^## (.+)$", _yaml_reference(), flags=re.MULTILINE)
     return {heading.strip(): body for heading, body in zip(parts[1::2], parts[2::2], strict=True)}
 
 
-def test_readme_documents_every_contract_path() -> None:
-    sections = _readme_sections()
+def test_reference_documents_every_contract_path() -> None:
+    sections = _reference_sections()
     problems: list[str] = []
     for name, entries in SECTIONS.items():
         if name not in sections:
-            problems.append(f"missing #### {name}")
+            problems.append(f"missing ## {name}")
             continue
         body = sections[name]
         for entry in entries:
@@ -536,7 +533,7 @@ def test_readme_documents_every_contract_path() -> None:
     assert not problems, problems
 
 
-def test_readme_states_the_schema_number() -> None:
+def test_reference_states_the_schema_number() -> None:
     reference = _yaml_reference()
     assert f"YAML schema {YAML_SCHEMA}" in reference
     assert "gitnest --yaml --version" in reference

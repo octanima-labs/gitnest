@@ -1,3 +1,22 @@
+"""Install, update, switch, uninstall, list, and clean apps in ``APP_DIR``.
+
+These functions are the operations behind the CLI commands; the CLI adds only argument
+parsing, questions, and output. They never prompt: where the CLI asks (asset ties,
+launcher names, confirmations), they take callbacks (``choose``, ``choose_links``) or
+explicit flags (``yes``), and otherwise raise ``ValueError`` before changing anything.
+
+Every successful top-level install writes a record to ``APP_DIR/installs.yaml``
+(see :mod:`gitnest.metadata`); results are frozen dataclasses such as :class:`InstallInfo`.
+
+Example::
+
+    from gitnest import install_from_url, list_apps, switch, uninstall
+
+    result = install_from_url("github/sharkdp/fd")  # newest stable release for this machine
+    switch("fd", "v9.0.0")                          # roll back to an installed version
+    uninstall("fd", yes=True)                       # every installed version
+"""
+
 from __future__ import annotations
 
 import logging
@@ -81,6 +100,16 @@ ZIP_UNIX_SYSTEM = 3  # ZipInfo.create_system for Unix: the high 16 bits of exter
 
 @dataclass(frozen=True)
 class InstallInfo:
+    """Result of :func:`install` and :func:`confirm_system_package`: what one install did.
+
+    ``kind`` is ``archive``, ``appimage``, ``windows_executable``, ``windows_installer``,
+    ``app_bundle``, ``python_wheel``, ``pipx``, or ``system_package``. ``destination`` is the
+    ``APP_DIR/PROVIDER/OWNER/REPO/TAG`` directory; ``link_paths`` and ``shortcut_paths`` are the
+    launchers and user-menu shortcuts created for ``executable_paths``. Fields listed in the
+    "Install result" table of the YAML reference belong to the CLI ``--yaml`` contract; the
+    others (``process_id``, ``verified_paths``, ``installed_programs``) are informational.
+    """
+
     source_path: Path
     destination: Path
     extracted_paths: tuple[Path, ...]
@@ -201,6 +230,14 @@ class UpdateInfo:
 
 @dataclass(frozen=True)
 class ListItemInfo:
+    """One item of :func:`list_apps`: a downloaded tag directory or an installed record.
+
+    Downloads have ``installed=False`` and ``content_counts`` (files per kind); their ``kind`` is
+    the content kind, ``mixed``, or ``directory``. Installed records carry the record's
+    ``install_id``, kind, paths, ``selection``, and ``origin``; ``missing`` marks a record whose
+    destination is gone. Every field belongs to the CLI ``--yaml`` contract ("List item").
+    """
+
     name: str
     kind: str
     path: Path | None
@@ -266,6 +303,8 @@ class _UrlPlan:
 
 @dataclass(frozen=True)
 class TagListInfo:
+    """A tag of a :class:`RepoListInfo` with its downloaded and installed items."""
+
     name: str
     path: Path | None
     items: tuple[ListItemInfo, ...]
@@ -273,6 +312,8 @@ class TagListInfo:
 
 @dataclass(frozen=True)
 class RepoListInfo:
+    """A repository of an :class:`OwnerListInfo` and its tags."""
+
     owner: str
     name: str
     tags: tuple[TagListInfo, ...]
@@ -280,12 +321,16 @@ class RepoListInfo:
 
 @dataclass(frozen=True)
 class OwnerListInfo:
+    """An owner of a :class:`ProviderListInfo` and its repositories."""
+
     name: str
     repos: tuple[RepoListInfo, ...]
 
 
 @dataclass(frozen=True)
 class ProviderListInfo:
+    """A provider instance of an :class:`AppListInfo` and its owners."""
+
     name: str
     owners: tuple[OwnerListInfo, ...]
 
@@ -356,6 +401,14 @@ class InstallSource:
 
 @dataclass(frozen=True)
 class EnsurePathInfo:
+    """Result of :func:`ensure_path`.
+
+    ``target_path`` is the launcher directory. ``method`` says how it reaches PATH:
+    ``environment`` (already on PATH), ``shell_file`` (``modified_path`` is the startup file),
+    ``powershell_profile``, or ``windows_registry`` (``registry_key``). Every field belongs to
+    the CLI ``--yaml`` contract ("PATH setup").
+    """
+
     target_path: Path
     changed: bool
     already_configured: bool
@@ -3274,7 +3327,7 @@ def install_from_url(
     choose_links: LaunchersChooser | None = None,
     expect_asset: str | None = None,
 ) -> DownloadInstallInfo:
-    """Download a GitHub release asset into the trusted layout, then install or update it.
+    """Download a release asset into the trusted layout, then install or update it.
 
     :param url: a ``PROVIDER/OWNER/REPO[/TAG][/SELECTOR]`` release target (see
         :meth:`Remote.parse_target`), or a repository, ``/releases/latest``,
@@ -3463,6 +3516,14 @@ def install_tar(
     links: Sequence[tuple[str, str]] | None = None,
     no_links: bool = False,
 ) -> InstallInfo:
+    """Extract a ``.tar``, ``.tgz``, or ``.tar.gz`` archive into its tag directory and add launchers.
+
+    Low-level helper of :func:`install`, which validates options, checks the platform, and
+    records the result; this function writes no install record. One common archive root is
+    stripped; absolute paths, ``..`` members, links, devices, and existing targets are refused.
+    Execute bits are kept. The archive is deleted afterwards unless ``keep_source``; on failure
+    the extracted files and launchers are removed. Context arguments follow :func:`install`.
+    """
     path = _install_path(source)
     context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     destination = context.destination
@@ -3534,6 +3595,11 @@ def install_zip(
     links: Sequence[tuple[str, str]] | None = None,
     no_links: bool = False,
 ) -> InstallInfo:
+    """Extract a ``.zip`` archive into its tag directory and add launchers.
+
+    Same rules as :func:`install_tar`. Execute bits are kept for members written on Unix.
+    Low-level helper of :func:`install`; it writes no install record.
+    """
     path = _install_path(source)
     context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     destination = context.destination
@@ -3596,6 +3662,15 @@ def install_wheel(
     tag: str | None = None,
     venv: str | Path | None = None,
 ) -> InstallInfo:
+    """Install a wheel into the virtual environment ``venv`` with its ``python -m pip install``.
+
+    ``venv`` is the environment root (the directory holding ``pyvenv.cfg``). pip's output goes
+    to stderr. A failed pip run returns a result with its exit code and keeps the wheel; a
+    successful one deletes the wheel unless ``keep_source``. Low-level helper of :func:`install`;
+    it writes no install record.
+
+    :raises ValueError: when ``venv`` is not given, has no ``pyvenv.cfg``, or has no Python.
+    """
     source_path = Path(path).expanduser()
     context = _install_context(source_path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     python = _venv_python(venv)
@@ -3745,6 +3820,17 @@ def install_windows(
     no_links: bool = False,
     expected_paths: Sequence[str | Path] | None = None,
 ) -> InstallInfo:
+    """Install a Windows ``.exe`` or ``.msi``.
+
+    A standalone executable (no installer marker such as ``setup`` in its name) is moved into
+    its tag directory and gets launchers. Installer-like ``.exe`` files run directly and ``.msi``
+    files through ``msiexec /i`` (Windows only). The installer source is deleted only after exit
+    code ``0`` plus a stronger signal: a new entry in the Windows installed-programs registry or
+    every ``expected_paths`` entry existing. Low-level helper of :func:`install`; it writes no
+    install record.
+
+    :raises RuntimeError: for an ``.msi`` outside Windows.
+    """
     source_path = Path(path).expanduser()
     context = _install_context(source_path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     destination = context.destination
@@ -3852,6 +3938,10 @@ def install_appimage(
     links: Sequence[tuple[str, str]] | None = None,
     no_links: bool = False,
 ) -> InstallInfo:
+    """Keep an AppImage in its tag directory (moving it there if needed), make it executable, add launchers.
+
+    Low-level helper of :func:`install`; it writes no install record.
+    """
     source_path = Path(path).expanduser()
     context = _install_context(source_path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     destination = context.destination
@@ -3896,6 +3986,10 @@ def install_app_bundle(
     repo: str | None = None,
     tag: str | None = None,
 ) -> InstallInfo:
+    """Classify a macOS ``.app`` directory without copying, registering, or adding launchers.
+
+    :raises ValueError: when ``path`` is not a directory.
+    """
     source_path = Path(path).expanduser()
     destination = _install_destination(source_path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     if not source_path.is_dir():

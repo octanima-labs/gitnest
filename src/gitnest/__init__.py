@@ -1,3 +1,31 @@
+"""Grab the release. Give it a home.
+
+gitnest downloads release assets from GitHub, GitLab, and their self-hosted instances,
+picks the right file for the machine, installs it under ``APP_DIR`` with launchers on
+PATH, and keeps several versions side by side to switch, update, or uninstall later.
+
+This package re-exports the library API:
+
+- Repositories and releases: :class:`Github`, :class:`Gitlab`, :class:`Remote`
+  (URL and release-target parsing), and the models :class:`ReleaseInfo`,
+  :class:`AssetInfo`, :class:`TagInfo`, :class:`CommitInfo`, :class:`DownloadInfo`.
+- App management: :func:`install_from_url`, :func:`install`, :func:`update`,
+  :func:`switch`, :func:`uninstall`, :func:`list_apps`, :func:`plan_clean`,
+  :func:`clean_downloads`, :func:`ensure_path`, and their result dataclasses.
+- Platform detection: :class:`Platform`, :func:`detect_platform`.
+
+Library calls never prompt; gitnest logs through :mod:`logging` (``gitnest`` logger),
+silent until the caller configures logging.
+
+Example::
+
+    import gitnest
+
+    gitnest.install_from_url("github/sharkdp/fd")
+    for provider in gitnest.list_apps(installed=True).providers:
+        print(provider.name)
+"""
+
 import logging
 
 from .config import CONF
