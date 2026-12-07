@@ -1,3 +1,25 @@
+"""Provider instances, URL and release-target parsing, release queries, and downloads.
+
+A *provider instance* is a forge gitnest can talk to: the built-in ``github``
+(github.com), ``gitlab`` (gitlab.com), ``gitea``, and ``direct`` (manually downloaded
+apps), plus custom configuration entries for GitHub Enterprise and self-managed GitLab
+(see :func:`providers`). A :class:`Remote` names one repository on an instance;
+:class:`ReleaseRemote` subclasses (:class:`Github`, :class:`Gitlab`) query its tags,
+releases, and commits, choose the release asset for a platform, and download it into
+``APP_DIR/PROVIDER/OWNER/REPO/TAG/FILENAME``, the trusted layout that
+:func:`gitnest.utils.install` installs from.
+
+Example::
+
+    from gitnest import Github, Remote
+
+    remote = Github(owner="sharkdp", repo="fd")
+    print(remote.get_latest_release().tag_name)
+    download = remote.download_asset()  # the asset for this machine
+
+    target = Remote.parse_target("gitlab/gitlab-org/cli/v1.135.0/*.tar.gz")
+"""
+
 from __future__ import annotations
 
 import logging
@@ -83,6 +105,12 @@ RESERVED_CONFIG_KEYS = {"APP_DIR", "BIN_DIR", "KEEP_VERSIONS", "assets", GITHUB,
 
 @dataclass(frozen=True)
 class CommitInfo:
+    """A commit: full ``sha``, ``message``, and ``date`` (ISO 8601, as the provider reports it).
+
+    GitHub reports the committer date, GitLab the authored date. ``str()`` gives
+    ``(SHA) MESSAGE (DATE)``.
+    """
+
     sha: str
     message: str
     date: str
@@ -93,6 +121,8 @@ class CommitInfo:
 
 @dataclass(frozen=True)
 class CommitTarget:
+    """The repository and commit ID a commit URL names (see :meth:`Remote.parse_commit_url`)."""
+
     remote: Remote
     commit_id: str
 
@@ -135,6 +165,11 @@ class ProviderInfo:
 
 @dataclass(frozen=True)
 class TagInfo:
+    """A Git tag: its ``name``, the commit ``sha`` it points to, and the provider's ``raw`` payload.
+
+    ``url`` locates the tagged object: the API URL on GitHub, the commit's web URL on GitLab.
+    """
+
     name: str
     sha: str
     url: str
@@ -795,6 +830,10 @@ class Remote:
 
     @staticmethod
     def track_commit_url(url: str) -> list[CommitInfo]:
+        """Return the commit a ``.../commit/SHA`` URL names, as a one-item list.
+
+        :raises ValueError: as :meth:`parse_commit_url` does.
+        """
         target = Remote.parse_commit_url(url)
         return target.remote.track_commit(target.commit_id)
 
@@ -814,6 +853,7 @@ class Remote:
 
     @property
     def url(self) -> str:
+        """Web URL of the repository, ``BASE_URL/OWNER/REPO``."""
         return f"{self._base_url}/{self._owner}/{self._repo}"
 
     def _repo_path(self) -> tuple[str, str]:
@@ -828,23 +868,39 @@ class Remote:
         return get_provider_session(self._name)
 
     def track_commit(self, *commit_ids: str) -> list[CommitInfo]:
+        """Return one :class:`CommitInfo` per commit ID (full or abbreviated SHA), in order.
+
+        :raises ValueError: when no ID or an empty ID is given.
+        :raises requests.HTTPError: when the provider rejects a request (unknown commit, private repo).
+        """
         raise NotImplementedError
 
     def list_commits(self) -> list[CommitInfo]:
+        """Return the first page of the default branch's commits, newest first."""
         raise NotImplementedError
 
     def list_tags(self) -> list[TagInfo]:
+        """Return the repository tags in the order the provider lists them (first page)."""
         raise NotImplementedError
 
     def get_latest_tag(self) -> TagInfo:
+        """Return the first tag :meth:`list_tags` reports.
+
+        :raises ValueError: when the repository has no tags.
+        """
         raise NotImplementedError
 
     def get_tag(self, tag: str | None) -> TagInfo:
+        """Return the tag named exactly ``tag`` (``v1.2.0`` is not ``1.2.0``); ``None`` is the latest tag.
+
+        :raises requests.HTTPError: 404 when no tag has that exact name.
+        """
         if tag is None:
             return self.get_latest_tag()
         raise NotImplementedError
 
     def list_releases(self) -> list[ReleaseInfo]:
+        """Return the releases in the order the provider lists them, newest first (first page)."""
         raise NotImplementedError
 
     def get_latest_release(self, prerelease: bool = False) -> ReleaseInfo:
@@ -852,6 +908,11 @@ class Remote:
         raise NotImplementedError
 
     def get_release(self, tag: str) -> ReleaseInfo:
+        """Return the release of the exact tag ``tag``.
+
+        :raises ValueError: for an empty tag.
+        :raises requests.HTTPError: 404 when no release has that exact tag.
+        """
         raise NotImplementedError
 
 

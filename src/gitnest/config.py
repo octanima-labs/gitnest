@@ -1,3 +1,12 @@
+"""User configuration and the directories derived from it.
+
+:data:`CONF` reads ``conf.yaml`` from the platform user configuration directory
+(``$XDG_CONFIG_HOME/gitnest/conf.yaml``, usually ``~/.config/gitnest/conf.yaml``),
+above read-only system files in ``$XDG_CONFIG_DIRS`` (``/etc/xdg/gitnest/conf.yaml``).
+Files load on first access, so a malformed file does not break ``--help`` or
+``gitnest config``. Edit the user file with ``gitnest config``.
+"""
+
 from __future__ import annotations
 
 import os
@@ -32,6 +41,12 @@ CONF = Confease.for_app(
         },
     },
 )
+"""The gitnest configuration (a Confease instance); read values with ``CONF.get("KEY")``.
+
+Keys: ``APP_DIR``, ``BIN_DIR``, ``KEEP_VERSIONS``, ``github.token``, ``gitlab.token``,
+``gitea.token``, ``assets.<os>.preferred_extensions``/``preferred_variants``, and custom
+provider entries ``NAME.url``/``provider``/``api_url``/``token``.
+"""
 
 
 class _ConfigReader(Protocol):

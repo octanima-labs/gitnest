@@ -1,3 +1,5 @@
+"""HTTP sessions shared per provider instance; they carry no credentials (see :class:`gitnest.remotes.InstanceToken`)."""
+
 from __future__ import annotations
 
 import requests

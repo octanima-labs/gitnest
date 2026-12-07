@@ -1,0 +1,58 @@
+# Library usage
+
+Everything the CLI does is available from Python: `import gitnest`. Library calls never
+prompt and never print; they raise exceptions (usually `ValueError` with an actionable
+message) before changing anything when a decision is missing. Every function and result
+type is described in the [API reference](api.md).
+
+```python
+from gitnest import Github, Platform, Remote, ensure_path, install, install_from_url, list_apps, switch, uninstall, update
+from gitnest.remotes import remote_for
+
+my_repo = Github(owner='owner', repo='repo')  # github.com
+corp_repo = remote_for('corp', 'owner', 'repo')  # a configured GitHub Enterprise provider
+
+remote = Remote.parse_url(url) # Deduce provider instance, owner, and repo.
+
+my_repo.list_releases()
+my_repo.list_tags()
+download = my_repo.download_asset()  # latest release, asset for this machine
+download = my_repo.download_asset(tag='v1.0.0', ext='.tar.gz', filters=['musl'])
+download = my_repo.download_asset(platform=Platform('macos', 'arm64'))
+install(download)
+update(download)  # installs beside the old version and makes it active
+switch('repo', 'v1.0.0')  # roll back: the launchers run v1.0.0 again
+uninstall('repo', yes=True)  # every installed version
+install_from_url('github/owner/repo')  # download + install in one step (URLs work too)
+Remote.parse_target('github/owner/repo/v1.0.0/.tar.gz')  # release target -> provider, repo, tag, selector
+list_apps()
+ensure_path()
+```
+
+Library calls print nothing and show no progress. gitnest reports its steps through
+the standard `logging` module under the `gitnest` logger (a `NullHandler` keeps it
+silent by default); configure logging to see them.
+
+Front ends that own the terminal use these hooks, so gitnest never reads stdin or
+writes to the terminal under them:
+
+```python
+from gitnest import check_install_source, install, install_from_url, resolve_install_url, resolution_names, ui
+from gitnest.remotes import parse_from_target
+
+def choose(destination, executables, repo):  # instead of the terminal question
+    return [(repo, executables[0])]          # (launcher name, executable) pairs; [] for none
+
+with ui.use_reporter(my_reporter):  # progress(), spinner(), process_output(): see gitnest.ui.Reporter
+    plan = resolve_install_url('github/owner/repo')               # what would be installed
+    install_from_url('github/owner/repo', choose_links=choose,
+                     expect_asset=resolution_names(plan)[0])      # exactly that, or ValueError
+    source = check_install_source('tool.AppImage', untrusted=True,
+                                  **dict(zip(('provider', 'owner', 'repo', 'tag'),
+                                             parse_from_target('direct/acme/tool/1.2'))))
+    install(source.path, untrusted=True, provider=source.provider, owner=source.owner,
+            repo=source.repo, tag=source.tag, choose_links=choose)
+```
+
+A cancellable download raises `gitnest.ui.Cancelled` once the reporter's progress
+handle reports `cancelled`; no partial file is left and nothing is recorded.

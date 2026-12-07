@@ -1,3 +1,12 @@
+"""Install records in ``APP_DIR/installs.yaml``.
+
+The file (format :data:`METADATA_VERSION`) groups records by ``provider/owner/repo`` key
+and keeps every installed version of an app as its own record, with everything needed
+to switch, update, or uninstall it later: paths, kind, launchers, pipx and package
+details, selection inputs, and origin. :mod:`gitnest.utils` writes it; nothing else
+should. Files with another format version are refused, never migrated.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -24,6 +33,11 @@ def make_repo_key(provider: str, owner: str, repo: str) -> str:
 
 @dataclass(frozen=True)
 class InstallMetadata:
+    """A new install record, as :func:`record_install` writes it.
+
+    ``id`` comes from :func:`new_install_id`; ``status`` is ``installed``. Paths are absolute.
+    """
+
     id: str
     status: str
     provider: str
@@ -68,6 +82,8 @@ class InstallMetadata:
 
 @dataclass(frozen=True)
 class InstallRecord:
+    """A stored install record with its repository; ``data`` is the record mapping as loaded."""
+
     repo_key: str
     provider: str
     owner: str
@@ -76,14 +92,17 @@ class InstallRecord:
 
     @property
     def id(self) -> str:
+        """Install ID, ``TAG:FILENAME:INSTALLED_AT``."""
         return str(self.data["id"])
 
     @property
     def tag(self) -> str:
+        """Installed release tag."""
         return str(self.data["tag"])
 
     @property
     def destination(self) -> Path:
+        """The ``APP_DIR/PROVIDER/OWNER/REPO/TAG`` directory the record installed into."""
         return Path(str(self.data["destination"])).expanduser()
 
 
@@ -122,6 +141,7 @@ def load_metadata(path: Path | None = None) -> dict[str, Any]:
 
 
 def save_metadata(data: dict[str, Any], path: Path | None = None) -> None:
+    """Write ``data`` (as loaded by :func:`load_metadata`) to ``path``, default ``APP_DIR/installs.yaml``."""
     registry_path = path or metadata_path()
     registry_path.parent.mkdir(parents=True, exist_ok=True)
     if registry_path.exists() and registry_path.is_dir():
@@ -130,6 +150,7 @@ def save_metadata(data: dict[str, Any], path: Path | None = None) -> None:
 
 
 def record_install(metadata: InstallMetadata, path: Path | None = None) -> None:
+    """Append ``metadata`` to its repository's records and save the file."""
     data = load_metadata(path)
     repos = data.setdefault("repos", {})
     if not isinstance(repos, dict):
@@ -151,6 +172,10 @@ def record_install(metadata: InstallMetadata, path: Path | None = None) -> None:
 
 
 def installed_records(data: dict[str, Any]) -> list[InstallRecord]:
+    """Return every record with status ``installed``, in file order.
+
+    :raises ValueError: for malformed repository entries or keys.
+    """
     repos = data.get("repos", {})
     if not isinstance(repos, dict):
         raise ValueError("Invalid gitnest metadata repos")
@@ -224,6 +249,10 @@ def match_repo_key(keys: Iterable[str], name: str, *, kind: str = "installed rep
 
 
 def delete_install_record(data: dict[str, Any], repo_key: str, install_id: str) -> None:
+    """Remove record ``install_id`` of ``repo_key`` from ``data`` in place; drops the repository when empty.
+
+    The caller saves ``data`` with :func:`save_metadata`.
+    """
     repos = data.get("repos", {})
     if not isinstance(repos, dict):
         raise ValueError("Invalid gitnest metadata repos")
@@ -243,6 +272,7 @@ def delete_install_record(data: dict[str, Any], repo_key: str, install_id: str) 
 
 
 def new_install_id(tag: str, filename: str) -> tuple[str, str]:
+    """Return a new install ID ``TAG:FILENAME:INSTALLED_AT`` and its UTC ISO 8601 timestamp."""
     installed_at = datetime.now(UTC).isoformat()
     return f"{tag}:{filename}:{installed_at}", installed_at
 

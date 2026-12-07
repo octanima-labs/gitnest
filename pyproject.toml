@@ -47,7 +47,7 @@ gitnest = "gitnest.__main__:main"
 
 [project.urls]
 Repository = "https://github.com/octanima-labs/gitnest"
-Documentation = "https://github.com/octanima-labs/gitnest#readme"
+Documentation = "https://github.com/octanima-labs/gitnest/tree/main/docs"
 Issues = "https://github.com/octanima-labs/gitnest/issues"
 
 [dependency-groups]
