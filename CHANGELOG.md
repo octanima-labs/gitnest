@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- The documentation is published at https://octanima-labs.github.io/gitnest: a workflow builds `docs/` and deploys it to GitHub Pages for each `v*` tag (or on demand), and the package metadata and README link there.
 - The README shows the gitnest logo, with a white variant for dark themes.
 - Package metadata lists Python 3.14, console and installation topics, and keywords; the source distribution no longer ships the logo images.
 - The README is a short landing page; the full user documentation moved to `docs/` (installation, CLI, interactive interface, downloads and asset selection, installing and managing apps, configuration, troubleshooting, YAML output, library usage) and builds as a Sphinx site with an API reference generated from the docstrings (`hatch -e docs run build`).
