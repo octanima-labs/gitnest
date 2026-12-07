@@ -40,7 +40,7 @@ gitnest ensurepath   # once: put the launcher directory (~/.local/bin) on PATH
 ```
 
 gitnest needs Python 3.11 or newer and runs on Linux, macOS, and Windows. See
-[Installation](https://github.com/octanima-labs/gitnest/blob/main/docs/installation.md)
+[Installation](https://octanima-labs.github.io/gitnest/installation.html)
 for other options, upgrades, and removal.
 
 ## Quickstart
@@ -110,20 +110,22 @@ servers; choose preferred asset kinds per OS; move `APP_DIR` or the launcher dir
 
 ## Documentation
 
-The full documentation lives in [`docs/`](https://github.com/octanima-labs/gitnest/tree/main/docs):
+Read the documentation at <https://octanima-labs.github.io/gitnest>:
 
-- Guides: [CLI usage](https://github.com/octanima-labs/gitnest/blob/main/docs/cli.md),
-  [interactive interface](https://github.com/octanima-labs/gitnest/blob/main/docs/interactive.md),
-  [downloads and asset selection](https://github.com/octanima-labs/gitnest/blob/main/docs/downloads.md),
-  [installing and managing apps](https://github.com/octanima-labs/gitnest/blob/main/docs/installing.md),
-  [configuration](https://github.com/octanima-labs/gitnest/blob/main/docs/configuration.md),
-  [troubleshooting](https://github.com/octanima-labs/gitnest/blob/main/docs/troubleshooting.md).
-- Reference: [YAML output](https://github.com/octanima-labs/gitnest/blob/main/docs/yaml-output.md),
-  [library usage](https://github.com/octanima-labs/gitnest/blob/main/docs/library.md),
-  and the [API reference](https://github.com/octanima-labs/gitnest/blob/main/docs/api.md),
-  generated from the docstrings with `hatch -e docs run build`.
+- Guides: [CLI usage](https://octanima-labs.github.io/gitnest/cli.html),
+  [interactive interface](https://octanima-labs.github.io/gitnest/interactive.html),
+  [downloads and asset selection](https://octanima-labs.github.io/gitnest/downloads.html),
+  [installing and managing apps](https://octanima-labs.github.io/gitnest/installing.html),
+  [configuration](https://octanima-labs.github.io/gitnest/configuration.html),
+  [troubleshooting](https://octanima-labs.github.io/gitnest/troubleshooting.html).
+- Reference: [YAML output](https://octanima-labs.github.io/gitnest/yaml-output.html),
+  [library usage](https://octanima-labs.github.io/gitnest/library.html), and the
+  [API reference](https://octanima-labs.github.io/gitnest/api.html), generated from the docstrings.
 - [Changelog](https://github.com/octanima-labs/gitnest/blob/main/CHANGELOG.md) and
   [issues](https://github.com/octanima-labs/gitnest/issues).
+
+The site is built from [`docs/`](https://github.com/octanima-labs/gitnest/tree/main/docs)
+for each release; build it locally with `hatch -e docs run build`.
 
 ## License
 
