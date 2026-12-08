@@ -46,6 +46,7 @@ from .utils import (
     DownloadInstallInfo,
     EnsurePathInfo,
     InstallInfo,
+    LinkSpec,
     ListItemInfo,
     SwitchInfo,
     UninstallInfo,
@@ -588,14 +589,16 @@ def _download(args: Namespace) -> None:
     _print_download(download, yaml_output=args.yaml)
 
 
-def _parse_link(value: str) -> tuple[str, str]:
+def _parse_link(value: str) -> LinkSpec:
     name, separator, executable = value.partition(":")
-    if not separator or not name or not executable:
-        raise ValueError(f"Link must use name:PATH: {value}")
+    if not separator and name:
+        return name, None
+    if not name or not executable:
+        raise ValueError(f"Link must be NAME or NAME:PATH with a non-empty name and path: {value}")
     return name, executable
 
 
-def _links(args: Namespace) -> tuple[tuple[str, str], ...] | None:
+def _links(args: Namespace) -> tuple[LinkSpec, ...] | None:
     return tuple(_parse_link(link) for link in args.link) if args.link is not None else None
 
 
@@ -1115,7 +1118,13 @@ def _parser() -> ArgumentParser:
             "launchers or questions; gitnest switch NAME TAG activates it.\n"
             "Launchers go to the launcher directory (see gitnest ensurepath --help). If a launcher\n"
             "name is taken, the install fails before creating any launcher: pick another\n"
-            "name with --link NAME:PATH or use --no-links.\n"
+            "name with --link or use --no-links.\n"
+            "--link NAME:PATH names the executable (PATH inside the installed version). --link NAME\n"
+            "picks it among the executables gitnest would offer: the one named NAME, ignoring case,\n"
+            ".AppImage, and Windows suffixes such as .exe, else the only one. -l rg links rg on\n"
+            "Linux and macOS and rg.exe on Windows. When neither picks exactly one, the install\n"
+            "fails listing the executables; pass NAME:PATH then. Installers, pipx apps, wheels,\n"
+            "app bundles, and system packages create no launchers and ignore --link.\n"
             "Updates of archives, AppImages, and standalone .exe files install the new version\n"
             "beside the old one and move the active version's launchers to it (gitnest switch);\n"
             "the old version stays installed, inactive, for rollback. If the switch fails, the\n"
@@ -1171,7 +1180,14 @@ def _parser() -> ArgumentParser:
     )
     install_parser.add_argument("--suffix", help="pipx --suffix for --pipx installs: the app becomes PACKAGE+SUFFIX, so a second copy can coexist")
     link_group = install_parser.add_mutually_exclusive_group()
-    link_group.add_argument("-l", "--link", action="append", metavar="NAME:PATH", help="name a launcher for an installed executable; repeatable, skips auto-detection")
+    link_group.add_argument(
+        "-l",
+        "--link",
+        action="append",
+        metavar="NAME[:PATH]",
+        help="name a launcher for an installed executable (PATH inside the version; without it, the executable "
+        "named NAME or the only one); repeatable, skips the question",
+    )
     link_group.add_argument("--no-links", action="store_true", help="skip command links and user-menu shortcuts")
     install_parser.add_argument(
         "path",
@@ -1233,20 +1249,24 @@ def _parser() -> ArgumentParser:
         ".exe files can switch. Nothing changes when an executable is missing in TAG or a launcher\n"
         "name is held by a file that is not a launcher of this app.\n\n"
         "-l NAME:PATH gives TAG exactly those launchers (PATH inside TAG); other launchers of the\n"
-        "previous version are removed. With no active version, gitnest asks which executables get\n"
-        "launchers on an interactive terminal; otherwise pass -l.",
+        "previous version are removed. -l NAME picks the executable of TAG named NAME (ignoring\n"
+        "case, .AppImage, and suffixes such as .exe), else TAG's only executable, as install does.\n"
+        "With no active version, gitnest asks which executables get launchers on an interactive\n"
+        "terminal; otherwise pass -l.",
         formatter_class=RawDescriptionHelpFormatter,
         epilog="Examples:\n"
         "  gitnest switch fd v9.0.0                          # roll back to v9.0.0\n"
-        "  gitnest switch github/OWNER/REPO v2.0.0 -l tool:bin/tool\n\n"
+        "  gitnest switch github/OWNER/REPO v2.0.0 -l tool:bin/tool\n"
+        "  gitnest switch joplin v3.7.24 -l joplin            # the AppImage of v3.7.24\n\n"
         "gitnest list --installed marks the active version; it also warns about an interrupted\n"
         "switch and names the gitnest switch command that completes it.",
     )
     switch_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     switch_parser.add_argument("--id", help="install record ID, when several records have TAG; see gitnest list --installed")
     switch_parser.add_argument(
-        "-l", "--link", action="append", metavar="NAME:PATH",
-        help="give TAG exactly these launchers, PATH relative to TAG; repeatable",
+        "-l", "--link", action="append", metavar="NAME[:PATH]",
+        help="give TAG exactly these launchers, PATH relative to TAG (without it, the executable named NAME "
+        "or the only one); repeatable",
     )
     switch_parser.add_argument(
         "name",

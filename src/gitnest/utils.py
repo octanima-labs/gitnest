@@ -428,7 +428,7 @@ class _ArchiveMember:
 @dataclass(frozen=True)
 class _ShortcutSpec:
     name: str
-    executable: str
+    executable: str | None
 
 
 @dataclass(frozen=True)
@@ -737,6 +737,13 @@ def _check_update_kind(kind: str) -> None:
 
 SWITCHABLE_KINDS = frozenset({INSTALL_ARCHIVE, INSTALL_APPIMAGE, INSTALL_WINDOWS_EXECUTABLE})
 """Kinds whose launchers gitnest creates, so several versions can stay installed and switch."""
+
+LinkSpec = tuple[str, str | None]
+"""A launcher requested by name: ``(name, path)`` runs ``path`` inside the installed version
+(a path with a separator is taken literally, a bare file name must match one file), and
+``(name, None)`` runs the executable gitnest would offer for launchers whose file name is ``name``
+(ignoring case, ``.AppImage``, and Windows executable suffixes such as ``.exe``), else the only
+one offered."""
 
 LaunchersChooser = Callable[[Path, Sequence[Path], str], Sequence[tuple[str, Path]]]
 """Picks launcher names for a version without launchers: ``(destination, executables, repo)``
@@ -1518,21 +1525,64 @@ def _resolve_executable(destination: Path, spec: str) -> Path:
     return matches[0]
 
 
-def _link_spec(link: tuple[str, str]) -> _ShortcutSpec:
+def _link_spec(link: LinkSpec) -> _ShortcutSpec:
     name, executable = link
-    if not name or not executable:
-        raise ValueError("Link must use name:PATH with non-empty name and path")
+    if not name or executable == "":
+        raise ValueError("Link must be NAME or NAME:PATH with a non-empty name and path")
     return _ShortcutSpec(name=_path_segment(name, "name"), executable=executable)
+
+
+def _launcher_stem(path: Path) -> str:
+    """``path``'s file name without an ``.AppImage`` or Windows executable suffix, case-folded."""
+    name = path.name.casefold()
+    if name.endswith(".appimage"):
+        return name[: -len(".appimage")]
+    if path.suffix.lower() in WINDOWS_EXECUTABLE_SUFFIXES:
+        return name[: -len(path.suffix)]
+    return name
+
+
+def _display_candidate(destination: Path, candidate: Path) -> str:
+    try:
+        return candidate.relative_to(destination).as_posix()
+    except ValueError:
+        return candidate.as_posix()
+
+
+def _resolve_named_link(destination: Path, name: str, candidates: Sequence[Path]) -> Path:
+    """Pick the executable of a name-only link: the one named ``name``, else the only candidate."""
+    wanted = name.casefold()
+    matches = [candidate for candidate in candidates if _launcher_stem(candidate) == wanted]
+    if len(matches) == 1:
+        return matches[0]
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates:
+        raise ValueError(
+            f"Cannot pick an executable for launcher {name!r}: no executable was detected in {destination}. "
+            "Use --link NAME:PATH to name one."
+        )
+    listed = ", ".join(sorted(_display_candidate(destination, candidate) for candidate in candidates))
+    problem = f"several executables are named {name}" if matches else f"no executable is named {name}"
+    raise ValueError(
+        f"Cannot pick an executable for launcher {name!r}: {problem} among those detected in {destination}: "
+        f"{listed}. Use --link NAME:PATH to name one."
+    )
 
 
 def _resolve_links(
     destination: Path,
-    links: Sequence[tuple[str, str]],
+    links: Sequence[LinkSpec],
+    candidates: Sequence[Path],
 ) -> tuple[tuple[str, Path], ...]:
+    """Resolve ``links`` inside ``destination``; name-only links pick among ``candidates``."""
     resolved: list[tuple[str, Path]] = []
     for link in links:
         spec = _link_spec(link)
-        resolved.append((spec.name, _resolve_executable(destination, spec.executable)))
+        if spec.executable is None:
+            resolved.append((spec.name, _resolve_named_link(destination, spec.name, candidates)))
+        else:
+            resolved.append((spec.name, _resolve_executable(destination, spec.executable)))
     return tuple(resolved)
 
 
@@ -1555,11 +1605,11 @@ def _select_links(
     candidates: Sequence[Path],
     *,
     repo: str,
-    links: Sequence[tuple[str, str]] | None,
+    links: Sequence[LinkSpec] | None,
     no_links: bool,
 ) -> tuple[tuple[str, Path], ...]:
     if links is not None:
-        return _resolve_links(destination, links)
+        return _resolve_links(destination, links, candidates)
     if no_links or not candidates:
         return ()
     chooser = _LINK_CHOOSER.get()
@@ -1824,7 +1874,7 @@ def _create_launchers(
     context: _InstallContext,
     candidates: Sequence[Path],
     *,
-    links: Sequence[tuple[str, str]] | None,
+    links: Sequence[LinkSpec] | None,
     no_links: bool,
 ) -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]]:
     """Create launchers and shortcuts for the selected executables, or none at all.
@@ -2268,7 +2318,7 @@ def _switch_to(
     data: dict[str, Any],
     target: InstallRecord,
     *,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     choose_links: LaunchersChooser | None = None,
 ) -> SwitchInfo:
     """Make ``target`` the only active version of its app; see :func:`switch`.
@@ -2301,7 +2351,10 @@ def _switch_to(
         )
 
     if links is not None:
-        moves = tuple(_LauncherMove(name, path) for name, path in _resolve_links(target.destination, links))
+        moves = tuple(
+            _LauncherMove(name, path)
+            for name, path in _resolve_links(target.destination, links, _switch_candidates(target))
+        )
     elif others:
         moves = _map_launchers([target, *others] if _is_active(target) else others, target)
     elif choose_links is not None:
@@ -2312,7 +2365,7 @@ def _switch_to(
     else:
         raise ValueError(
             f"No version of {target.repo_key} is active, so there are no launcher names to keep. "
-            f"Pass -l NAME:PATH (PATH inside {target.destination}) to name the launchers."
+            f"Pass -l NAME or -l NAME:PATH (PATH inside {target.destination}) to name the launchers."
         )
     if not moves:
         raise ValueError(f"No launchers were chosen; {label} stays inactive.")
@@ -2391,7 +2444,7 @@ def switch(
     tag: str,
     *,
     install_id: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     choose_links: LaunchersChooser | None = None,
 ) -> SwitchInfo:
     """Make the installed version ``tag`` of app ``name`` the only active version.
@@ -2402,14 +2455,20 @@ def switch(
     target's own file for AppImages and standalone Windows executables. The previous versions stay
     installed, inactive. Only archives, AppImages, and standalone Windows executables can switch.
 
-    ``links`` (``(name, path)`` pairs, path inside the target) gives the target exactly those
-    launchers; owned launchers of previous versions with other names are removed. When no version is
-    active and ``links`` is not given, ``choose_links`` picks the launchers (for example
-    :func:`ask_launchers`); without it the call raises suggesting ``-l NAME:PATH``.
+    ``links`` gives the target exactly those launchers; owned launchers of previous versions with
+    other names are removed. When no version is active and ``links`` is not given, ``choose_links``
+    picks the launchers (for example :func:`ask_launchers`); without it the call raises suggesting
+    ``-l NAME`` or ``-l NAME:PATH``.
 
-    Every check runs before anything changes: a missing executable, a launcher name held by a file
-    that is not a launcher of this app, or a kind that cannot switch raises and leaves launchers and
-    records as they were. Switching to the only active version changes nothing.
+    Every check runs before anything changes: a missing executable, a name-only link that picks no
+    single executable, a launcher name held by a file that is not a launcher of this app, or a kind
+    that cannot switch raises and leaves launchers and records as they were. Switching to the only
+    active version changes nothing.
+
+    :param links: :data:`LinkSpec` pairs. ``(name, path)`` runs ``path`` inside the target;
+        ``(name, None)`` runs the target's executable named ``name`` (ignoring case,
+        ``.AppImage``, and Windows suffixes such as ``.exe``), else its only executable, as in
+        :func:`install`.
     """
     data = load_metadata(_metadata_file())
     matches = _matching_uninstall_records(data, name, tag=tag, install_id=install_id)
@@ -2574,7 +2633,7 @@ def update(
     tag: str | None = None,
     new_tag: str | None = None,
     install_id: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
     pipx: bool = False,
     pipx_suffix: str | None = None,
@@ -2609,6 +2668,10 @@ def update(
 
     ``choose_links`` answers the launcher question when the new version gets launchers of its own
     (no version is active), as in :func:`install`; moved launchers are never asked about.
+
+    :param links: launchers of the new version, as in :func:`install`; name-only links
+        ``(name, None)`` resolve among the new version's executables. Without it, the active
+        version's launchers move to the same executables in the new version.
     """
     path = _install_path(source)
     _check_origin(origin)
@@ -2729,7 +2792,7 @@ def _replace_version(
     *,
     context: _InstallContext,
     keep_source: bool,
-    links: Sequence[tuple[str, str]] | None,
+    links: Sequence[LinkSpec] | None,
     no_links: bool,
     pipx: bool,
     pipx_suffix: str | None,
@@ -2781,7 +2844,7 @@ def install(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
     expected_paths: Sequence[str | Path] | None = None,
     venv: str | Path | None = None,
@@ -2832,6 +2895,17 @@ def install(
     with the destination, the detected executables, and the repository name, and stdin is
     never read; the names it returns are checked like ``links`` names (a taken name raises
     ``FileExistsError``), and returning none installs without launchers.
+
+    :param links: launchers to create instead of asking, as :data:`LinkSpec` pairs.
+        ``(name, path)`` runs ``path`` inside the installed version. ``(name, None)`` runs the
+        executable that would be offered for launchers (the AppImage or standalone executable
+        itself, or an executable detected in the extracted archive) whose file name is ``name``,
+        ignoring case, ``.AppImage``, and Windows suffixes such as ``.exe``; when not exactly one
+        matches, the only offered executable. When neither picks exactly one, ``ValueError``
+        lists the offered executables before any launcher is created, and archive installs keep
+        the source and remove their extracted files. ``[("rg", None)]`` links ``rg`` on Linux
+        and macOS and ``rg.exe`` on Windows. Kinds that create no launchers (installers, pipx
+        apps, wheels, app bundles, system packages) ignore ``links``.
     """
     path = _install_path(source)
     _check_origin(origin)
@@ -2955,7 +3029,7 @@ def _install_local(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
     expected_paths: Sequence[str | Path] | None = None,
     venv: str | Path | None = None,
@@ -3009,7 +3083,7 @@ def _install_local_with(
     owner: str | None,
     repo: str | None,
     tag: str | None,
-    links: Sequence[tuple[str, str]] | None,
+    links: Sequence[LinkSpec] | None,
     no_links: bool,
     expected_paths: Sequence[str | Path] | None,
     venv: str | Path | None,
@@ -3313,7 +3387,7 @@ def install_from_url(
     ext: str | None = None,
     filters: Sequence[str] = (),
     keep_source: bool = False,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
     venv: str | Path | None = None,
     pipx: bool = False,
@@ -3354,6 +3428,9 @@ def install_from_url(
         latest release. The record stores the channel (``stable`` or ``prerelease``);
         updates keep the recorded channel and ``prerelease=True`` switches it to
         ``prerelease``. Only a new install without ``prerelease`` returns it to stable.
+    :param links: launchers for the installed version, as in :func:`install`; a name-only
+        link ``(name, None)`` resolves among the downloaded version's executables, so
+        ``[("rg", None)]`` works for every platform's asset.
     :param choose_links: asked for the launchers instead of the terminal (see :func:`install`).
     :param expect_asset: the asset name (or source archive file name) a previous
         :func:`resolve_install_url` showed. It settles a tie as ``choose`` would, and when the
@@ -3494,7 +3571,7 @@ def _create_archive_launchers(
     extracted: Sequence[Path],
     *,
     destination_existed: bool,
-    links: Sequence[tuple[str, str]] | None,
+    links: Sequence[LinkSpec] | None,
     no_links: bool,
 ) -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]]:
     try:
@@ -3513,7 +3590,7 @@ def install_tar(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
 ) -> InstallInfo:
     """Extract a ``.tar``, ``.tgz``, or ``.tar.gz`` archive into its tag directory and add launchers.
@@ -3523,6 +3600,9 @@ def install_tar(
     stripped; absolute paths, ``..`` members, links, devices, and existing targets are refused.
     Execute bits are kept. The archive is deleted afterwards unless ``keep_source``; on failure
     the extracted files and launchers are removed. Context arguments follow :func:`install`.
+
+    :param links: launchers to create, as in :func:`install`; name-only links resolve among the
+        executables detected in the extracted files.
     """
     path = _install_path(source)
     context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
@@ -3592,13 +3672,15 @@ def install_zip(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
 ) -> InstallInfo:
     """Extract a ``.zip`` archive into its tag directory and add launchers.
 
     Same rules as :func:`install_tar`. Execute bits are kept for members written on Unix.
     Low-level helper of :func:`install`; it writes no install record.
+
+    :param links: launchers to create, as in :func:`install_tar`.
     """
     path = _install_path(source)
     context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
@@ -3816,7 +3898,7 @@ def install_windows(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
     expected_paths: Sequence[str | Path] | None = None,
 ) -> InstallInfo:
@@ -3829,6 +3911,8 @@ def install_windows(
     every ``expected_paths`` entry existing. Low-level helper of :func:`install`; it writes no
     install record.
 
+    :param links: launchers for a standalone executable, as in :func:`install`; a name-only
+        link always runs that executable. Installers ignore ``links``.
     :raises RuntimeError: for an ``.msi`` outside Windows.
     """
     source_path = Path(path).expanduser()
@@ -3935,12 +4019,15 @@ def install_appimage(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
 ) -> InstallInfo:
     """Keep an AppImage in its tag directory (moving it there if needed), make it executable, add launchers.
 
     Low-level helper of :func:`install`; it writes no install record.
+
+    :param links: launchers to create, as in :func:`install`; a name-only link always runs the
+        AppImage, so ``[("joplin", None)]`` links a versioned ``Joplin-3.7.24.AppImage``.
     """
     source_path = Path(path).expanduser()
     context = _install_context(source_path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)

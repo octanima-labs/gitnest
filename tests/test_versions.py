@@ -464,3 +464,70 @@ def test_nothing_is_promoted_while_another_version_stays_active(app_dir, tmp_pat
     assert result.notes == ()
     assert not _link(tmp_path).is_symlink()
     assert _runs(tmp_path, app_dir, "v2", "tool-new")
+
+
+# --- name-only links ----------------------------------------------------------------
+
+
+_APPIMAGE = {"untrusted": True, "provider": "github", "owner": "acme", "repo": "tool"}
+
+
+def _appimage(tmp_path: Path, version: str) -> Path:
+    path = tmp_path.joinpath(f"Joplin-{version}.AppImage")
+    path.write_bytes(version.encode())
+    return path
+
+
+def test_update_moves_a_name_only_launcher_to_the_new_appimage(app_dir, tmp_path) -> None:
+    install(_appimage(tmp_path, "3.6.0"), tag="v3.6.0", links=(("joplin", None),), **_APPIMAGE)
+
+    result = update(_appimage(tmp_path, "3.7.24"), new_tag="v3.7.24", **_APPIMAGE)
+
+    new_file = _destination(app_dir, "v3.7.24").joinpath("Joplin-3.7.24.AppImage")
+    assert result.switch is not None
+    assert _link(tmp_path, "joplin").resolve() == new_file
+    assert _record(app_dir, "v3.7.24")["link_paths"] == [str(_link(tmp_path, "joplin"))]
+    assert _record(app_dir, "v3.6.0")["link_paths"] == []
+
+
+def test_update_resolves_a_name_only_link_in_the_new_version(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")
+    new_layout = {"tool/libexec/tool": b"#!/bin/sh\n", "tool/lib/plugin.so": b"\x7fELF"}
+
+    update(_archive(app_dir, "v2", new_layout), links=(("tool", None),))
+
+    assert _link(tmp_path).resolve() == _destination(app_dir, "v2").joinpath("libexec", "tool")
+
+
+def test_switch_with_a_name_only_link_activates_an_appimage(app_dir, tmp_path) -> None:
+    install(_appimage(tmp_path, "3.6.0"), tag="v3.6.0", no_links=True, **_APPIMAGE)
+    install(_appimage(tmp_path, "3.7.24"), tag="v3.7.24", no_links=True, **_APPIMAGE)
+
+    info = switch("tool", "v3.7.24", links=(("joplin", None),))
+
+    new_file = _destination(app_dir, "v3.7.24").joinpath("Joplin-3.7.24.AppImage")
+    assert info.link_paths == (_link(tmp_path, "joplin"),)
+    assert _link(tmp_path, "joplin").resolve() == new_file
+    assert f'Exec="{new_file}"' in _desktop(tmp_path, "joplin").read_text()
+    assert _active_tags() == ["v3.7.24"]
+
+
+def test_ambiguous_name_only_switch_changes_nothing(app_dir, tmp_path) -> None:
+    files = {"tool/bin/a": b"#!/bin/sh\n", "tool/bin/b": b"#!/bin/sh\n"}
+    install(_archive(app_dir, "v1", files), no_links=True)
+    install(_archive(app_dir, "v2", files), no_links=True)
+    before = (app_dir / "installs.yaml").read_text()
+
+    with pytest.raises(ValueError, match=r"launcher 'tool'.*bin/a, bin/b\. Use --link NAME:PATH"):
+        switch("tool", "v2", links=(("tool", None),))
+
+    assert (app_dir / "installs.yaml").read_text() == before
+    assert not _link(tmp_path).exists()
+    assert not _desktop(tmp_path).exists()
+
+
+def test_switch_without_launchers_suggests_both_link_forms(app_dir) -> None:
+    install(_archive(app_dir, "v1"), no_links=True)
+
+    with pytest.raises(ValueError, match=r"Pass -l NAME or -l NAME:PATH"):
+        switch("tool", "v1")

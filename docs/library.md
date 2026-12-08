@@ -24,10 +24,20 @@ update(download)  # installs beside the old version and makes it active
 switch('repo', 'v1.0.0')  # roll back: the launchers run v1.0.0 again
 uninstall('repo', yes=True)  # every installed version
 install_from_url('github/owner/repo')  # download + install in one step (URLs work too)
+install_from_url('github/BurntSushi/ripgrep', links=[('rg', None)])  # launcher rg runs rg or rg.exe
+install(download, links=[('tool', 'bin/tool'), ('helper', None)])  # LinkSpec: (name, path or None)
 Remote.parse_target('github/owner/repo/v1.0.0/.tar.gz')  # release target -> provider, repo, tag, selector
 list_apps()
 ensure_path()
 ```
+
+The `links` argument of `install`, `install_from_url`, `update`, and `switch` takes
+`gitnest.LinkSpec` pairs, `tuple[str, str | None]`: `(name, path)` runs `path` inside the
+installed version, like `--link NAME:PATH`, and `(name, None)` picks the executable named
+`name` (ignoring case, `.AppImage`, and suffixes such as `.exe`), else the only one, like
+`--link NAME` (see [Launchers named without a path](installing.md#launchers-named-without-a-path)).
+When neither picks exactly one, the call raises `ValueError` listing the executables
+before any launcher is created.
 
 Library calls print nothing and show no progress. gitnest reports its steps through
 the standard `logging` module under the `gitnest` logger (a `NullHandler` keeps it

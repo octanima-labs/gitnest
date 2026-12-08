@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- `--link NAME` without a path, on `gitnest install` (including `-D` and `--update`) and `gitnest switch`: the launcher runs the executable named `NAME` (ignoring case, `.AppImage`, and Windows suffixes such as `.exe`), else the only executable detected, so `-l rg` links `rg` on Linux and macOS and `rg.exe` on Windows. When neither picks exactly one, the install fails before creating launchers and lists the executables. Library callers pass `links=[("rg", None)]`; the new `gitnest.LinkSpec` alias types the pairs.
+
 ## [0.5.1] - 2026-12-07
 
 ### Changed

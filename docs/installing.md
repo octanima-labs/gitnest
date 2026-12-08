@@ -117,9 +117,27 @@ Every install record has an optional `origin` saying where the file came from. P
 
 ## Launchers and PATH
 
-Link creation creates command launchers (symlinks, or `NAME.cmd` wrappers on Windows) in the launcher directory and user-menu shortcuts for the current platform. The launcher directory is `BIN_DIR` from the configuration when set, else `$XDG_BIN_HOME`, else `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), the same directory pipx and uv use. Use repeatable `--link NAME:PATH` to create exact links and skip auto-detection. If no link option is provided and stdin is a TTY, gitnest lists the detected executables, asks which ones get launchers, and then asks each launcher name, proposing the repository name (or `REPO-STEM` when several are selected); Enter accepts the proposal, and an invalid, repeated, or taken name is asked again. Each launcher gets a user-menu shortcut of the same name, and the install output lists both. Non-interactive installs create no links; use `--no-links` to skip link creation entirely. Updates move the active version's launchers to the new version without asking.
+Link creation creates command launchers (symlinks, or `NAME.cmd` wrappers on Windows) in the launcher directory and user-menu shortcuts for the current platform. The launcher directory is `BIN_DIR` from the configuration when set, else `$XDG_BIN_HOME`, else `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), the same directory pipx and uv use. Use repeatable `--link NAME:PATH` to create exact links and skip auto-detection (`PATH` is relative to the installed version; a bare file name must match exactly one file in it). If no link option is provided and stdin is a TTY, gitnest lists the detected executables, asks which ones get launchers, and then asks each launcher name, proposing the repository name (or `REPO-STEM` when several are selected); Enter accepts the proposal, and an invalid, repeated, or taken name is asked again. Each launcher gets a user-menu shortcut of the same name, and the install output lists both. Non-interactive installs create no links; use `--no-links` to skip link creation entirely. Updates move the active version's launchers to the new version without asking.
 
 Because the launcher directory is shared, gitnest never overwrites a file there. All launcher and shortcut names are checked before any is created; if one is taken (including by a broken link), the install fails naming the file, creates no launchers, keeps the source, and removes the files it extracted, so you can retry with another `--link NAME:PATH` or `--no-links`.
+
+### Launchers named without a path
+
+`--link NAME` names a launcher without naming its executable, so one command works for every platform and release. gitnest resolves each such link on its own, among the executables it would offer in the launcher question (the AppImage or standalone `.exe` itself, or the executables detected in an extracted archive):
+
+1. the executable whose file name is `NAME`, ignoring case, `.AppImage`, and the Windows suffixes `.exe`, `.bat`, `.cmd`, and `.ps1`, when exactly one matches;
+2. otherwise the only executable, when exactly one is detected.
+
+```sh
+gitnest install -D github/BurntSushi/ripgrep -l rg      # rg on Linux and macOS, rg.exe on Windows
+gitnest install -D github/laurent22/joplin -l joplin     # Joplin-3.7.24.AppImage, the only executable
+gitnest install -D github/astral-sh/uv -l uv -l uvx      # each name picks its own executable
+gitnest install -D github/OWNER/REPO -l tool -l helper:libexec/helper
+```
+
+Name matching comes first because archives often hold executable helpers (shared libraries, scripts) beside the program. When neither rule picks exactly one executable, the install fails before creating any launcher, names the link, lists the detected executables relative to the installed version (or says none were detected), and suggests `--link NAME:PATH`; the source is kept, extracted files are removed, and nothing is recorded. The launcher follows the same name and conflict rules as `NAME:PATH`, and the install record stores the resolved executable, so updates and `gitnest switch` treat it like any other launcher. `gitnest switch NAME TAG -l NAME` resolves the name among TAG's executables the same way.
+
+Installs that create no launchers (Windows installers, pipx apps, `--venv` wheels, `.app` bundles, and system packages) ignore `--link` in both forms.
 
 Use `gitnest ensurepath` or `gitnest.ensure_path()` to ensure the launcher directory is available on `PATH` (many Linux distributions already include `~/.local/bin`; macOS and Windows do not). On Linux and macOS, gitnest detects the current shell and appends to the matching user shell file. On Windows, gitnest updates the current user's PATH registry entry and falls back to the PowerShell profile if registry updates are unavailable.
 

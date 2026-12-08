@@ -600,3 +600,24 @@ def _record_id(app_dir: Path) -> str:
     metadata = yaml.safe_load(app_dir.joinpath("installs.yaml").read_text())
     [record] = metadata["repos"]["github/o/r"]["installs"]
     return str(record["id"])
+
+
+def test_name_only_link_reports_the_resolved_executable(monkeypatch, capsys, tmp_path) -> None:
+    app_dir = tmp_path.joinpath("apps")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+
+    def install_yaml(repo: str, link: str) -> dict[str, Any]:
+        appimage = app_dir.joinpath("github", "o", repo, "v1.0.0", f"{repo.title()}-1.0.0.AppImage")
+        appimage.parent.mkdir(parents=True)
+        appimage.write_bytes(b"appimage")
+        cli.main(["install", "--yaml", "-l", link, str(appimage)])
+        return yaml.safe_load(capsys.readouterr().out)
+
+    name_only = install_yaml("joplin", "joplin")
+    with_path = install_yaml("other", "other:Other-1.0.0.AppImage")
+
+    executable = app_dir.joinpath("github", "o", "joplin", "v1.0.0", "Joplin-1.0.0.AppImage").resolve()
+    assert name_only["executable_paths"] == [str(executable)]
+    assert name_only["link_paths"] == [str(tmp_path.joinpath("bin", "joplin"))]
+    assert key_paths(name_only) == key_paths(with_path)

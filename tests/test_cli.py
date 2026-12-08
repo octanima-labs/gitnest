@@ -1044,11 +1044,48 @@ def test_install_command_passes_pipx_options(monkeypatch, tmp_path) -> None:
     }
 
 
-def test_install_command_rejects_invalid_link(capsys) -> None:
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("joplin", ("joplin", None)),
+        ("a:b", ("a", "b")),
+        ("rg:C:\\tools\\rg.exe", ("rg", "C:\\tools\\rg.exe")),
+    ],
+)
+def test_parse_link_accepts_a_name_with_or_without_a_path(value: str, expected: tuple[str, str | None]) -> None:
+    assert cli._parse_link(value) == expected
+
+
+@pytest.mark.parametrize("value", ["a:", ":b", ":"])
+def test_install_command_rejects_invalid_link(capsys, value: str) -> None:
     with pytest.raises(SystemExit) as exc:
-        cli.main(["install", "--link", "Toolbox", "tool.zip"])
+        cli.main(["install", "--link", value, "tool.zip"])
     assert exc.value.code == 1
-    assert "name:PATH" in capsys.readouterr().err
+    assert "NAME or NAME:PATH" in capsys.readouterr().err
+
+
+def test_install_command_passes_name_only_links(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_install(path: str, **kwargs: object) -> InstallInfo:
+        called["links"] = kwargs["links"]
+        return InstallInfo(
+            source_path=Path(path), destination=tmp_path / "apps", extracted_paths=(), kind="archive", keep_source=False
+        )
+
+    monkeypatch.setattr(cli, "install", fake_install)
+
+    cli.main(["install", "-l", "tool", "--link", "helper:libexec/helper", "tool.zip"])
+
+    assert called["links"] == (("tool", None), ("helper", "libexec/helper"))
+
+
+def test_link_help_shows_the_optional_path(capsys) -> None:
+    for command in ("install", "switch"):
+        with pytest.raises(SystemExit):
+            cli.main([command, "--help"])
+        out = " ".join(capsys.readouterr().out.split())
+        assert "--link NAME[:PATH]" in out
 
 
 def test_install_command_rejects_link_with_no_links(capsys) -> None:
@@ -2547,6 +2584,15 @@ def test_switch_command_asks_for_launchers_only_on_a_terminal(monkeypatch, tmp_p
 
     assert called["choose_links"] is cli.ask_launchers
     assert called["links"] is None
+
+
+def test_switch_command_passes_name_only_links(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+    monkeypatch.setattr(cli, "switch", lambda name, tag, **kwargs: called.update(kwargs) or _switch_info(tmp_path))
+
+    cli.main(["switch", "joplin", "v3.7.24", "-l", "joplin"])
+
+    assert called["links"] == (("joplin", None),)
 
 
 def test_switch_command_prints_yaml(monkeypatch, capsys, tmp_path) -> None:
