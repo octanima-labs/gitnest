@@ -27,6 +27,9 @@ BIN_DIR = HOME / ".local" / "bin"
 CONF_FILE = HOME / ".config" / "gitnest" / "conf.yaml"
 METADATA_FILE = APP_DIR / "installs.yaml"
 GITNEST = shutil.which("gitnest") or "gitnest"
+# Read once at import: the root conftest removes token variables from every test's
+# environment, so gitnest normally authenticates through conf.yaml.
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 
 # Pinned releases keep results repeatable; only explicit "latest" tests follow upstream.
 FRIDA = "github/frida/frida"
@@ -83,8 +86,8 @@ def run(*args: str | Path, expect: int | None = 0, env: dict[str, str] | None = 
     return result
 
 
-def gitnest(*args: str | Path, expect: int | None = 0) -> Result:
-    return run(GITNEST, *args, expect=expect)
+def gitnest(*args: str | Path, expect: int | None = 0, env: dict[str, str] | None = None) -> Result:
+    return run(GITNEST, *args, expect=expect, env=env)
 
 
 def gitnest_yaml(*args: str | Path) -> Any:
@@ -108,10 +111,10 @@ def tag_dir(repo_key: str, tag: str) -> Path:
     return APP_DIR.joinpath(*repo_key.split("/"), tag)
 
 
-def write_conf(extra: dict[str, Any] | None = None) -> None:
-    token = os.environ["GITHUB_TOKEN"]
+def write_conf(extra: dict[str, Any] | None = None, *, token: bool = True) -> None:
     CONF_FILE.parent.mkdir(parents=True, exist_ok=True)
-    CONF_FILE.write_text(yaml.safe_dump({"github": {"token": token}, **(extra or {})}))
+    base = {"github": {"token": GITHUB_TOKEN}} if token else {}
+    CONF_FILE.write_text(yaml.safe_dump({**base, **(extra or {})}))
 
 
 @contextmanager
@@ -154,6 +157,6 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 
 @pytest.fixture(scope="session", autouse=True)
 def github_token() -> None:
-    if not os.environ.get("GITHUB_TOKEN"):
+    if not GITHUB_TOKEN:
         pytest.exit("GITHUB_TOKEN is not set; run through tests/integration/run.sh", returncode=2)
     write_conf()

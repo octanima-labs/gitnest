@@ -46,6 +46,10 @@ CONF = Confease.for_app(
 Keys: ``APP_DIR``, ``BIN_DIR``, ``KEEP_VERSIONS``, ``github.token``, ``gitlab.token``,
 ``gitea.token``, ``assets.<os>.preferred_extensions``/``preferred_variants``, and custom
 provider entries ``NAME.url``/``provider``/``api_url``/``token``.
+
+Tokens are read through :func:`gitnest.remotes.token_for`, where the environment
+variables ``GH_TOKEN``, then ``GITHUB_TOKEN`` (github.com only), and ``GITLAB_TOKEN``
+(gitlab.com only) take precedence over ``github.token`` and ``gitlab.token``.
 """
 
 

@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - `--link NAME` without a path, on `gitnest install` (including `-D` and `--update`) and `gitnest switch`: the launcher runs the executable named `NAME` (ignoring case, `.AppImage`, and Windows suffixes such as `.exe`), else the only executable detected, so `-l rg` links `rg` on Linux and macOS and `rg.exe` on Windows. When neither picks exactly one, the install fails before creating launchers and lists the executables. Library callers pass `links=[("rg", None)]`; the new `gitnest.LinkSpec` alias types the pairs.
+- Tokens from the environment, as with `gh` and `glab`: `GH_TOKEN`, then `GITHUB_TOKEN`, for github.com and `GITLAB_TOKEN` for gitlab.com. A non-empty variable takes precedence over `github.token`/`gitlab.token` in the configuration file, so hosts that export one for other tools now send it to github.com (unset it for a run with `env -u`). The variables reach only github.com/api.github.com and gitlab.com, never custom providers, gitea.com, or download hosts. A rejected token is reported with its source, rate-limit hints name the variable, and `-v` logs which source supplied each instance's token (never its value). `gitnest.remotes.token_for()` returns an instance's token and source.
 
 ## [0.5.1] - 2026-12-07
 

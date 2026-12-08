@@ -294,6 +294,8 @@ def test_config_help_describes_custom_providers(capsys) -> None:
     out = " ".join(capsys.readouterr().out.split())
     for text in ("api_url", "NAME.token", "GitHub Enterprise", "url/api/v3", "web and API hosts"):
         assert text in out
+    for text in ("GH_TOKEN", "GITHUB_TOKEN (github.com only)", "GITLAB_TOKEN (gitlab.com only)", "take precedence"):
+        assert text in out
 
 
 def test_track_enterprise_commit_ids(monkeypatch, capsys) -> None:
@@ -2274,6 +2276,25 @@ def test_verbose_shows_requested_urls(monkeypatch, capsys) -> None:
         cli.main(["release", "latest", "github/apple/swift-protobuf", "-v"])
 
     assert "GET https://api.github.com/repos/apple/swift-protobuf/releases/latest" in capsys.readouterr().err
+
+
+def test_verbose_names_the_token_source_without_the_value(monkeypatch, capsys) -> None:
+    sent: list[object] = []
+
+    def fake_get(self, url, **kwargs):
+        sent.append(kwargs["auth"].token)
+        raise requests.ConnectionError("offline")
+
+    monkeypatch.setattr(requests.Session, "get", fake_get)
+    monkeypatch.setenv("GH_TOKEN", "ghp-very-secret")
+
+    with pytest.raises(SystemExit):
+        cli.main(["-v", "release", "latest", "github/astral-sh/uv"])
+
+    out, err = capsys.readouterr()
+    assert sent == ["ghp-very-secret"]
+    assert "Using github token from GH_TOKEN" in err
+    assert "ghp-very-secret" not in out + err
 
 
 @pytest.mark.parametrize("argv", [["-q", "-v", "list"], ["-q", "list", "-v"], ["list", "--quiet", "--verbose"]])

@@ -79,6 +79,8 @@ BUILTIN_API_URLS = {
 }
 DEFAULT_API_PATHS = {GITHUB: "/api/v3", GITLAB: "/api/v4", GITEA: "/api/v1"}
 """API location of a custom provider without ``api_url``, relative to its ``url``."""
+TOKEN_ENV_VARS: dict[str, tuple[str, ...]] = {GITHUB: ("GH_TOKEN", "GITHUB_TOKEN"), GITLAB: ("GITLAB_TOKEN",)}
+"""Environment variables that supply a built-in instance's token, before its configuration key (as ``gh``/``glab``)."""
 TARGET_FORM = "PROVIDER/OWNER/REPO[/TAG][/SELECTOR]"
 NESTED_TARGET_FORM = "PROVIDER/GROUP/.../REPO/-[/TAG][/SELECTOR]"
 NESTED_SEPARATOR = "-"
@@ -154,6 +156,10 @@ class ProviderInfo:
     ``base_url`` is the instance's web URL and ``api_url`` its API root; both are
     ``None`` for :data:`DIRECT`, which no URL resolves to. ``token_key`` is the
     configuration key holding the instance's token (``github.token``, ``NAME.token``).
+    ``token_env`` lists the environment variables that supply the token, in order of
+    precedence, ahead of ``token_key``: ``GH_TOKEN`` and ``GITHUB_TOKEN`` for the built-in
+    ``github``, ``GITLAB_TOKEN`` for the built-in ``gitlab``, and none for any other
+    instance (custom GitHub and GitLab instances included).
     """
 
     name: str
@@ -161,6 +167,7 @@ class ProviderInfo:
     base_url: str | None
     api_url: str | None = None
     token_key: str | None = None
+    token_env: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -365,7 +372,41 @@ def _builtin_info(name: str) -> ProviderInfo:
         base_url=BUILTIN_PROVIDER_URLS[name],
         api_url=BUILTIN_API_URLS[name],
         token_key=f"{name}.token",
+        token_env=TOKEN_ENV_VARS.get(name, ()),
     )
+
+
+def token_for(info: ProviderInfo) -> tuple[str, str] | None:
+    """Return the token of instance ``info`` and its source, or ``None`` when it has none.
+
+    The environment variables of ``info.token_env`` are checked in order, then the
+    configuration key ``info.token_key``. Surrounding whitespace is ignored and a value
+    that is empty after trimming counts as unset. The source is the variable name or the
+    configuration key, for messages; never print the token itself.
+    """
+    for name in info.token_env:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value, name
+    if info.token_key:
+        value = str(CONF.get(info.token_key) or "").strip()
+        if value:
+            return value, info.token_key
+    return None
+
+
+def _token_hint(info: ProviderInfo) -> str:
+    """Return where to set the token of ``info``: the configuration key, plus its first variable."""
+    hint = f"{info.token_key} with gitnest config"
+    return f"{hint}, or {info.token_env[0]}," if info.token_env else hint
+
+
+def _rejected_token(info: ProviderInfo, message: str) -> str:
+    """Return the explanation of a 401 from ``info``, naming the source of the rejected token."""
+    found = token_for(info)
+    if found is not None and found[1] in info.token_env:
+        return f"{info.name} rejected the token from {found[1]} ({message}). Check or unset {found[1]}."
+    return f"{info.name} rejected the configured token ({message}). Check {info.token_key} with gitnest config."
 
 
 def _custom_info(name: str, url: str, provider: str) -> ProviderInfo:
@@ -916,6 +957,10 @@ class Remote:
         raise NotImplementedError
 
 
+_LOGGED_TOKEN_SOURCES: set[tuple[str, str]] = set()
+"""``(instance, source)`` pairs already logged at debug level in this process."""
+
+
 class InstanceToken(AuthBase):
     """Bearer token sent only to the hosts of one provider instance.
 
@@ -965,8 +1010,14 @@ class ReleaseRemote(Remote):
         return frozenset((urlsplit(url).hostname or "").lower() for url in urls if url)
 
     def _auth(self) -> InstanceToken | None:
-        token = CONF.get(self.info.token_key) if self.info.token_key else None
-        return InstanceToken(str(token), self._hosts()) if token else None
+        found = token_for(self.info)
+        if found is None:
+            return None
+        token, source = found
+        if (self.info.name, source) not in _LOGGED_TOKEN_SOURCES:
+            _LOGGED_TOKEN_SOURCES.add((self.info.name, source))
+            log.debug("Using %s token from %s", self.info.name, source)
+        return InstanceToken(token, self._hosts())
 
     def _request(
         self, url: str, *, headers: Mapping[str, str] | None = None, stream: bool = False, timeout: float = 10
@@ -1349,12 +1400,9 @@ class Github(ReleaseRemote):
     def explain_http_error(cls, response: requests.Response, info: ProviderInfo, message: str) -> str | None:
         status = response.status_code
         if status in {403, 429} and response.headers.get("X-RateLimit-Remaining") == "0":
-            return (
-                f"{info.name} API rate limit exceeded ({message}). "
-                f"Set {info.token_key} with gitnest config to raise the limit."
-            )
+            return f"{info.name} API rate limit exceeded ({message}). Set {_token_hint(info)} to raise the limit."
         if status == 401:
-            return f"{info.name} rejected the configured token ({message}). Check {info.token_key} with gitnest config."
+            return _rejected_token(info, message)
         if status == 404:
             return (
                 f"Not found on {info.name}: {response.url or message}. Check the owner, repository, tag, or commit; "
@@ -1563,17 +1611,15 @@ class Gitlab(ReleaseRemote):
         status = response.status_code
         exhausted = response.headers.get("RateLimit-Remaining") == "0"
         if status == 429 or (status == 403 and exhausted):
-            return (
-                f"{info.name} API rate limit exceeded ({message}). "
-                f"Set {info.token_key} with gitnest config to raise the limit."
-            )
+            return f"{info.name} API rate limit exceeded ({message}). Set {_token_hint(info)} to raise the limit."
         if status == 401:
-            return f"{info.name} rejected the configured token ({message}). Check {info.token_key} with gitnest config."
+            return _rejected_token(info, message)
         if status == 404:
+            private = " or ".join((str(info.token_key), *info.token_env[:1]))
             return (
                 f"Not found on {info.name}: {response.url or message}. Check the group, project, tag, or commit; "
                 f"tags match exactly (v1.2.0 is not 1.2.0), and gitnest tag list {info.name}/GROUP/PROJECT shows the "
-                f"existing ones. Private projects need {info.token_key}."
+                f"existing ones. Private projects need {private}."
             )
         return None
 
@@ -1739,8 +1785,10 @@ def explain_http_error(error: requests.HTTPError) -> str | None:
     """Return the likely cause of ``error`` as explained by the provider instance that answered.
 
     The instance is the one serving the first URL of the request (before redirects),
-    matched against web and API roots. Returns ``None`` for hosts of no instance,
-    unimplemented provider types, and errors without an explanation.
+    matched against web and API roots. A rejected token is attributed to its source (see
+    :func:`token_for`), and rate-limit hints name the configuration key plus, for the
+    built-in ``github`` and ``gitlab``, their first token variable. Returns ``None`` for
+    hosts of no instance, unimplemented provider types, and errors without an explanation.
     """
     response = error.response
     if response is None:

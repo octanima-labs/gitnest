@@ -1337,7 +1337,9 @@ def _parser() -> ArgumentParser:
         "url, provider (github, gitlab, or gitea), and optional api_url and token; provider: github is a GitHub "
         "Enterprise instance with its API at url/api/v3, provider: gitlab a self-managed GitLab with its API at "
         "url/api/v4. Each instance has its own token (github.token for "
-        "github.com, gitlab.token for gitlab.com, NAME.token for NAME), sent only to that instance's web and API hosts.",
+        "github.com, gitlab.token for gitlab.com, NAME.token for NAME), sent only to that instance's web and API hosts. "
+        "The environment variables GH_TOKEN, then GITHUB_TOKEN (github.com only), and GITLAB_TOKEN (gitlab.com only) "
+        "take precedence over the configuration file; no variable applies to other instances.",
         epilog="F2/F3 validates and saves; Ctrl-Q cancels without changes. An interactive terminal is required. "
         "Example: gitnest config. --yaml reports the config path, not configuration values.",
     )

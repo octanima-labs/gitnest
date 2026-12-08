@@ -109,6 +109,32 @@ custom provider `NAME`. gitnest sends a token only to its own instance's web and
 hosts (for github.com, `github.com` and `api.github.com`; for gitlab.com, `gitlab.com`), never to other hosts or to
 the download hosts that release files redirect to.
 
+### Tokens from the environment
+
+The built-in github.com and gitlab.com instances also read their token from the
+environment, under the names the `gh` and `glab` CLIs use:
+
+| Instance   | Variables, in order of precedence | Then        |
+| ---------- | --------------------------------- | ----------- |
+| github.com | `GH_TOKEN`, `GITHUB_TOKEN`        | `github.token` |
+| gitlab.com | `GITLAB_TOKEN`                    | `gitlab.token` |
+
+A variable takes precedence over the configuration file, so CI jobs, containers, and
+one-off runs need no `conf.yaml` and can override a stored token without editing it.
+Surrounding whitespace is ignored, and an empty variable counts as unset. The variables
+follow the same scope as the configured tokens: `GH_TOKEN` and `GITHUB_TOKEN` go only to
+`github.com` and `api.github.com`, `GITLAB_TOKEN` only to `gitlab.com`. No variable
+supplies the token of gitea.com or of a custom provider (GitHub Enterprise and
+self-managed GitLab included, so `GH_ENTERPRISE_TOKEN` is not read); use `NAME.token`.
+
+`gitnest -v ...` logs which source supplied each instance's token (`Using github token
+from GH_TOKEN`), never its value. A rejected token is reported with its source, so a
+stale exported token is easy to spot.
+
+**Exported tokens are used.** A token exported for other tools, such as the
+`GITHUB_TOKEN` of a CI job, is sent to github.com for gitnest's read requests. To keep
+it from gitnest for one run, unset it: `env -u GH_TOKEN -u GITHUB_TOKEN gitnest ...`.
+
 Release assets and source archives download through the provider API, so with a
 token that grants access, private repositories download like public ones. Downloaded
 file names and install records still use the browser URLs (`.../releases/download/...`,
