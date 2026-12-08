@@ -660,6 +660,7 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         new_tag: str | None,
         install_id: str | None,
         origin: str | None = None,
+        icon: str | None = None,
     ) -> InstallInfo:
         called["path"] = path
         called["keep_source"] = keep_source
@@ -735,6 +736,7 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
         new_tag: str | None,
         install_id: str | None,
         origin: str | None = None,
+        icon: str | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -817,6 +819,7 @@ def test_install_command_passes_link_specs(monkeypatch, tmp_path) -> None:
         new_tag: str | None,
         install_id: str | None,
         origin: str | None = None,
+        icon: str | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -889,6 +892,7 @@ def test_install_command_passes_no_links(monkeypatch, tmp_path) -> None:
         new_tag: str | None,
         install_id: str | None,
         origin: str | None = None,
+        icon: str | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -952,6 +956,7 @@ def test_install_command_passes_venv(monkeypatch, tmp_path) -> None:
         new_tag: str | None,
         install_id: str | None,
         origin: str | None = None,
+        icon: str | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -1011,6 +1016,7 @@ def test_install_command_passes_pipx_options(monkeypatch, tmp_path) -> None:
         new_tag: str | None,
         install_id: str | None,
         origin: str | None = None,
+        icon: str | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -1090,6 +1096,24 @@ def test_link_help_shows_the_optional_path(capsys) -> None:
         assert "--link NAME[:PATH]" in out
 
 
+def test_icon_help_describes_detection_and_scope(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["install", "--help"])
+    install_help = " ".join(capsys.readouterr().out.split())
+    with pytest.raises(SystemExit):
+        cli.main(["switch", "--help"])
+    switch_help = " ".join(capsys.readouterr().out.split())
+
+    assert "--icon PATH" in install_help
+    assert "--appimage-extract" in install_help
+    assert "share/icons/hicolor" in install_help
+    assert "updates keep an --icon image" in install_help
+    assert "Windows and macOS shortcuts carry no icon" in install_help
+    assert "--icon PATH" in switch_help
+    assert "with the active TAG it only rewrites its shortcuts" in switch_help
+    assert "ignored with a note on Windows and macOS" in switch_help
+
+
 def test_install_command_rejects_link_with_no_links(capsys) -> None:
     with pytest.raises(SystemExit) as exc:
         cli.main(["install", "--link", "Toolbox:bin/tool", "--no-links", "tool.zip"])
@@ -1157,6 +1181,7 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
         new_tag: str | None,
         install_id: str | None,
         origin: str | None = None,
+        icon: str | None = None,
     ) -> UpdateInfo:
         called.update(
             {
@@ -2588,7 +2613,7 @@ def test_switch_command_passes_options_and_reports_the_active_version(monkeypatc
 
     assert called == {
         "name": "swift-protobuf", "tag": "v2.0.0", "install_id": "new", "links": (("tool", "bin/tool"),),
-        "choose_links": None,
+        "choose_links": None, "icon": None,
     }
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -2624,7 +2649,7 @@ def test_switch_command_prints_yaml(monkeypatch, capsys, tmp_path) -> None:
     assert yaml.safe_load(capsys.readouterr().out) == {
         "provider": "github", "owner": "apple", "repo": "swift-protobuf", "tag": "v2.0.0", "install_id": "new",
         "previous_tag": "v1.0.0", "previous_install_id": "old", "link_paths": [str(tmp_path / "bin" / "tool")],
-        "shortcut_paths": [str(tmp_path / "tool.desktop")], "notes": [],
+        "shortcut_paths": [str(tmp_path / "tool.desktop")], "notes": [], "icon_path": None, "icon_source": None,
     }
 
 

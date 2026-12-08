@@ -240,6 +240,12 @@ def _log_notes(notes: Sequence[str]) -> None:
         log.info("%s", note)
 
 
+def _log_icon(icon_path: Path | None, icon_source: str | None) -> None:
+    """Report the icon of the Linux shortcuts and where it came from; nothing without an icon."""
+    if icon_path is not None:
+        log.info("Icon %s (from %s)", icon_path, icon_source)
+
+
 def _log_install_details(info: InstallInfo) -> None:
     """Report the launchers and shortcuts an install created, then its notes."""
     if len(info.link_paths) == len(info.executable_paths):
@@ -250,6 +256,7 @@ def _log_install_details(info: InstallInfo) -> None:
             log.info("Launcher %s", link)
     for shortcut in info.shortcut_paths:
         log.info("Shortcut %s", shortcut)
+    _log_icon(info.icon_path, info.icon_source)
     if info.source_removed:
         log.debug("Removed source %s", info.source_path)
     if info.exit_code is not None:
@@ -299,6 +306,7 @@ def _log_switch_details(info: SwitchInfo) -> None:
         log.info("Launcher %s", link)
     for shortcut in info.shortcut_paths:
         log.info("Shortcut %s", shortcut)
+    _log_icon(info.icon_path, info.icon_source)
     _log_notes(info.notes)
 
 
@@ -318,6 +326,7 @@ def _print_switch(info: SwitchInfo, *, yaml_output: bool) -> None:
         log.info("Launcher %s", link)
     for shortcut in info.shortcut_paths:
         log.info("Shortcut %s", shortcut)
+    _log_icon(info.icon_path, info.icon_source)
     _log_notes(info.notes)
 
 
@@ -658,6 +667,7 @@ def _install_download(args: Namespace) -> None:
         choose=_asset_chooser(),
         tag=args.tag,
         prerelease=args.pre,
+        icon=args.icon,
     )
     _print_download_install(info, yaml_output=args.yaml)
 
@@ -674,6 +684,7 @@ def _install_confirm(args: Namespace) -> None:
             ("--venv", args.venv),
             ("--link", args.link),
             ("--no-links", args.no_links),
+            ("--icon", args.icon),
             ("--id", args.id),
             ("--tag", args.tag),
             *((option, True) for option in _selection_options(args, include_dry_run=True)),
@@ -708,6 +719,8 @@ def _install_confirm(args: Namespace) -> None:
 
 
 def _install(args: Namespace) -> None:
+    if args.icon is not None and args.no_links:
+        args.command_parser.error("argument --icon: not allowed with argument --no-links")
     if args.confirm:
         _install_confirm(args)
         return
@@ -761,6 +774,7 @@ def _install(args: Namespace) -> None:
         new_tag=from_tag if args.update else None,
         install_id=args.id,
         origin=args.origin,
+        icon=args.icon,
     )
     if isinstance(info, UpdateInfo):
         _print_update(info, yaml_output=args.yaml)
@@ -811,6 +825,7 @@ def _switch(args: Namespace) -> None:
         install_id=args.id,
         links=_links(args),
         choose_links=ask_launchers if sys.stdin.isatty() else None,
+        icon=args.icon,
     )
     _print_switch(info, yaml_output=args.yaml)
 
@@ -1125,6 +1140,13 @@ def _parser() -> ArgumentParser:
             "Linux and macOS and rg.exe on Windows. When neither picks exactly one, the install\n"
             "fails listing the executables; pass NAME:PATH then. Installers, pipx apps, wheels,\n"
             "app bundles, and system packages create no launchers and ignore --link.\n"
+            "On Linux each shortcut shows the app's icon: an AppImage's own (gitnest runs the\n"
+            "AppImage's runtime with --appimage-extract to read it; the app does not start), or\n"
+            "one an archive ships for the linked executable (its desktop entry, or a single\n"
+            "share/icons/hicolor icon). Otherwise the shortcut has no icon. --icon PATH sets it\n"
+            "(relative to the installed version, or an absolute path that is copied into it);\n"
+            "updates keep an --icon image and detect other icons again. Windows and macOS\n"
+            "shortcuts carry no icon.\n"
             "Updates of archives, AppImages, and standalone .exe files install the new version\n"
             "beside the old one and move the active version's launchers to it (gitnest switch);\n"
             "the old version stays installed, inactive, for rollback. If the switch fails, the\n"
@@ -1190,6 +1212,13 @@ def _parser() -> ArgumentParser:
     )
     link_group.add_argument("--no-links", action="store_true", help="skip command links and user-menu shortcuts")
     install_parser.add_argument(
+        "--icon",
+        metavar="PATH",
+        help="icon of the Linux user-menu shortcuts instead of the detected one: a .png, .svg, or .xpm file "
+        "relative to the installed version, or an absolute path (copied into it); not with --no-links; "
+        "ignored with a note on Windows and macOS",
+    )
+    install_parser.add_argument(
         "path",
         metavar="PATH",
         help="local asset under APP_DIR/PROVIDER/OWNER/REPO/TAG/FILENAME, or with -D a release target or URL",
@@ -1252,12 +1281,16 @@ def _parser() -> ArgumentParser:
         "previous version are removed. -l NAME picks the executable of TAG named NAME (ignoring\n"
         "case, .AppImage, and suffixes such as .exe), else TAG's only executable, as install does.\n"
         "With no active version, gitnest asks which executables get launchers on an interactive\n"
-        "terminal; otherwise pass -l.",
+        "terminal; otherwise pass -l.\n\n"
+        "On Linux the shortcuts show the icon stored with TAG (none for versions installed before\n"
+        "gitnest recorded icons). --icon PATH sets TAG's icon; with the active TAG it only rewrites\n"
+        "its shortcuts.",
         formatter_class=RawDescriptionHelpFormatter,
         epilog="Examples:\n"
         "  gitnest switch fd v9.0.0                          # roll back to v9.0.0\n"
         "  gitnest switch github/OWNER/REPO v2.0.0 -l tool:bin/tool\n"
-        "  gitnest switch joplin v3.7.24 -l joplin            # the AppImage of v3.7.24\n\n"
+        "  gitnest switch joplin v3.7.24 -l joplin            # the AppImage of v3.7.24\n"
+        "  gitnest switch tool v2.0.0 --icon share/pixmaps/tool.svg\n\n"
         "gitnest list --installed marks the active version; it also warns about an interrupted\n"
         "switch and names the gitnest switch command that completes it.",
     )
@@ -1267,6 +1300,12 @@ def _parser() -> ArgumentParser:
         "-l", "--link", action="append", metavar="NAME[:PATH]",
         help="give TAG exactly these launchers, PATH relative to TAG (without it, the executable named NAME "
         "or the only one); repeatable",
+    )
+    switch_parser.add_argument(
+        "--icon",
+        metavar="PATH",
+        help="set TAG's Linux shortcut icon: a .png, .svg, or .xpm file relative to TAG, or an absolute path "
+        "(copied into TAG); works on the active version too; ignored with a note on Windows and macOS",
     )
     switch_parser.add_argument(
         "name",

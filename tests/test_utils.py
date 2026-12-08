@@ -2971,6 +2971,57 @@ def test_desktop_exec_value_escapes_special_characters() -> None:
     )
 
 
+def test_desktop_entry_with_icon_and_window_metadata(monkeypatch) -> None:
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    metadata = utils.ShortcutMetadata(
+        icon_path=Path("/apps/100% tool/v1/.gitnest-icon.png"),
+        icon_source="appimage",
+        startup_wm_class="Tool Win",
+        categories="Office;Graphics",
+    )
+
+    text, executable = utils._shortcut_text("tool", Path("/apps/100% tool/v1/Tool.AppImage"), metadata)
+
+    assert not executable
+    assert text == (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=tool\n"
+        'Exec="/apps/100%% tool/v1/Tool.AppImage"\n'
+        "Icon=/apps/100% tool/v1/.gitnest-icon.png\n"
+        "Terminal=false\n"
+        "StartupWMClass=Tool Win\n"
+        "Categories=Office;Graphics;\n"
+    )
+
+
+def test_desktop_entry_without_metadata_keeps_the_default_category(monkeypatch) -> None:
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+
+    text, _executable = utils._shortcut_text("tool", Path("/apps/tool/bin/tool"))
+
+    assert text == (
+        "[Desktop Entry]\nType=Application\nName=tool\nExec=\"/apps/tool/bin/tool\"\nTerminal=false\nCategories=Utility;\n"
+    )
+
+
+def test_desktop_entry_icon_escapes_backslashes_only(monkeypatch) -> None:
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    metadata = utils.ShortcutMetadata(icon_path=Path("/a b/back\\slash/50%.svg"), icon_source="option")
+
+    text, _executable = utils._shortcut_text("tool", Path("/a b/tool"), metadata)
+
+    assert "Icon=/a b/back\\\\slash/50%.svg\n" in text
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_command_shortcuts_ignore_icon_metadata(monkeypatch, platform) -> None:
+    monkeypatch.setattr(utils.sys, "platform", platform)
+    metadata = utils.ShortcutMetadata(icon_path=Path("/x/icon.png"), icon_source="option", startup_wm_class="X")
+
+    assert utils._shortcut_text("tool", Path("/x/tool"), metadata) == utils._shortcut_text("tool", Path("/x/tool"))
+
+
 def test_uninstall_keeps_launchers_replaced_by_another_tool(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     link = tmp_path / "bin" / "tool"

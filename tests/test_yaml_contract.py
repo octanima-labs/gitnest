@@ -151,6 +151,8 @@ SECTIONS: dict[str, list[Entry]] = {
         "package_version",
         "package_manager",
         "venv",
+        "icon_path",
+        "icon_source",
     ],
     "Update result": [
         "provider",
@@ -176,6 +178,8 @@ SECTIONS: dict[str, list[Entry]] = {
         "link_paths",
         "shortcut_paths",
         "notes",
+        "icon_path",
+        "icon_source",
     ],
     "Uninstall result": [
         "name",
@@ -540,6 +544,27 @@ def test_reference_states_the_schema_number() -> None:
 
 
 # --- outcomes ----------------------------------------------------------------------
+
+
+def test_icon_fields_are_null_without_an_icon(monkeypatch, capsys, tmp_path) -> None:
+    install = _run(monkeypatch, capsys, ["install", "--yaml", "tool.tar.gz"], {(cli, "install"): _returning(_install(tmp_path))})
+    switched = _run(monkeypatch, capsys, ["switch", "--yaml", "o/r", "v1.0.0"], {(cli, "switch"): _returning(_switch(tmp_path))})
+    version = _run(monkeypatch, capsys, ["--yaml", "--version"], {})
+
+    assert (install["icon_path"], install["icon_source"]) == (None, None)
+    assert (switched["icon_path"], switched["icon_source"]) == (None, None)
+    assert version["yaml_schema"] == 2
+
+
+def test_icon_fields_name_the_icon_and_its_source(monkeypatch, capsys, tmp_path) -> None:
+    info = _install(tmp_path)
+    icon = info.destination.joinpath(".gitnest-icon.png")
+    with_icon = InstallInfo(**{**info.__dict__, "icon_path": icon, "icon_source": "appimage"})
+
+    payload = _run(monkeypatch, capsys, ["install", "--yaml", "tool.tar.gz"], {(cli, "install"): _returning(with_icon)})
+
+    assert (payload["icon_path"], payload["icon_source"]) == (str(icon), "appimage")
+    assert payload["icon_path"].startswith(payload["destination"])
 
 
 def test_failed_uninstall_leaves_stdout_empty(monkeypatch, capsys, tmp_path) -> None:

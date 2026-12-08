@@ -39,6 +39,19 @@ installed version, like `--link NAME:PATH`, and `(name, None)` picks the executa
 When neither picks exactly one, the call raises `ValueError` listing the executables
 before any launcher is created.
 
+The `icon` argument of the same four functions is `--icon`: the image the Linux
+user-menu shortcuts show instead of the detected one, a path relative to the installed
+version or an absolute (or `~`) path that is copied into it. A wrong type or a missing
+file raises `ValueError` before any launcher is created, and so does `icon` with
+`no_links=True`; on Windows and macOS it is ignored with a note. The results report the
+icon in `InstallInfo.icon_path`/`icon_source` and `SwitchInfo.icon_path`/`icon_source`
+(see [Shortcut icons](installing.md#shortcut-icons)):
+
+```python
+install(download, links=[('tool', 'bin/tool')], icon='share/pixmaps/tool.svg')
+switch('repo', 'v1.0.0', icon='~/Pictures/tool.png')  # also for the active version
+```
+
 Library calls print nothing and show no progress. gitnest reports its steps through
 the standard `logging` module under the `gitnest` logger (a `NullHandler` keeps it
 silent by default); configure logging to see them.
