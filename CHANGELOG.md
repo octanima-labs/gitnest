@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-08
+
 ### Added
 
 - Linux user-menu shortcuts show the app's icon. For AppImages, gitnest reads the AppImage's root desktop entry and icon (running its runtime with `--appimage-extract` in a temporary directory; the app does not start) and stores the icon with the installed version; the shortcut also gets the app's `StartupWMClass`, so the running window groups under it, and its `Categories`. Archives use an icon they ship for the linked executable (a matching desktop entry, else a single `share/icons/hicolor` icon). `--icon PATH` on `gitnest install` and `gitnest switch` (library `icon=`) sets the icon explicitly; updates keep an `--icon` image and otherwise use the new release's icon, and `gitnest switch` shows each version's own icon. When the icon cannot be read, a note says why and the install still succeeds. Install and switch results gain `icon_path` and `icon_source` (YAML schema unchanged). Windows and macOS shortcuts carry no icon; there `--icon` is ignored with a note.
