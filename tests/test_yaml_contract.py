@@ -240,7 +240,7 @@ SECTIONS: dict[str, list[Entry]] = {
     ],
     "Clean result": ["dry_run", "paths", "paths[].path", "paths[].size", "freed"],
     "PATH setup": ["target_path", "changed", "already_configured", "method", "modified_path", "registry_key", "notes"],
-    "Config path": ["path"],
+    "Config path": ["path", "system_paths"],
 }
 
 
@@ -482,7 +482,11 @@ CASES: list[tuple[str, list[str], Callable[[Path], dict[tuple[object, str], obje
     (
         "Config path",
         ["config", "--yaml"],
-        lambda tmp: {(cli, "CONF"): SimpleNamespace(edit_file=_returning(None), _path=tmp.joinpath("conf.yaml"))},
+        lambda tmp: {
+            (cli, "CONF"): SimpleNamespace(
+                edit_file=_returning(None), path=tmp.joinpath("conf.yaml"), system_paths=()
+            )
+        },
     ),
 ]
 

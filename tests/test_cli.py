@@ -1555,7 +1555,8 @@ def test_config_command_opens_editor_and_prints_path(monkeypatch, capsys, tmp_pa
     config_path = tmp_path / "conf.yaml"
 
     class FakeConf:
-        _path = config_path
+        path = config_path
+        system_paths = (tmp_path / "missing" / "conf.yaml",)
 
         def edit_file(self) -> FakeConf:
             called["opened"] = True
@@ -1574,7 +1575,8 @@ def test_config_command_prints_yaml_metadata(monkeypatch, capsys, tmp_path) -> N
     config_path = tmp_path / "conf.yaml"
 
     class FakeConf:
-        _path = config_path
+        path = config_path
+        system_paths = ()
 
         def edit_file(self) -> FakeConf:
             called["opened"] = True
@@ -1587,7 +1589,32 @@ def test_config_command_prints_yaml_metadata(monkeypatch, capsys, tmp_path) -> N
     assert called == {"opened": True}
     assert yaml.safe_load(capsys.readouterr().out) == {
         "path": str(config_path),
+        "system_paths": [],
     }
+
+
+def test_config_command_reports_existing_system_files(monkeypatch, capsys, tmp_path) -> None:
+    site = tmp_path / "etc-xdg" / "gitnest" / "conf.yaml"
+    site.parent.mkdir(parents=True)
+    site.write_text("APP_DIR: /opt/apps\n")
+
+    class FakeConf:
+        path = tmp_path / "conf.yaml"
+        system_paths = (site, tmp_path / "other" / "gitnest" / "conf.yaml")
+
+        def edit_file(self) -> FakeConf:
+            return self
+
+    monkeypatch.setattr(cli, "CONF", FakeConf())
+
+    cli.main(["config"])
+    assert capsys.readouterr().err == (
+        f"{INFO} Configuration editor closed: {tmp_path / 'conf.yaml'}\n"
+        f"{INFO} System configuration (applies below the user file): {site}\n"
+    )
+
+    cli.main(["config", "--yaml"])
+    assert yaml.safe_load(capsys.readouterr().out)["system_paths"] == [str(site)]
 
 
 def _download_install_info(tmp_path: Path, *, reused: bool = False, update: bool = False) -> DownloadInstallInfo:

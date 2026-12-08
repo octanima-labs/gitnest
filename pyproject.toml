@@ -36,7 +36,7 @@ dependencies = [
   "PyYAML",
   "requests",
   "rich",
-  "confease==7.0.0",
+  "confease>=8,<9",
   "textual>=8,<9",
 ]
 

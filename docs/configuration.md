@@ -9,7 +9,7 @@ Configuration is managed by Confease in the platform's standard locations:
   (default `/etc/xdg/gitnest/conf.yaml`), useful for machine-wide settings.
 
 Precedence is user file > system files > built-in defaults.
-`gitnest config --yaml` prints the resolved user path. `token` may be null;
+`gitnest config --yaml` prints the resolved user path and the system files that exist. `token` may be null;
 unauthenticated requests are still attempted when possible. Set a token to raise
 rate limits and to reach private repositories.
 
@@ -19,8 +19,9 @@ Press **F2/F3** to validate and save or **Ctrl-Q** to cancel without changing th
 When the file is missing, the editor opens with the built-in defaults as comments;
 uncomment a setting (and its parent section) to override it. The file is created
 only on acceptance. Defaults are not copied into an existing file.
-The command reports the configuration path on return; `--yaml` returns only
-`path`, not configuration values or an assertion that changes were saved.
+The command reports the configuration path on return, plus any existing system files
+(their values still apply below yours); `--yaml` returns only `path` and `system_paths`,
+not configuration values or an assertion that changes were saved.
 
 ```yaml
 APP_DIR: ~/.gitnest

@@ -367,3 +367,4 @@ A downloaded tag directory, or an installed record.
 | Key | Type | Description |
 |---|---|---|
 | `path` | path or null | The user configuration file |
+| `system_paths` | list of paths | Existing read-only system configuration files, most important first; their values apply below the user file |

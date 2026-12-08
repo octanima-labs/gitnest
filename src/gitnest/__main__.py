@@ -71,9 +71,10 @@ log = ui.cli_logger()
 
 @dataclass(frozen=True)
 class ConfigEditInfo:
-    """Result of ``gitnest config``: the user configuration file that was opened."""
+    """Result of ``gitnest config``: the user file that was opened and the system files below it."""
 
     path: Path | None
+    system_paths: tuple[Path, ...] = ()
 
 
 def _model(value: Any) -> Any:
@@ -471,6 +472,8 @@ def _print_config_edit(info: ConfigEditInfo, *, yaml_output: bool) -> None:
         log.info("Configuration editor closed")
     else:
         log.info("Configuration editor closed: %s", info.path)
+    for path in info.system_paths:
+        log.info("System configuration (applies below the user file): %s", path)
 
 
 def _write_commit_csv(path: Path, commits: Sequence[CommitInfo]) -> None:
@@ -843,12 +846,8 @@ def _ensure_path(args: Namespace) -> None:
 
 def _config(args: Namespace) -> None:
     CONF.edit_file()
-    config_path = getattr(CONF, "_path", None)
-    path = Path(config_path).expanduser() if config_path is not None else None
-    _print_config_edit(
-        ConfigEditInfo(path=path),
-        yaml_output=args.yaml,
-    )
+    system_paths = tuple(path for path in CONF.system_paths if path.is_file())
+    _print_config_edit(ConfigEditInfo(path=CONF.path, system_paths=system_paths), yaml_output=args.yaml)
 
 
 def _add_lookup_target(parser: ArgumentParser, *, tagged: bool) -> None:
