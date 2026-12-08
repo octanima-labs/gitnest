@@ -7,7 +7,11 @@ by default) is not on your `PATH`. Run `gitnest ensurepath`, then open a new she
 
 **"API rate limit exceeded".** github.com allows 60 API requests per hour without a
 token, and each download costs one. Set `github.token` (or `NAME.token` for a custom
-provider) with `gitnest config`; see [Tokens](configuration.md#tokens).
+provider) with `gitnest config`, or export `GH_TOKEN`; see [Tokens](configuration.md#tokens).
+
+**"github rejected the token from GITHUB_TOKEN".** A token exported in the environment
+takes precedence over `github.token`, and this one is invalid or expired. Fix or unset
+the variable (`env -u GITHUB_TOKEN gitnest ...`).
 
 **"Not found on github: ..." for a repository you can open in the browser.** Private
 repositories need a token with access. Tags match exactly: `v1.2.0` is not `1.2.0`;
@@ -58,8 +62,10 @@ Alternatively, pass a commit ID with `gitnest track --repo github/OWNER/REPO SHA
 
 When a provider rejects a request, the error names the provider instance and the
 likely cause: a missing owner, repository, or tag (tags match exactly; private
-repositories also need a token), a rejected token, or an exhausted rate limit,
-with the token key to set (`github.token`, or `NAME.token` for a custom provider).
+repositories also need a token), a rejected token (named by its source: the
+environment variable or the configuration key), or an exhausted rate limit, with the
+token key to set (`github.token`, or `NAME.token` for a custom provider) and, for
+github.com and gitlab.com, the variable (`GH_TOKEN`, `GITLAB_TOKEN`).
 
 Command failures print `[!] ...` to stderr without a Python traceback (shown
 with `--verbose`), followed by hints such as the kept download and the retry

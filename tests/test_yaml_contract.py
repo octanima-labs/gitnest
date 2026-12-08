@@ -151,6 +151,8 @@ SECTIONS: dict[str, list[Entry]] = {
         "package_version",
         "package_manager",
         "venv",
+        "icon_path",
+        "icon_source",
     ],
     "Update result": [
         "provider",
@@ -176,6 +178,8 @@ SECTIONS: dict[str, list[Entry]] = {
         "link_paths",
         "shortcut_paths",
         "notes",
+        "icon_path",
+        "icon_source",
     ],
     "Uninstall result": [
         "name",
@@ -236,7 +240,7 @@ SECTIONS: dict[str, list[Entry]] = {
     ],
     "Clean result": ["dry_run", "paths", "paths[].path", "paths[].size", "freed"],
     "PATH setup": ["target_path", "changed", "already_configured", "method", "modified_path", "registry_key", "notes"],
-    "Config path": ["path"],
+    "Config path": ["path", "system_paths"],
 }
 
 
@@ -478,7 +482,11 @@ CASES: list[tuple[str, list[str], Callable[[Path], dict[tuple[object, str], obje
     (
         "Config path",
         ["config", "--yaml"],
-        lambda tmp: {(cli, "CONF"): SimpleNamespace(edit_file=_returning(None), _path=tmp.joinpath("conf.yaml"))},
+        lambda tmp: {
+            (cli, "CONF"): SimpleNamespace(
+                edit_file=_returning(None), path=tmp.joinpath("conf.yaml"), system_paths=()
+            )
+        },
     ),
 ]
 
@@ -542,6 +550,27 @@ def test_reference_states_the_schema_number() -> None:
 # --- outcomes ----------------------------------------------------------------------
 
 
+def test_icon_fields_are_null_without_an_icon(monkeypatch, capsys, tmp_path) -> None:
+    install = _run(monkeypatch, capsys, ["install", "--yaml", "tool.tar.gz"], {(cli, "install"): _returning(_install(tmp_path))})
+    switched = _run(monkeypatch, capsys, ["switch", "--yaml", "o/r", "v1.0.0"], {(cli, "switch"): _returning(_switch(tmp_path))})
+    version = _run(monkeypatch, capsys, ["--yaml", "--version"], {})
+
+    assert (install["icon_path"], install["icon_source"]) == (None, None)
+    assert (switched["icon_path"], switched["icon_source"]) == (None, None)
+    assert version["yaml_schema"] == 2
+
+
+def test_icon_fields_name_the_icon_and_its_source(monkeypatch, capsys, tmp_path) -> None:
+    info = _install(tmp_path)
+    icon = info.destination.joinpath(".gitnest-icon.png")
+    with_icon = InstallInfo(**{**info.__dict__, "icon_path": icon, "icon_source": "appimage"})
+
+    payload = _run(monkeypatch, capsys, ["install", "--yaml", "tool.tar.gz"], {(cli, "install"): _returning(with_icon)})
+
+    assert (payload["icon_path"], payload["icon_source"]) == (str(icon), "appimage")
+    assert payload["icon_path"].startswith(payload["destination"])
+
+
 def test_failed_uninstall_leaves_stdout_empty(monkeypatch, capsys, tmp_path) -> None:
     monkeypatch.setattr(utils, "CONF", _Conf(tmp_path.joinpath("apps")))
 
@@ -600,3 +629,24 @@ def _record_id(app_dir: Path) -> str:
     metadata = yaml.safe_load(app_dir.joinpath("installs.yaml").read_text())
     [record] = metadata["repos"]["github/o/r"]["installs"]
     return str(record["id"])
+
+
+def test_name_only_link_reports_the_resolved_executable(monkeypatch, capsys, tmp_path) -> None:
+    app_dir = tmp_path.joinpath("apps")
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+
+    def install_yaml(repo: str, link: str) -> dict[str, Any]:
+        appimage = app_dir.joinpath("github", "o", repo, "v1.0.0", f"{repo.title()}-1.0.0.AppImage")
+        appimage.parent.mkdir(parents=True)
+        appimage.write_bytes(b"appimage")
+        cli.main(["install", "--yaml", "-l", link, str(appimage)])
+        return yaml.safe_load(capsys.readouterr().out)
+
+    name_only = install_yaml("joplin", "joplin")
+    with_path = install_yaml("other", "other:Other-1.0.0.AppImage")
+
+    executable = app_dir.joinpath("github", "o", "joplin", "v1.0.0", "Joplin-1.0.0.AppImage").resolve()
+    assert name_only["executable_paths"] == [str(executable)]
+    assert name_only["link_paths"] == [str(tmp_path.joinpath("bin", "joplin"))]
+    assert key_paths(name_only) == key_paths(with_path)

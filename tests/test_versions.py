@@ -464,3 +464,191 @@ def test_nothing_is_promoted_while_another_version_stays_active(app_dir, tmp_pat
     assert result.notes == ()
     assert not _link(tmp_path).is_symlink()
     assert _runs(tmp_path, app_dir, "v2", "tool-new")
+
+
+# --- name-only links ----------------------------------------------------------------
+
+
+_APPIMAGE = {"untrusted": True, "provider": "github", "owner": "acme", "repo": "tool"}
+
+
+def _appimage(tmp_path: Path, version: str) -> Path:
+    path = tmp_path.joinpath(f"Joplin-{version}.AppImage")
+    path.write_bytes(version.encode())
+    return path
+
+
+def test_update_moves_a_name_only_launcher_to_the_new_appimage(app_dir, tmp_path) -> None:
+    install(_appimage(tmp_path, "3.6.0"), tag="v3.6.0", links=(("joplin", None),), **_APPIMAGE)
+
+    result = update(_appimage(tmp_path, "3.7.24"), new_tag="v3.7.24", **_APPIMAGE)
+
+    new_file = _destination(app_dir, "v3.7.24").joinpath("Joplin-3.7.24.AppImage")
+    assert result.switch is not None
+    assert _link(tmp_path, "joplin").resolve() == new_file
+    assert _record(app_dir, "v3.7.24")["link_paths"] == [str(_link(tmp_path, "joplin"))]
+    assert _record(app_dir, "v3.6.0")["link_paths"] == []
+
+
+def test_update_resolves_a_name_only_link_in_the_new_version(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")
+    new_layout = {"tool/libexec/tool": b"#!/bin/sh\n", "tool/lib/plugin.so": b"\x7fELF"}
+
+    update(_archive(app_dir, "v2", new_layout), links=(("tool", None),))
+
+    assert _link(tmp_path).resolve() == _destination(app_dir, "v2").joinpath("libexec", "tool")
+
+
+def test_switch_with_a_name_only_link_activates_an_appimage(app_dir, tmp_path) -> None:
+    install(_appimage(tmp_path, "3.6.0"), tag="v3.6.0", no_links=True, **_APPIMAGE)
+    install(_appimage(tmp_path, "3.7.24"), tag="v3.7.24", no_links=True, **_APPIMAGE)
+
+    info = switch("tool", "v3.7.24", links=(("joplin", None),))
+
+    new_file = _destination(app_dir, "v3.7.24").joinpath("Joplin-3.7.24.AppImage")
+    assert info.link_paths == (_link(tmp_path, "joplin"),)
+    assert _link(tmp_path, "joplin").resolve() == new_file
+    assert f'Exec="{new_file}"' in _desktop(tmp_path, "joplin").read_text()
+    assert _active_tags() == ["v3.7.24"]
+
+
+def test_ambiguous_name_only_switch_changes_nothing(app_dir, tmp_path) -> None:
+    files = {"tool/bin/a": b"#!/bin/sh\n", "tool/bin/b": b"#!/bin/sh\n"}
+    install(_archive(app_dir, "v1", files), no_links=True)
+    install(_archive(app_dir, "v2", files), no_links=True)
+    before = (app_dir / "installs.yaml").read_text()
+
+    with pytest.raises(ValueError, match=r"launcher 'tool'.*bin/a, bin/b\. Use --link NAME:PATH"):
+        switch("tool", "v2", links=(("tool", None),))
+
+    assert (app_dir / "installs.yaml").read_text() == before
+    assert not _link(tmp_path).exists()
+    assert not _desktop(tmp_path).exists()
+
+
+def test_switch_without_launchers_suggests_both_link_forms(app_dir) -> None:
+    install(_archive(app_dir, "v1"), no_links=True)
+
+    with pytest.raises(ValueError, match=r"Pass -l NAME or -l NAME:PATH"):
+        switch("tool", "v1")
+
+
+# --- shortcut icons ----------------------------------------------------------------
+
+PNG = utils.PNG_SIGNATURE + b"png"
+
+
+def _icon_archive(app_dir: Path, tag: str) -> Path:
+    """An archive shipping one hicolor icon whose content names the tag."""
+    return _archive(
+        app_dir,
+        tag,
+        {
+            "tool/bin/tool": f"#!/bin/sh\necho {tag}\n".encode(),
+            "tool/share/icons/hicolor/48x48/apps/tool.png": PNG + tag.encode(),
+            "tool/share/tool.svg": b"<svg/>",
+        },
+    )
+
+
+def _hicolor(app_dir: Path, tag: str) -> Path:
+    return _destination(app_dir, tag).joinpath("share", "icons", "hicolor", "48x48", "apps", "tool.png")
+
+
+def _shortcut_icon(tmp_path: Path) -> str | None:
+    lines = [line for line in _desktop(tmp_path).read_text().splitlines() if line.startswith("Icon=")]
+    return lines[0].removeprefix("Icon=") if lines else None
+
+
+def test_update_moves_the_shortcut_to_the_new_versions_icon(app_dir, tmp_path) -> None:
+    install(_icon_archive(app_dir, "v1"), links=(("tool", "bin/tool"),))
+    assert _shortcut_icon(tmp_path) == str(_hicolor(app_dir, "v1"))
+
+    result = update(_icon_archive(app_dir, "v2"))
+
+    assert result.switch is not None
+    assert (result.switch.icon_path, result.switch.icon_source) == (_hicolor(app_dir, "v2"), "archive")
+    assert _shortcut_icon(tmp_path) == str(_hicolor(app_dir, "v2"))
+    assert _record(app_dir, "v2")["icon_path"] == str(_hicolor(app_dir, "v2"))
+    assert _runs(tmp_path, app_dir, "v2")
+
+
+def test_update_keeps_an_icon_set_with_the_option(app_dir, tmp_path) -> None:
+    image = tmp_path / "custom.png"
+    image.write_bytes(PNG + b"custom")
+    install(_icon_archive(app_dir, "v1"), links=(("tool", "bin/tool"),), icon=image)
+
+    result = update(_icon_archive(app_dir, "v2"))
+
+    copy = _destination(app_dir, "v2").joinpath(".gitnest-icon.png")
+    assert result.switch is not None
+    assert (result.switch.icon_path, result.switch.icon_source) == (copy, "option")
+    assert copy.read_bytes() == PNG + b"custom"
+    assert _shortcut_icon(tmp_path) == str(copy)
+
+
+def test_switch_uses_each_versions_icon_and_none_for_older_records(app_dir, tmp_path) -> None:
+    install(_icon_archive(app_dir, "v1"), links=(("tool", "bin/tool"),))
+    update(_icon_archive(app_dir, "v2"))
+
+    switch("tool", "v1")
+    assert _shortcut_icon(tmp_path) == str(_hicolor(app_dir, "v1"))
+
+    # A record written before gitnest recorded icons has none of the keys.
+    metadata_file = app_dir / "installs.yaml"
+    metadata = yaml.safe_load(metadata_file.read_text())
+    for record in metadata["repos"][REPO]["installs"]:
+        if record["tag"] == "v2":
+            for key in ("icon_path", "icon_source", "startup_wm_class", "categories"):
+                del record[key]
+    metadata_file.write_text(yaml.safe_dump(metadata, sort_keys=False))
+
+    info = switch("tool", "v2")
+
+    assert info.icon_path is None
+    assert _shortcut_icon(tmp_path) is None
+    assert _runs(tmp_path, app_dir, "v2")
+
+
+def test_switch_icon_rewrites_the_active_versions_shortcut(app_dir, tmp_path) -> None:
+    _install_active(app_dir, "v1")  # no icon in this archive
+    destination = _destination(app_dir, "v1")
+    destination.joinpath("share").mkdir()
+    destination.joinpath("share", "tool.svg").write_bytes(b"<svg/>")
+    before = {key: value for key, value in _record(app_dir, "v1").items() if not key.startswith(("icon", "startup", "categ"))}
+
+    info = switch("tool", "v1", icon="share/tool.svg")
+
+    icon = destination.joinpath("share", "tool.svg")
+    assert (info.icon_path, info.icon_source) == (icon, "option")
+    assert _shortcut_icon(tmp_path) == str(icon)
+    assert _runs(tmp_path, app_dir, "v1")
+    record = _record(app_dir, "v1")
+    assert (record["icon_path"], record["icon_source"]) == (str(icon), "option")
+    assert {key: value for key, value in record.items() if not key.startswith(("icon", "startup", "categ"))} == before
+
+
+def test_switch_with_an_invalid_icon_changes_nothing(app_dir, tmp_path) -> None:
+    install(_icon_archive(app_dir, "v1"), links=(("tool", "bin/tool"),))
+    install(_icon_archive(app_dir, "v2"))
+    before = _records(app_dir)
+
+    with pytest.raises(ValueError, match="Icon file not found"):
+        switch("tool", "v2", icon="share/missing.svg")
+
+    assert _records(app_dir) == before
+    assert _runs(tmp_path, app_dir, "v1")
+
+
+@pytest.mark.parametrize("keep_source", [False, True])
+def test_uninstall_removes_the_stored_icon_with_the_version(app_dir, tmp_path, keep_source) -> None:
+    image = tmp_path / "custom.png"
+    image.write_bytes(PNG)
+    install(_archive(app_dir, "v1"), links=(("tool", "bin/tool"),), icon=image)
+    copy = _destination(app_dir, "v1").joinpath(".gitnest-icon.png")
+    assert copy.exists()
+
+    uninstall("tool", keep_source=keep_source)
+
+    assert copy.exists() is keep_source
+    assert not _desktop(tmp_path).exists()

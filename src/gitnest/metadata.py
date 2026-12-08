@@ -78,6 +78,17 @@ class InstallMetadata:
     Set from ``--origin`` for local-path installs and to the downloaded file URL by
     ``install -D``. Records without the key load with ``None``.
     """
+    icon_path: Path | None = None
+    """Absolute path of the image the version's Linux user-menu shortcuts show; ``None`` for no icon."""
+    icon_source: str | None = None
+    """Where ``icon_path`` came from: ``appimage``, ``archive``, or ``option``; ``None`` for no icon."""
+    startup_wm_class: str | None = None
+    """``StartupWMClass`` from the app's desktop entry, written into its Linux shortcuts."""
+    categories: str | None = None
+    """``Categories`` from the app's desktop entry; ``None`` writes the default ``Utility;``.
+
+    Records without the four shortcut keys load with ``None``: their shortcuts get no icon.
+    """
 
 
 @dataclass(frozen=True)
@@ -313,4 +324,8 @@ def _install_metadata_model(metadata: InstallMetadata) -> dict[str, Any]:
         "package_manager": metadata.package_manager,
         "venv": str(metadata.venv) if metadata.venv is not None else None,
         "origin": metadata.origin,
+        "icon_path": str(metadata.icon_path) if metadata.icon_path is not None else None,
+        "icon_source": metadata.icon_source,
+        "startup_wm_class": metadata.startup_wm_class,
+        "categories": metadata.categories,
     }

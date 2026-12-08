@@ -41,7 +41,7 @@ def _fresh_conf():
     return runpy.run_path(config.__file__)["CONF"]
 
 
-def test_defaults_load_without_creating_user_file(user_config) -> None:
+def test_defaults_load_without_creating_user_file(user_config, system_config) -> None:
     conf = _fresh_conf()
 
     assert conf.get("APP_DIR") == "~/.gitnest"
@@ -50,7 +50,8 @@ def test_defaults_load_without_creating_user_file(user_config) -> None:
     assert conf.get("gitea.token") is None
     assert conf.get("custom_repo.provider") is None
     assert conf.app == "gitnest"
-    assert conf._path == user_config
+    assert conf.path == user_config
+    assert conf.system_paths == (system_config,)
     assert not user_config.parent.exists()
 
 

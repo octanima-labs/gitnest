@@ -19,18 +19,22 @@ Example::
 
 from __future__ import annotations
 
+import configparser
+import glob
 import logging
 import os
+import posixpath
 import re
 import shlex
 import tarfile
+import tempfile
 import zipfile
 from collections.abc import Callable, Iterable, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from shutil import move, rmtree
+from shutil import copyfile, move, rmtree
 import subprocess
 import sys
 from typing import IO, Any
@@ -96,6 +100,56 @@ PIPX_EXTENSIONS = [".tar", ".tgz", ".tar.gz", ".zip", ".whl"]
 EXTRACT_CHUNK_SIZE = 1024 * 1024
 STDERR_FD = 2  # the process-level stderr; sys.stderr may be a wrapper without a file descriptor
 ZIP_UNIX_SYSTEM = 3  # ZipInfo.create_system for Unix: the high 16 bits of external_attr hold st_mode
+ICON_APPIMAGE = "appimage"
+ICON_ARCHIVE = "archive"
+ICON_OPTION = "option"
+ICON_SUFFIXES = (".svg", ".png", ".xpm")
+"""Image types a shortcut icon may have, in order of preference."""
+ICON_COPY_STEM = ".gitnest-icon"
+"""Copied icons are stored as ``DESTINATION/.gitnest-icon.EXT``."""
+DEFAULT_CATEGORIES = "Utility;"
+APPIMAGE_EXTRACT_TIMEOUT = 30
+"""Seconds one ``--appimage-extract`` call may take before gitnest gives up on the icon."""
+APPIMAGE_EXTRACT_CALLS = 6
+"""Most ``--appimage-extract`` calls one AppImage metadata read makes."""
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+@dataclass(frozen=True)
+class ShortcutMetadata:
+    """What a version's Linux user-menu shortcuts show besides ``Name`` and ``Exec``.
+
+    Every installed version keeps its own value in its install record; creating or switching
+    launchers writes it into the version's desktop entries. Windows and macOS shortcuts ignore it.
+    """
+
+    icon_path: Path | None = None
+    """Absolute path of the icon image, written as ``Icon=``; ``None`` for no icon."""
+    icon_source: str | None = None
+    """``appimage`` (read from the AppImage), ``archive`` (shipped in the archive), or ``option``
+    (``--icon``); ``None`` without an icon."""
+    startup_wm_class: str | None = None
+    """``StartupWMClass`` from the app's desktop entry, which matches running windows to the shortcut."""
+    categories: str | None = None
+    """``Categories`` from the app's desktop entry; ``None`` writes ``Utility;``."""
+
+    @classmethod
+    def from_record(cls, record: InstallRecord) -> ShortcutMetadata:
+        """Return the metadata stored on ``record``; records without it give an empty value."""
+        icon_path = record.data.get("icon_path")
+        return cls(
+            icon_path=Path(str(icon_path)) if icon_path else None,
+            icon_source=_record_text(record, "icon_source"),
+            startup_wm_class=_record_text(record, "startup_wm_class"),
+            categories=_record_text(record, "categories"),
+        )
+
+    def store(self, record: InstallRecord) -> None:
+        """Write this metadata into ``record``'s mapping; the caller saves the metadata file."""
+        record.data["icon_path"] = str(self.icon_path) if self.icon_path is not None else None
+        record.data["icon_source"] = self.icon_source
+        record.data["startup_wm_class"] = self.startup_wm_class
+        record.data["categories"] = self.categories
 
 
 @dataclass(frozen=True)
@@ -133,6 +187,20 @@ class InstallInfo:
     package_manager: str | None = None
     venv: Path | None = None
     """Virtual environment root of a ``python_wheel`` install."""
+    icon_path: Path | None = None
+    """Icon of the Linux user-menu shortcuts this install created, or ``None`` (no icon, no
+    shortcuts, or not Linux). An AppImage's icon is a copy inside ``destination``."""
+    icon_source: str | None = None
+    """``appimage``, ``archive``, or ``option`` (``icon=``/``--icon``); ``None`` without an icon."""
+    startup_wm_class: str | None = None
+    """``StartupWMClass`` written into the shortcuts; informational."""
+    categories: str | None = None
+    """``Categories`` from the app's desktop entry, or ``None`` for the default ``Utility;``; informational."""
+
+    @property
+    def shortcut_metadata(self) -> ShortcutMetadata:
+        """The icon and window-matching metadata as one value."""
+        return ShortcutMetadata(self.icon_path, self.icon_source, self.startup_wm_class, self.categories)
 
 
 @dataclass(frozen=True)
@@ -185,6 +253,10 @@ class SwitchInfo:
     shortcut_paths: tuple[Path, ...] = ()
     """User-menu shortcuts the active version owns."""
     notes: tuple[str, ...] = ()
+    icon_path: Path | None = None
+    """Icon the active version's Linux shortcuts show, or ``None``."""
+    icon_source: str | None = None
+    """``appimage``, ``archive``, or ``option``; ``None`` without an icon."""
 
 
 @dataclass(frozen=True)
@@ -428,7 +500,7 @@ class _ArchiveMember:
 @dataclass(frozen=True)
 class _ShortcutSpec:
     name: str
-    executable: str
+    executable: str | None
 
 
 @dataclass(frozen=True)
@@ -682,6 +754,10 @@ def _record_successful_install(
             package_version=info.package_version,
             package_manager=info.package_manager,
             origin=origin,
+            icon_path=info.icon_path,
+            icon_source=info.icon_source,
+            startup_wm_class=info.startup_wm_class,
+            categories=info.categories,
         ),
         path=metadata_file,
     )
@@ -737,6 +813,13 @@ def _check_update_kind(kind: str) -> None:
 
 SWITCHABLE_KINDS = frozenset({INSTALL_ARCHIVE, INSTALL_APPIMAGE, INSTALL_WINDOWS_EXECUTABLE})
 """Kinds whose launchers gitnest creates, so several versions can stay installed and switch."""
+
+LinkSpec = tuple[str, str | None]
+"""A launcher requested by name: ``(name, path)`` runs ``path`` inside the installed version
+(a path with a separator is taken literally, a bare file name must match one file), and
+``(name, None)`` runs the executable gitnest would offer for launchers whose file name is ``name``
+(ignoring case, ``.AppImage``, and Windows executable suffixes such as ``.exe``), else the only
+one offered."""
 
 LaunchersChooser = Callable[[Path, Sequence[Path], str], Sequence[tuple[str, Path]]]
 """Picks launcher names for a version without launchers: ``(destination, executables, repo)``
@@ -1025,6 +1108,8 @@ def _tag_content_counts(tag_path: Path) -> dict[str, int]:
     for child in children:
         if child.name.endswith(PARTIAL_SUFFIX) and child.is_file():
             continue  # an interrupted download, never a usable item
+        if child.name.startswith(f"{ICON_COPY_STEM}.") and child.is_file():
+            continue  # gitnest's copy of a shortcut icon, part of an installed version
         kind = _list_item_kind(child)
         counts[kind] = counts.get(kind, 0) + 1
     return counts
@@ -1518,21 +1603,64 @@ def _resolve_executable(destination: Path, spec: str) -> Path:
     return matches[0]
 
 
-def _link_spec(link: tuple[str, str]) -> _ShortcutSpec:
+def _link_spec(link: LinkSpec) -> _ShortcutSpec:
     name, executable = link
-    if not name or not executable:
-        raise ValueError("Link must use name:PATH with non-empty name and path")
+    if not name or executable == "":
+        raise ValueError("Link must be NAME or NAME:PATH with a non-empty name and path")
     return _ShortcutSpec(name=_path_segment(name, "name"), executable=executable)
+
+
+def _launcher_stem(path: Path) -> str:
+    """``path``'s file name without an ``.AppImage`` or Windows executable suffix, case-folded."""
+    name = path.name.casefold()
+    if name.endswith(".appimage"):
+        return name[: -len(".appimage")]
+    if path.suffix.lower() in WINDOWS_EXECUTABLE_SUFFIXES:
+        return name[: -len(path.suffix)]
+    return name
+
+
+def _display_candidate(destination: Path, candidate: Path) -> str:
+    try:
+        return candidate.relative_to(destination).as_posix()
+    except ValueError:
+        return candidate.as_posix()
+
+
+def _resolve_named_link(destination: Path, name: str, candidates: Sequence[Path]) -> Path:
+    """Pick the executable of a name-only link: the one named ``name``, else the only candidate."""
+    wanted = name.casefold()
+    matches = [candidate for candidate in candidates if _launcher_stem(candidate) == wanted]
+    if len(matches) == 1:
+        return matches[0]
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates:
+        raise ValueError(
+            f"Cannot pick an executable for launcher {name!r}: no executable was detected in {destination}. "
+            "Use --link NAME:PATH to name one."
+        )
+    listed = ", ".join(sorted(_display_candidate(destination, candidate) for candidate in candidates))
+    problem = f"several executables are named {name}" if matches else f"no executable is named {name}"
+    raise ValueError(
+        f"Cannot pick an executable for launcher {name!r}: {problem} among those detected in {destination}: "
+        f"{listed}. Use --link NAME:PATH to name one."
+    )
 
 
 def _resolve_links(
     destination: Path,
-    links: Sequence[tuple[str, str]],
+    links: Sequence[LinkSpec],
+    candidates: Sequence[Path],
 ) -> tuple[tuple[str, Path], ...]:
+    """Resolve ``links`` inside ``destination``; name-only links pick among ``candidates``."""
     resolved: list[tuple[str, Path]] = []
     for link in links:
         spec = _link_spec(link)
-        resolved.append((spec.name, _resolve_executable(destination, spec.executable)))
+        if spec.executable is None:
+            resolved.append((spec.name, _resolve_named_link(destination, spec.name, candidates)))
+        else:
+            resolved.append((spec.name, _resolve_executable(destination, spec.executable)))
     return tuple(resolved)
 
 
@@ -1555,11 +1683,11 @@ def _select_links(
     candidates: Sequence[Path],
     *,
     repo: str,
-    links: Sequence[tuple[str, str]] | None,
+    links: Sequence[LinkSpec] | None,
     no_links: bool,
 ) -> tuple[tuple[str, Path], ...]:
     if links is not None:
-        return _resolve_links(destination, links)
+        return _resolve_links(destination, links, candidates)
     if no_links or not candidates:
         return ()
     chooser = _LINK_CHOOSER.get()
@@ -1696,28 +1824,59 @@ def _desktop_exec_value(path: Path | str) -> str:
     return f'"{text}"'
 
 
-def _shortcut_text(name: str, target: Path) -> tuple[str, bool]:
-    """Return the user-menu shortcut content for this platform and whether it must be executable."""
+def _desktop_string_value(text: str | Path) -> str:
+    """Return ``text`` as a Desktop Entry string value: backslashes and control characters escaped.
+
+    Unlike ``Exec``, other keys take no quotes and no field codes, so ``%`` and spaces stay as they are.
+    """
+    escapes = {"\\": "\\\\", "\n": "\\n", "\t": "\\t", "\r": "\\r"}
+    return "".join(escapes.get(char, char) for char in str(text))
+
+
+def _desktop_list_value(text: str) -> str:
+    """Return a ``;``-separated Desktop Entry list value, ending with ``;`` as the specification asks."""
+    value = _desktop_string_value(text.strip())
+    return value if value.endswith(";") else f"{value};"
+
+
+def _desktop_entries() -> bool:
+    """Return whether user-menu shortcuts are desktop entries here (Linux and other freedesktop systems)."""
+    return sys.platform not in {"win32", "darwin"}
+
+
+def _shortcut_text(name: str, target: Path, metadata: ShortcutMetadata | None = None) -> tuple[str, bool]:
+    """Return the user-menu shortcut content for this platform and whether it must be executable.
+
+    On Linux the desktop entry also carries ``metadata``: ``Icon=`` with the icon's absolute path,
+    ``StartupWMClass=``, and ``Categories=`` (``Utility;`` when the app names none). Windows and
+    macOS shortcuts are command files that cannot carry them.
+    """
     if sys.platform == "win32":
         return _command_text(target, windows=True), False
     if sys.platform == "darwin":
         return _command_text(target, windows=False), True
-    return (
-        "[Desktop Entry]\n"
-        "Type=Application\n"
-        f"Name={name}\n"
-        f"Exec={_desktop_exec_value(target)}\n"
-        "Terminal=false\n"
-        "Categories=Utility;\n"
-    ), False
+    metadata = metadata or ShortcutMetadata()
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        f"Name={name}",
+        f"Exec={_desktop_exec_value(target)}",
+    ]
+    if metadata.icon_path is not None:
+        lines.append(f"Icon={_desktop_string_value(metadata.icon_path)}")
+    lines.append("Terminal=false")
+    if metadata.startup_wm_class:
+        lines.append(f"StartupWMClass={_desktop_string_value(metadata.startup_wm_class)}")
+    lines.append(f"Categories={_desktop_list_value(metadata.categories or DEFAULT_CATEGORIES)}")
+    return "\n".join(lines) + "\n", False
 
 
-def _create_shortcut(name: str, target: Path) -> Path:
+def _create_shortcut(name: str, target: Path, metadata: ShortcutMetadata | None = None) -> Path:
     shortcut = _shortcut_path(name)
     if shortcut.exists() or shortcut.is_symlink():
         raise _launcher_conflict(shortcut)
     shortcut.parent.mkdir(parents=True, exist_ok=True)
-    text, executable = _shortcut_text(name, target)
+    text, executable = _shortcut_text(name, target, metadata)
     shortcut.write_text(text)
     if executable:
         shortcut.chmod(shortcut.stat().st_mode | 0o111)
@@ -1748,15 +1907,18 @@ def _replace_symlink(path: Path, target: Path) -> None:
     os.replace(temporary, path)
 
 
-def _point_launcher(name: str, target: Path) -> tuple[Path, Path]:
-    """Create or atomically retarget the launcher and shortcut ``name`` to run ``target``."""
+def _point_launcher(name: str, target: Path, metadata: ShortcutMetadata | None = None) -> tuple[Path, Path]:
+    """Create or atomically retarget the launcher and shortcut ``name`` to run ``target``.
+
+    The shortcut is rewritten with ``metadata`` (the target version's icon and window class).
+    """
     link = _launcher_path(name)
     if sys.platform == "win32":
         _replace_text(link, _command_text(target, windows=True), executable=False)
     else:
         _replace_symlink(link, target)
     shortcut = _shortcut_path(name)
-    text, executable = _shortcut_text(name, target)
+    text, executable = _shortcut_text(name, target, metadata)
     _replace_text(shortcut, text, executable=executable)
     return link, shortcut
 
@@ -1820,17 +1982,376 @@ def _launcher_owned(path: Path, destination: Path) -> bool:
     return False
 
 
+class _DesktopParser(configparser.ConfigParser):
+    """Desktop entry reader: keys keep their case, values keep ``%`` and ``:``."""
+
+    def __init__(self) -> None:
+        super().__init__(interpolation=None, strict=False, delimiters=("=",), allow_no_value=True)
+
+    def optionxform(self, optionstr: str) -> str:
+        return optionstr
+
+
+@dataclass(frozen=True)
+class _DesktopEntry:
+    exec: str | None
+    icon: str | None
+    startup_wm_class: str | None
+    categories: str | None
+
+
+def _read_desktop_entry(path: Path) -> _DesktopEntry | None:
+    """Return the ``[Desktop Entry]`` keys gitnest uses from ``path``, or ``None`` when it has none."""
+    parser = _DesktopParser()
+    try:
+        parser.read_string(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, configparser.Error):
+        return None
+    if not parser.has_section("Desktop Entry"):
+        return None
+    section = parser["Desktop Entry"]
+
+    def value(key: str) -> str | None:
+        text = section.get(key)
+        return text.strip() or None if text is not None else None
+
+    return _DesktopEntry(value("Exec"), value("Icon"), value("StartupWMClass"), value("Categories"))
+
+
+def _exec_command(value: str) -> str | None:
+    """Return the file name of the program a desktop entry ``Exec`` runs, skipping ``env VAR=value``."""
+    try:
+        tokens = shlex.split(value)
+    except ValueError:
+        return None
+    for token in tokens:
+        if token == "env" or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token):
+            continue
+        return PurePosixPath(token).name
+    return None
+
+
+def _hicolor_rank(parts: Sequence[str]) -> tuple[int, int] | None:
+    """Rank an icon in ``share/icons/hicolor/SIZE/apps/``: scalable first, then larger sizes; ``None`` elsewhere."""
+    for index in range(len(parts) - 5):
+        if tuple(parts[index : index + 3]) == ("share", "icons", "hicolor") and parts[index + 4] == "apps":
+            if len(parts) != index + 6:
+                return None
+            size = parts[index + 3]
+            if size == "scalable":
+                return (2, 0)
+            match = re.fullmatch(r"(\d+)x\d+(?:@(\d+))?", size)
+            return (1, int(match.group(1)) * int(match.group(2) or 1)) if match else (0, 0)
+    return None
+
+
+def _best_icon(paths: Sequence[Path], destination: Path) -> Path:
+    """Pick among icon files: hicolor scalable, then the largest size, then SVG over PNG over XPM."""
+
+    def rank(path: Path) -> tuple[int, int, int]:
+        relative = _relative_to_destination(path, destination)
+        hicolor = _hicolor_rank(relative.parts if relative is not None else ()) or (0, 0)
+        return (*hicolor, -ICON_SUFFIXES.index(path.suffix.lower()))
+
+    return max(sorted(paths), key=rank)
+
+
+def _archive_icon(name: str, destination: Path, images: Sequence[Path]) -> Path | None:
+    """Return the image a desktop entry's ``Icon`` names among ``images``, or ``None``."""
+    if "/" in name:
+        path = Path(name)
+        inside = path.is_absolute() and _is_relative_to(path.resolve(strict=False), destination.resolve(strict=False))
+        return path if inside and path.is_file() and path.suffix.lower() in ICON_SUFFIXES else None
+    matches = [path for path in images if name in {path.stem, path.name}]
+    return _best_icon(matches, destination) if matches else None
+
+
+def _archive_metadata(destination: Path, extracted: Sequence[Path], selected: Sequence[Path]) -> ShortcutMetadata:
+    """Find the icon an archive ships for the ``selected`` executables, used in place.
+
+    First a desktop entry whose ``Exec`` runs one of them and whose ``Icon`` names an image in the
+    archive (it also gives ``StartupWMClass`` and ``Categories``), else the only app icon under
+    ``share/icons/hicolor/``. Nothing found gives empty metadata: command-line tools ship no icon.
+    """
+    files = sorted(path for path in extracted if path.is_file() and not path.is_symlink())
+    images = [path for path in files if path.suffix.lower() in ICON_SUFFIXES]
+    names = {path.name for path in selected}
+    for desktop in (path for path in files if path.suffix == ".desktop"):
+        entry = _read_desktop_entry(desktop)
+        if entry is None or entry.exec is None or entry.icon is None or _exec_command(entry.exec) not in names:
+            continue
+        icon = _archive_icon(entry.icon, destination, images)
+        if icon is not None:
+            return ShortcutMetadata(icon, ICON_ARCHIVE, entry.startup_wm_class, entry.categories)
+    hicolor = [
+        path
+        for path in images
+        if _hicolor_rank((_relative_to_destination(path, destination) or PurePosixPath()).parts) is not None
+    ]
+    if len({path.stem for path in hicolor}) == 1:
+        return ShortcutMetadata(_best_icon(hicolor, destination), ICON_ARCHIVE)
+    return ShortcutMetadata()
+
+
+def _store_icon(source: Path, destination: Path, suffix: str, members: Iterable[Path]) -> Path:
+    """Copy ``source`` to ``DESTINATION/.gitnest-icon.SUFFIX``, replacing earlier copies.
+
+    :raises FileExistsError: when that name is a file of the release itself (``members``).
+    """
+    target = destination / f"{ICON_COPY_STEM}{suffix}"
+    member_paths = {path.resolve(strict=False) for path in members}
+    if target.resolve(strict=False) in member_paths:
+        raise FileExistsError(
+            f"Icon target exists: {target} is a file of the release, so gitnest cannot store a copied icon there. "
+            "Pass --icon with a path inside the installed version instead."
+        )
+    for old in destination.glob(f"{ICON_COPY_STEM}.*"):
+        if old.resolve(strict=False) not in member_paths and (old.is_file() or old.is_symlink()):
+            old.unlink()
+    destination.mkdir(parents=True, exist_ok=True)
+    temporary = destination / f"{ICON_COPY_STEM}.tmp"
+    copyfile(source, temporary)
+    os.replace(temporary, target)
+    log.debug("Stored icon %s as %s", source, target)
+    return target
+
+
+def _check_icon_option(icon: str | Path | None, *, no_links: bool = False) -> None:
+    """Raise before anything changes for an ``icon`` that cannot work: wrong type or missing absolute file.
+
+    Paths relative to the installed version are checked once it exists. Outside Linux nothing is
+    checked, since the icon is ignored there.
+    """
+    if icon is None:
+        return
+    if no_links:
+        raise ValueError("--icon sets the icon of launcher shortcuts and cannot be used with --no-links")
+    if not _desktop_entries():
+        return
+    if Path(str(icon)).suffix.lower() not in ICON_SUFFIXES:
+        raise ValueError(f"Unsupported icon file: {icon}. Shortcut icons must be .png, .svg, or .xpm images.")
+    path = Path(str(icon)).expanduser()
+    if path.is_absolute() and not path.is_file():
+        raise ValueError(f"Icon file not found: {path}")
+
+
+def _option_icon(destination: Path, icon: str | Path, members: Iterable[Path]) -> Path:
+    """Resolve ``--icon``: a file inside the version as is, or a copy of a file outside it.
+
+    :raises ValueError: for another image type, a missing file, or a relative path leaving the version.
+    """
+    _check_icon_option(icon)
+    path = Path(str(icon)).expanduser()
+    if path.is_absolute():
+        if _is_relative_to(path.resolve(strict=False), destination.resolve(strict=False)):
+            return path
+        return _store_icon(path, destination, path.suffix.lower(), members)
+    try:
+        target = _target_path(destination, _safe_member_path(str(icon)))
+    except ValueError:
+        raise ValueError(f"Icon path must stay inside the installed version {destination}: {icon}") from None
+    if not target.is_file():
+        raise ValueError(f"Icon file not found in the installed version {destination}: {icon}")
+    return target
+
+
+class _AppImageReadError(Exception):
+    """Why an AppImage's desktop entry or icon could not be read; it becomes an install note."""
+
+
+class _AppImageReader:
+    """Extracts single root files of an AppImage with its own ``--appimage-extract PATTERN``."""
+
+    def __init__(self, appimage: Path, workdir: Path) -> None:
+        self.appimage = appimage
+        self.workdir = workdir
+        self.root = workdir / "squashfs-root"
+        self.calls = 0
+
+    def extract(self, pattern: str) -> None:
+        if self.calls >= APPIMAGE_EXTRACT_CALLS:
+            raise _AppImageReadError(f"it needed more than {APPIMAGE_EXTRACT_CALLS} extraction runs")
+        self.calls += 1
+        command = [str(self.appimage), "--appimage-extract", pattern]
+        environment = {key: value for key, value in os.environ.items() if key != "APPIMAGE_EXTRACT_AND_RUN"}
+        log.debug("Running: %s", shlex.join(command))
+        try:
+            result = subprocess.run(
+                command,
+                cwd=self.workdir,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                env=environment,
+                timeout=APPIMAGE_EXTRACT_TIMEOUT,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise _AppImageReadError(
+                f"--appimage-extract did not finish within {APPIMAGE_EXTRACT_TIMEOUT} seconds"
+            ) from None
+        except OSError as exc:
+            raise _AppImageReadError(
+                f"it could not run ({exc.strerror or exc}); it may be built for another architecture"
+            ) from None
+        if result.returncode != 0:
+            raise _AppImageReadError(
+                f"--appimage-extract exited with code {result.returncode}; it may be a type 1 or damaged AppImage"
+            )
+
+    def follow(self, path: Path) -> Path | None:
+        """Return the regular file ``path`` is, or the one it links to (one level, extracted on demand)."""
+        if not path.is_symlink():
+            return path if path.is_file() else None
+        link = os.readlink(path)
+        relative = posixpath.normpath(posixpath.join(path.parent.relative_to(self.root).as_posix(), link))
+        if posixpath.isabs(link) or relative == ".." or relative.startswith("../"):
+            raise _AppImageReadError(f"{path.name} links outside the AppImage")
+        self.extract(glob.escape(relative))
+        target = self.root / relative
+        if target.is_symlink() or not target.is_file():
+            return None
+        if not _is_relative_to(target.resolve(), self.root.resolve()):
+            raise _AppImageReadError(f"{path.name} links outside the AppImage")
+        return target
+
+    def desktop_entry(self) -> _DesktopEntry | None:
+        self.extract("*.desktop")
+        entries = sorted(self.root.glob("*.desktop")) if self.root.is_dir() else []
+        path = self.follow(entries[0]) if entries else None
+        return _read_desktop_entry(path) if path is not None else None
+
+    def icon(self, name: str | None) -> tuple[Path, str]:
+        """Return the icon file and its type: the root image ``name`` names, else ``.DirIcon``."""
+        if name and "/" not in name:
+            named = Path(name).suffix.lower() in ICON_SUFFIXES
+            self.extract(glob.escape(name) if named else f"{glob.escape(name)}.*")
+            for candidate in [self.root / name] if named else [self.root / f"{name}{suffix}" for suffix in ICON_SUFFIXES]:
+                if candidate.is_symlink() or candidate.is_file():
+                    found = self.follow(candidate)
+                    if found is not None:
+                        suffix = found.suffix.lower()
+                        return found, suffix if suffix in ICON_SUFFIXES else candidate.suffix.lower()
+        self.extract(".DirIcon")
+        dir_icon = self.root / ".DirIcon"
+        found = self.follow(dir_icon) if dir_icon.is_symlink() or dir_icon.exists() else None
+        if found is None:
+            missing = f"no {name} image at its root and " if name else ""
+            raise _AppImageReadError(f"it has {missing}no readable .DirIcon")
+        sniffed = _sniff_icon(found)
+        if sniffed is None:
+            raise _AppImageReadError(".DirIcon is neither a PNG nor an SVG image")
+        return found, sniffed
+
+
+def _sniff_icon(path: Path) -> str | None:
+    """Return ``.png`` or ``.svg`` from the leading bytes of ``path``, or ``None``."""
+    with path.open("rb") as file:
+        head = file.read(512)
+    if head.startswith(PNG_SIGNATURE):
+        return ".png"
+    text = head.lstrip(b"\xef\xbb\xbf \t\r\n")
+    return ".svg" if text.startswith((b"<svg", b"<?xml")) else None
+
+
+def _appimage_metadata(appimage: Path, destination: Path) -> tuple[ShortcutMetadata, tuple[str, ...]]:
+    """Read an AppImage's root desktop entry and icon without starting the app.
+
+    Runs the AppImage's runtime with ``--appimage-extract PATTERN`` in a temporary directory (stdin
+    closed, a timeout per run, at most :data:`APPIMAGE_EXTRACT_CALLS` runs), copies the icon to
+    ``DESTINATION/.gitnest-icon.EXT``, and takes ``StartupWMClass`` and ``Categories`` from the
+    desktop entry. A failure becomes a note and keeps what was read so far.
+    """
+    entry: _DesktopEntry | None = None
+    icon_path: Path | None = None
+    notes: tuple[str, ...] = ()
+    with tempfile.TemporaryDirectory(prefix="gitnest-appimage-") as workdir, ui.spinner(f"Reading the icon of {appimage.name}"):
+        reader = _AppImageReader(appimage, Path(workdir))
+        try:
+            entry = reader.desktop_entry()
+            source, suffix = reader.icon(entry.icon if entry is not None else None)
+            icon_path = _store_icon(source, destination, suffix, ())
+        except (_AppImageReadError, OSError) as exc:
+            notes = (f"Could not read the AppImage icon: {exc}",)
+    return (
+        ShortcutMetadata(
+            icon_path=icon_path,
+            icon_source=ICON_APPIMAGE if icon_path is not None else None,
+            startup_wm_class=entry.startup_wm_class if entry is not None else None,
+            categories=entry.categories if entry is not None else None,
+        ),
+        notes,
+    )
+
+
+def _shortcut_metadata(
+    destination: Path,
+    kind: str,
+    executables: Sequence[Path],
+    *,
+    members: Sequence[Path],
+    icon: str | Path | None,
+) -> tuple[ShortcutMetadata, tuple[str, ...]]:
+    """Return the icon and window metadata of shortcuts that run ``executables``, and notes.
+
+    ``icon`` replaces detection; otherwise AppImages are read and archives (``members`` are their
+    extracted files) searched. Only Linux shortcuts carry metadata: elsewhere nothing is read and
+    ``icon`` is ignored with a note.
+    """
+    if not _desktop_entries():
+        notes = (f"Shortcut icons apply on Linux only; --icon {icon} was ignored.",) if icon is not None else ()
+        return ShortcutMetadata(), notes
+    if icon is not None:
+        return ShortcutMetadata(_option_icon(destination, icon, members), ICON_OPTION), ()
+    if kind == INSTALL_APPIMAGE and executables:
+        return _appimage_metadata(executables[0], destination)
+    if kind == INSTALL_ARCHIVE:
+        return _archive_metadata(destination, members, executables), ()
+    return ShortcutMetadata(), ()
+
+
+def _remove_copied_icon(metadata: ShortcutMetadata) -> None:
+    if metadata.icon_path is not None and metadata.icon_path.name.startswith(f"{ICON_COPY_STEM}."):
+        metadata.icon_path.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class _Launchers:
+    """What :func:`_create_launchers` created: paths, the shortcuts' metadata, and notes."""
+
+    executable_paths: tuple[Path, ...] = ()
+    link_paths: tuple[Path, ...] = ()
+    shortcut_paths: tuple[Path, ...] = ()
+    metadata: ShortcutMetadata = field(default_factory=ShortcutMetadata)
+    notes: tuple[str, ...] = ()
+
+    def info_fields(self) -> dict[str, Any]:
+        """The :class:`InstallInfo` fields for launchers and the shortcut icon."""
+        return {
+            "link_paths": self.link_paths,
+            "shortcut_paths": self.shortcut_paths,
+            "icon_path": self.metadata.icon_path,
+            "icon_source": self.metadata.icon_source,
+            "startup_wm_class": self.metadata.startup_wm_class,
+            "categories": self.metadata.categories,
+        }
+
+
 def _create_launchers(
     context: _InstallContext,
     candidates: Sequence[Path],
     *,
-    links: Sequence[tuple[str, str]] | None,
+    kind: str,
+    links: Sequence[LinkSpec] | None,
     no_links: bool,
-) -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]]:
+    members: Sequence[Path] = (),
+    icon: str | Path | None = None,
+) -> _Launchers:
     """Create launchers and shortcuts for the selected executables, or none at all.
 
-    Every path is checked first, so a taken name fails without creating anything; a later
-    failure removes the launchers created so far.
+    Every path is checked first, so a taken name fails without creating anything; then the
+    shortcuts' icon is found (``icon``, the AppImage's own, or one the archive ``members`` ship),
+    so nothing is read or run for an install without launchers. A later failure removes the
+    launchers created so far and a copied icon.
     """
     selected = _select_links(
         context.destination,
@@ -1840,25 +2361,29 @@ def _create_launchers(
         no_links=no_links,
     )
     if not selected:
-        return (), (), ()
+        return _Launchers(notes=(f"No launchers were created, so --icon {icon} was not used.",) if icon is not None else ())
     _check_launcher_paths(_launcher_targets(name for name, _target in selected))
+    targets = [(name, target.resolve(strict=False)) for name, target in selected]
+    metadata, notes = _shortcut_metadata(
+        context.destination, kind, [target for _name, target in targets], members=members, icon=icon
+    )
 
     executable_paths: list[Path] = []
     link_paths: list[Path] = []
     shortcut_paths: list[Path] = []
     try:
-        for launcher_name, target in selected:
-            target = target.resolve(strict=False)
+        for launcher_name, target in targets:
             _make_executable(target)
             executable_paths.append(target)
             link_paths.append(_create_bin_link(launcher_name, target))
-            shortcut_paths.append(_create_shortcut(launcher_name, target))
+            shortcut_paths.append(_create_shortcut(launcher_name, target, metadata))
             log.debug("Created launcher %s and shortcut %s for %s", link_paths[-1], shortcut_paths[-1], target)
     except BaseException:
         log.debug("Removing launchers created before the failure")
         _remove_paths((*link_paths, *shortcut_paths))
+        _remove_copied_icon(metadata)
         raise
-    return tuple(executable_paths), tuple(link_paths), tuple(shortcut_paths)
+    return _Launchers(tuple(executable_paths), tuple(link_paths), tuple(shortcut_paths), metadata, notes)
 
 
 def _path_separator() -> str:
@@ -2268,14 +2793,21 @@ def _switch_to(
     data: dict[str, Any],
     target: InstallRecord,
     *,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     choose_links: LaunchersChooser | None = None,
+    icon: str | Path | None = None,
+    detect: bool = False,
 ) -> SwitchInfo:
     """Make ``target`` the only active version of its app; see :func:`switch`.
 
     Launchers are retargeted first and the records saved last, so an interrupted switch leaves
     launchers that point into ``target`` while records still list them elsewhere; switching again
     completes it, since launchers owned by any version of the app may move.
+
+    Shortcuts get the target record's icon and window metadata. ``icon`` sets a new icon and
+    ``detect`` (updates) finds the target's own, after every check and before any launcher moves;
+    either is then stored on the target record. ``icon`` also rewrites the shortcuts of an already
+    active target.
     """
     records = _repo_records(data, target.repo_key)
     label = _version_label(target)
@@ -2288,7 +2820,8 @@ def _switch_to(
     for record in others:
         if not _is_switchable(record):
             raise ValueError(f"{_version_label(record)} is a {record.data.get('kind')} install, which cannot switch versions.")
-    if not others and links is None and _is_active(target):
+    if not others and links is None and _is_active(target) and icon is None:
+        current = ShortcutMetadata.from_record(target)
         return SwitchInfo(
             provider=target.provider,
             owner=target.owner,
@@ -2298,12 +2831,19 @@ def _switch_to(
             link_paths=_record_paths(target, "link_paths"),
             shortcut_paths=_record_paths(target, "shortcut_paths"),
             notes=(f"{label} is already active.",),
+            icon_path=current.icon_path,
+            icon_source=current.icon_source,
         )
 
     if links is not None:
-        moves = tuple(_LauncherMove(name, path) for name, path in _resolve_links(target.destination, links))
+        moves = tuple(
+            _LauncherMove(name, path)
+            for name, path in _resolve_links(target.destination, links, _switch_candidates(target))
+        )
     elif others:
         moves = _map_launchers([target, *others] if _is_active(target) else others, target)
+    elif _is_active(target):  # a new icon for the active version rewrites its own launchers in place
+        moves = _map_launchers([target], target)
     elif choose_links is not None:
         moves = tuple(
             _LauncherMove(name, path)
@@ -2312,7 +2852,7 @@ def _switch_to(
     else:
         raise ValueError(
             f"No version of {target.repo_key} is active, so there are no launcher names to keep. "
-            f"Pass -l NAME:PATH (PATH inside {target.destination}) to name the launchers."
+            f"Pass -l NAME or -l NAME:PATH (PATH inside {target.destination}) to name the launchers."
         )
     if not moves:
         raise ValueError(f"No launchers were chosen; {label} stays inactive.")
@@ -2329,6 +2869,17 @@ def _switch_to(
                     f"{path} is not a launcher of {target.repo_key}, so another tool may own it; nothing was "
                     "switched. Remove it, or pass -l NAME:PATH to use another launcher name."
                 )
+    if icon is not None or detect:
+        metadata, notes = _shortcut_metadata(
+            target.destination,
+            str(target.data.get("kind")),
+            [planned.executable for planned in moves],
+            members=_record_paths(target, "extracted_paths"),
+            icon=icon,
+        )
+        metadata.store(target)
+    else:
+        metadata, notes = ShortcutMetadata.from_record(target), ()
 
     previous_paths = [
         path
@@ -2340,18 +2891,18 @@ def _switch_to(
     shortcut_paths: list[Path] = []
     for planned in moves:
         _make_executable(planned.executable)
-        link, shortcut = _point_launcher(planned.name, planned.executable)
+        link, shortcut = _point_launcher(planned.name, planned.executable, metadata)
         link_paths.append(link)
         shortcut_paths.append(shortcut)
         log.debug("Launcher %s and shortcut %s now run %s", link, shortcut, planned.executable)
-    notes: list[str] = []
+    kept_notes: list[str] = []
     for path in previous_paths:
         if path in new_paths or not _path_taken(path):
             continue
         if _owned_by_app(path, records):
             _remove_paths((path,))
         else:
-            notes.append(f"Kept {path}: it no longer points to this app, so another tool may own it.")
+            kept_notes.append(f"Kept {path}: it no longer points to this app, so another tool may own it.")
 
     for record in (*others, target):
         record.data["link_paths"] = []
@@ -2374,7 +2925,9 @@ def _switch_to(
         previous_install_id=previous.id if previous is not None else None,
         link_paths=tuple(link_paths),
         shortcut_paths=tuple(shortcut_paths),
-        notes=tuple(notes),
+        notes=(*notes, *kept_notes),
+        icon_path=metadata.icon_path,
+        icon_source=metadata.icon_source,
     )
 
 
@@ -2391,8 +2944,9 @@ def switch(
     tag: str,
     *,
     install_id: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     choose_links: LaunchersChooser | None = None,
+    icon: str | Path | None = None,
 ) -> SwitchInfo:
     """Make the installed version ``tag`` of app ``name`` the only active version.
 
@@ -2402,20 +2956,32 @@ def switch(
     target's own file for AppImages and standalone Windows executables. The previous versions stay
     installed, inactive. Only archives, AppImages, and standalone Windows executables can switch.
 
-    ``links`` (``(name, path)`` pairs, path inside the target) gives the target exactly those
-    launchers; owned launchers of previous versions with other names are removed. When no version is
-    active and ``links`` is not given, ``choose_links`` picks the launchers (for example
-    :func:`ask_launchers`); without it the call raises suggesting ``-l NAME:PATH``.
+    ``links`` gives the target exactly those launchers; owned launchers of previous versions with
+    other names are removed. When no version is active and ``links`` is not given, ``choose_links``
+    picks the launchers (for example :func:`ask_launchers`); without it the call raises suggesting
+    ``-l NAME`` or ``-l NAME:PATH``.
 
-    Every check runs before anything changes: a missing executable, a launcher name held by a file
-    that is not a launcher of this app, or a kind that cannot switch raises and leaves launchers and
-    records as they were. Switching to the only active version changes nothing.
+    Every check runs before anything changes: a missing executable, a name-only link that picks no
+    single executable, a launcher name held by a file that is not a launcher of this app, or a kind
+    that cannot switch raises and leaves launchers and records as they were. Switching to the only
+    active version changes nothing.
+
+    :param links: :data:`LinkSpec` pairs. ``(name, path)`` runs ``path`` inside the target;
+        ``(name, None)`` runs the target's executable named ``name`` (ignoring case,
+        ``.AppImage``, and Windows suffixes such as ``.exe``), else its only executable, as in
+        :func:`install`.
+    :param icon: a new icon for the target's Linux shortcuts, stored with the target version:
+        a path relative to it, or an absolute (or ``~``) path, copied into it (see :func:`install`).
+        It is checked before anything changes. With ``icon``, switching to the active version
+        rewrites its shortcuts with the new icon. Without it, the shortcuts show the icon stored
+        with the target version, or none for versions installed before gitnest recorded icons.
     """
+    _check_icon_option(icon)
     data = load_metadata(_metadata_file())
     matches = _matching_uninstall_records(data, name, tag=tag, install_id=install_id)
     if len(matches) > 1:
         raise _selection_error(matches)
-    return _switch_to(data, matches[0], links=links, choose_links=choose_links)
+    return _switch_to(data, matches[0], links=links, choose_links=choose_links, icon=icon)
 
 
 def _apply_retention(
@@ -2574,7 +3140,7 @@ def update(
     tag: str | None = None,
     new_tag: str | None = None,
     install_id: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
     pipx: bool = False,
     pipx_suffix: str | None = None,
@@ -2582,6 +3148,7 @@ def update(
     origin: str | None = None,
     ignore_platform: bool = False,
     choose_links: LaunchersChooser | None = None,
+    icon: str | Path | None = None,
 ) -> UpdateInfo:
     """Install ``source`` as the new version of an installed app.
 
@@ -2609,9 +3176,18 @@ def update(
 
     ``choose_links`` answers the launcher question when the new version gets launchers of its own
     (no version is active), as in :func:`install`; moved launchers are never asked about.
+
+    :param links: launchers of the new version, as in :func:`install`; name-only links
+        ``(name, None)`` resolve among the new version's executables. Without it, the active
+        version's launchers move to the same executables in the new version.
+    :param icon: icon of the new version's Linux shortcuts, as in :func:`install`. Without it, an
+        icon the carried-over version got from ``icon``/``--icon`` is copied into the new version;
+        otherwise the new version's own icon is detected (its AppImage, or its archive), so the
+        shortcuts show the new release's icon.
     """
     path = _install_path(source)
     _check_origin(origin)
+    _check_icon_option(icon, no_links=no_links)
     keep = config_keep_versions(CONF)
     if untrusted:
         context = _untrusted_context(provider, owner, repo, new_tag)
@@ -2641,6 +3217,10 @@ def update(
     _check_update_kind(old_kind)
     _safe_update_source(path, pipx=update_pipx)
     _check_platform(path.name, ignore_platform=ignore_platform)
+    notes: list[str] = []
+    if icon is None and not no_links:
+        icon, icon_note = _carried_icon(old_record)
+        notes.extend(icon_note)
 
     install_args: dict[str, Any] = {
         "untrusted": untrusted,
@@ -2668,7 +3248,6 @@ def update(
         )
 
     active = [record for record in _install_order(repo_records) if _is_active(record)]
-    notes: list[str] = []
     if not no_links:
         names = (
             [_link_spec(link).name for link in links]
@@ -2681,7 +3260,14 @@ def update(
     switch_info: SwitchInfo | None = None
     if no_links or (not active and links is None):
         installed, _new_id = _install_local(
-            path, keep_source=keep_source, links=None, no_links=no_links, side_by_side=False, retain=False, **install_args
+            path,
+            keep_source=keep_source,
+            links=None,
+            no_links=no_links,
+            side_by_side=False,
+            retain=False,
+            icon=icon,
+            **install_args,
         )
         if no_links:
             notes.append(
@@ -2695,7 +3281,7 @@ def update(
         data = load_metadata(_metadata_file())
         new_record = next(record for record in _repo_records(data, repo_key) if record.id == new_id)
         try:
-            switch_info = _switch_to(data, new_record, links=links)
+            switch_info = _switch_to(data, new_record, links=links, icon=icon, detect=True)
         except BaseException:
             _rollback_version(new_record.id, repo_key, installed)
             raise
@@ -2722,6 +3308,20 @@ def update(
     )
 
 
+def _carried_icon(record: InstallRecord) -> tuple[Path | None, tuple[str, ...]]:
+    """Return the ``--icon`` image of ``record`` for an update to copy, with a note when it is gone."""
+    metadata = ShortcutMetadata.from_record(record)
+    if metadata.icon_source != ICON_OPTION or metadata.icon_path is None:
+        return None, ()
+    if not metadata.icon_path.is_file():
+        note = (
+            f"The --icon image of {_version_label(record)} is gone ({metadata.icon_path}); "
+            "the new version's own icon is used if it has one."
+        )
+        return None, (note,)
+    return metadata.icon_path, ()
+
+
 def _replace_version(
     path: Path,
     data: dict[str, Any],
@@ -2729,14 +3329,14 @@ def _replace_version(
     *,
     context: _InstallContext,
     keep_source: bool,
-    links: Sequence[tuple[str, str]] | None,
+    links: Sequence[LinkSpec] | None,
     no_links: bool,
     pipx: bool,
     pipx_suffix: str | None,
     install_args: dict[str, Any],
 ) -> UpdateInfo:
     """Update a kind that keeps one version (pipx): uninstall the old version, then install ``path``."""
-    notes: list[str] = []
+    notes: list[str] = []  # pipx apps have no launchers, so no shortcut icon either
     install_links = links
     if links is None and not no_links:
         install_links = _infer_link_specs(old_record)
@@ -2781,7 +3381,7 @@ def install(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
     expected_paths: Sequence[str | Path] | None = None,
     venv: str | Path | None = None,
@@ -2794,6 +3394,7 @@ def install(
     origin: str | None = None,
     ignore_platform: bool = False,
     choose_links: LaunchersChooser | None = None,
+    icon: str | Path | None = None,
 ) -> InstallInfo | UpdateInfo:
     """Install a local release file and record it in ``APP_DIR/installs.yaml``.
 
@@ -2832,6 +3433,28 @@ def install(
     with the destination, the detected executables, and the repository name, and stdin is
     never read; the names it returns are checked like ``links`` names (a taken name raises
     ``FileExistsError``), and returning none installs without launchers.
+
+    :param links: launchers to create instead of asking, as :data:`LinkSpec` pairs.
+        ``(name, path)`` runs ``path`` inside the installed version. ``(name, None)`` runs the
+        executable that would be offered for launchers (the AppImage or standalone executable
+        itself, or an executable detected in the extracted archive) whose file name is ``name``,
+        ignoring case, ``.AppImage``, and Windows suffixes such as ``.exe``; when not exactly one
+        matches, the only offered executable. When neither picks exactly one, ``ValueError``
+        lists the offered executables before any launcher is created, and archive installs keep
+        the source and remove their extracted files. ``[("rg", None)]`` links ``rg`` on Linux
+        and macOS and ``rg.exe`` on Windows. Kinds that create no launchers (installers, pipx
+        apps, wheels, app bundles, system packages) ignore ``links``.
+    :param icon: image the Linux user-menu shortcuts show, instead of the detected one: a path
+        relative to the installed version, or an absolute (or ``~``) path, which is copied to
+        ``DESTINATION/.gitnest-icon.EXT``. It must be a ``.png``, ``.svg``, or ``.xpm`` file;
+        another type, a missing file, or ``no_links`` raises ``ValueError`` before any launcher
+        is created. It replaces detection, including ``StartupWMClass`` and ``Categories``.
+        Without it, launchers of an AppImage get the AppImage's own icon (read by running its
+        runtime with ``--appimage-extract``, never the app), and archives the icon they ship for
+        the linked executable (a matching desktop entry, else a single ``share/icons/hicolor``
+        icon); when none is found the shortcut has no icon. On Windows and macOS shortcuts carry
+        no icon: ``icon`` is ignored with a note. ``InstallInfo.icon_path`` and ``icon_source``
+        report the result.
     """
     path = _install_path(source)
     _check_origin(origin)
@@ -2856,6 +3479,7 @@ def install(
             origin=origin,
             ignore_platform=ignore_platform,
             choose_links=choose_links,
+            icon=icon,
         )
     if new_tag is not None or install_id is not None:
         raise ValueError("new_tag and install_id can only be used with update=True")
@@ -2877,6 +3501,7 @@ def install(
         origin=origin,
         ignore_platform=ignore_platform,
         choose_links=choose_links,
+        icon=icon,
     )
     return info
 
@@ -2955,7 +3580,7 @@ def _install_local(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
     expected_paths: Sequence[str | Path] | None = None,
     venv: str | Path | None = None,
@@ -2967,6 +3592,7 @@ def _install_local(
     side_by_side: bool = True,
     retain: bool = True,
     choose_links: LaunchersChooser | None = None,
+    icon: str | Path | None = None,
 ) -> tuple[InstallInfo, str | None]:
     """Install ``path`` (see :func:`install`) and return the result and the new record ID, if recorded.
 
@@ -2995,6 +3621,7 @@ def _install_local(
             ignore_platform=ignore_platform,
             side_by_side=side_by_side,
             retain=retain,
+            icon=icon,
         )
     finally:
         _LINK_CHOOSER.reset(token)
@@ -3009,7 +3636,7 @@ def _install_local_with(
     owner: str | None,
     repo: str | None,
     tag: str | None,
-    links: Sequence[tuple[str, str]] | None,
+    links: Sequence[LinkSpec] | None,
     no_links: bool,
     expected_paths: Sequence[str | Path] | None,
     venv: str | Path | None,
@@ -3020,8 +3647,10 @@ def _install_local_with(
     ignore_platform: bool,
     side_by_side: bool,
     retain: bool,
+    icon: str | Path | None,
 ) -> tuple[InstallInfo, str | None]:
     keep = config_keep_versions(CONF)
+    _check_icon_option(icon, no_links=no_links)
     _check_platform(path.name, ignore_platform=ignore_platform)
     if syspkg.package_kind(path) is not None:
         raise _local_package_error(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
@@ -3061,6 +3690,7 @@ def _install_local_with(
             tag=tag,
             links=links,
             no_links=no_links,
+            icon=icon,
         )
     elif _check_file_ext(path, ".zip"):
         info = install_zip(
@@ -3073,6 +3703,7 @@ def _install_local_with(
             tag=tag,
             links=links,
             no_links=no_links,
+            icon=icon,
         )
     elif _check_file_ext(path, ".whl"):
         info = install_wheel(
@@ -3097,6 +3728,7 @@ def _install_local_with(
             links=links,
             no_links=no_links,
             expected_paths=expected_paths,
+            icon=icon,
         )
     elif _check_file_ext(path, [".appimage", ".AppImage"]):
         info = install_appimage(
@@ -3108,6 +3740,7 @@ def _install_local_with(
             tag=tag,
             links=links,
             no_links=no_links,
+            icon=icon,
         )
     elif _check_file_ext(path, ".app") and path.is_dir():
         info = install_app_bundle(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
@@ -3313,7 +3946,7 @@ def install_from_url(
     ext: str | None = None,
     filters: Sequence[str] = (),
     keep_source: bool = False,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
     venv: str | Path | None = None,
     pipx: bool = False,
@@ -3326,6 +3959,7 @@ def install_from_url(
     prerelease: bool = False,
     choose_links: LaunchersChooser | None = None,
     expect_asset: str | None = None,
+    icon: str | Path | None = None,
 ) -> DownloadInstallInfo:
     """Download a release asset into the trusted layout, then install or update it.
 
@@ -3354,11 +3988,17 @@ def install_from_url(
         latest release. The record stores the channel (``stable`` or ``prerelease``);
         updates keep the recorded channel and ``prerelease=True`` switches it to
         ``prerelease``. Only a new install without ``prerelease`` returns it to stable.
+    :param links: launchers for the installed version, as in :func:`install`; a name-only
+        link ``(name, None)`` resolves among the downloaded version's executables, so
+        ``[("rg", None)]`` works for every platform's asset.
     :param choose_links: asked for the launchers instead of the terminal (see :func:`install`).
     :param expect_asset: the asset name (or source archive file name) a previous
         :func:`resolve_install_url` showed. It settles a tie as ``choose`` would, and when the
         resolution no longer offers it (a new latest release, replaced assets) ``ValueError`` is
         raised before anything is downloaded.
+    :param icon: icon of the Linux shortcuts, as in :func:`install`; updates without it keep an
+        icon set with ``icon`` before (see :func:`update`). A wrong type, a missing absolute file,
+        or ``no_links`` raises before anything is downloaded.
 
     The install record's ``origin`` is the URL of the downloaded (or reused) asset or
     source archive, not ``url``.
@@ -3371,6 +4011,7 @@ def install_from_url(
     """
     if update and venv is not None:
         raise ValueError("--venv is not supported for updates")
+    _check_icon_option(icon, no_links=no_links)
     plan = _plan_url_install(
         url,
         target_os=target_os,
@@ -3458,6 +4099,7 @@ def install_from_url(
             origin=download.source_url,
             ignore_platform=ignore_platform,
             choose_links=choose_links,
+            icon=icon,
         )
     except Exception as exc:
         if download.path.exists():
@@ -3494,11 +4136,20 @@ def _create_archive_launchers(
     extracted: Sequence[Path],
     *,
     destination_existed: bool,
-    links: Sequence[tuple[str, str]] | None,
+    links: Sequence[LinkSpec] | None,
     no_links: bool,
-) -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]]:
+    icon: str | Path | None,
+) -> _Launchers:
     try:
-        return _create_launchers(context, _detect_executables(extracted), links=links, no_links=no_links)
+        return _create_launchers(
+            context,
+            _detect_executables(extracted),
+            kind=INSTALL_ARCHIVE,
+            links=links,
+            no_links=no_links,
+            members=extracted,
+            icon=icon,
+        )
     except BaseException:
         _rollback_extracted(context.destination, extracted, destination_existed=destination_existed)
         raise
@@ -3513,8 +4164,9 @@ def install_tar(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
+    icon: str | Path | None = None,
 ) -> InstallInfo:
     """Extract a ``.tar``, ``.tgz``, or ``.tar.gz`` archive into its tag directory and add launchers.
 
@@ -3523,6 +4175,11 @@ def install_tar(
     stripped; absolute paths, ``..`` members, links, devices, and existing targets are refused.
     Execute bits are kept. The archive is deleted afterwards unless ``keep_source``; on failure
     the extracted files and launchers are removed. Context arguments follow :func:`install`.
+
+    :param links: launchers to create, as in :func:`install`; name-only links resolve among the
+        executables detected in the extracted files.
+    :param icon: icon of the Linux shortcuts, as in :func:`install`; without it the icon the
+        archive ships for the linked executables is used, if any.
     """
     path = _install_path(source)
     context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
@@ -3566,8 +4223,8 @@ def install_tar(
                 extracted.append(target)
     log.debug("Extracted %d entries from %s into %s", len(extracted), path, destination)
 
-    executable_paths, link_paths, shortcut_paths = _create_archive_launchers(
-        context, extracted, destination_existed=destination_existed, links=links, no_links=no_links
+    launchers = _create_archive_launchers(
+        context, extracted, destination_existed=destination_existed, links=links, no_links=no_links, icon=icon
     )
     source_removed = _delete_source(path, keep_source=keep_source)
     return InstallInfo(
@@ -3575,11 +4232,11 @@ def install_tar(
         destination=destination,
         extracted_paths=tuple(extracted),
         kind=INSTALL_ARCHIVE,
-        executable_paths=executable_paths,
-        link_paths=link_paths,
-        shortcut_paths=shortcut_paths,
+        executable_paths=launchers.executable_paths,
+        notes=launchers.notes,
         keep_source=keep_source,
         source_removed=source_removed,
+        **launchers.info_fields(),
     )
 
 
@@ -3592,13 +4249,17 @@ def install_zip(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
+    icon: str | Path | None = None,
 ) -> InstallInfo:
     """Extract a ``.zip`` archive into its tag directory and add launchers.
 
     Same rules as :func:`install_tar`. Execute bits are kept for members written on Unix.
     Low-level helper of :func:`install`; it writes no install record.
+
+    :param links: launchers to create, as in :func:`install_tar`.
+    :param icon: icon of the Linux shortcuts, as in :func:`install_tar`.
     """
     path = _install_path(source)
     context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
@@ -3634,8 +4295,8 @@ def install_zip(
                 extracted.append(target)
     log.debug("Extracted %d entries from %s into %s", len(extracted), path, destination)
 
-    executable_paths, link_paths, shortcut_paths = _create_archive_launchers(
-        context, extracted, destination_existed=destination_existed, links=links, no_links=no_links
+    launchers = _create_archive_launchers(
+        context, extracted, destination_existed=destination_existed, links=links, no_links=no_links, icon=icon
     )
     source_removed = _delete_source(path, keep_source=keep_source)
     return InstallInfo(
@@ -3643,11 +4304,11 @@ def install_zip(
         destination=destination,
         extracted_paths=tuple(extracted),
         kind=INSTALL_ARCHIVE,
-        executable_paths=executable_paths,
-        link_paths=link_paths,
-        shortcut_paths=shortcut_paths,
+        executable_paths=launchers.executable_paths,
+        notes=launchers.notes,
         keep_source=keep_source,
         source_removed=source_removed,
+        **launchers.info_fields(),
     )
 
 
@@ -3816,9 +4477,10 @@ def install_windows(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
     expected_paths: Sequence[str | Path] | None = None,
+    icon: str | Path | None = None,
 ) -> InstallInfo:
     """Install a Windows ``.exe`` or ``.msi``.
 
@@ -3829,6 +4491,9 @@ def install_windows(
     every ``expected_paths`` entry existing. Low-level helper of :func:`install`; it writes no
     install record.
 
+    :param links: launchers for a standalone executable, as in :func:`install`; a name-only
+        link always runs that executable. Installers ignore ``links``.
+    :param icon: icon of the Linux shortcuts of a standalone executable (Wine), as in :func:`install`.
     :raises RuntimeError: for an ``.msi`` outside Windows.
     """
     source_path = Path(path).expanduser()
@@ -3846,11 +4511,13 @@ def install_windows(
             move(str(source_path), str(executable_path))
             source_removed = True
         executable_path = executable_path.resolve(strict=False)
-        _selected, link_paths, shortcut_paths = _create_launchers(
+        launchers = _create_launchers(
             context,
             (executable_path,),
+            kind=kind,
             links=links,
             no_links=no_links,
+            icon=icon,
         )
         return InstallInfo(
             source_path=source_path,
@@ -3858,11 +4525,10 @@ def install_windows(
             extracted_paths=(),
             kind=kind,
             executable_paths=(executable_path,),
-            link_paths=link_paths,
-            shortcut_paths=shortcut_paths,
-            notes=("Windows executable classified only.",),
+            notes=("Windows executable classified only.", *launchers.notes),
             keep_source=keep_source,
             source_removed=source_removed,
+            **launchers.info_fields(),
         )
 
     if source_path.name.lower().endswith(".msi"):
@@ -3935,12 +4601,20 @@ def install_appimage(
     owner: str | None = None,
     repo: str | None = None,
     tag: str | None = None,
-    links: Sequence[tuple[str, str]] | None = None,
+    links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
+    icon: str | Path | None = None,
 ) -> InstallInfo:
     """Keep an AppImage in its tag directory (moving it there if needed), make it executable, add launchers.
 
-    Low-level helper of :func:`install`; it writes no install record.
+    Low-level helper of :func:`install`; it writes no install record. On Linux, when launchers are
+    created, the AppImage's root desktop entry and icon are read by running its runtime with
+    ``--appimage-extract`` (the app itself does not start); the icon is copied to
+    ``DESTINATION/.gitnest-icon.EXT``. A failed read becomes a note.
+
+    :param links: launchers to create, as in :func:`install`; a name-only link always runs the
+        AppImage, so ``[("joplin", None)]`` links a versioned ``Joplin-3.7.24.AppImage``.
+    :param icon: icon of the Linux shortcuts instead of the AppImage's own, as in :func:`install`.
     """
     source_path = Path(path).expanduser()
     context = _install_context(source_path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
@@ -3958,11 +4632,13 @@ def install_appimage(
 
     installed_path = installed_path.resolve(strict=False)
     installed_path.chmod(installed_path.stat().st_mode | 0o111)
-    _selected, link_paths, shortcut_paths = _create_launchers(
+    launchers = _create_launchers(
         context,
         (installed_path,),
+        kind=INSTALL_APPIMAGE,
         links=links,
         no_links=no_links,
+        icon=icon,
     )
     return InstallInfo(
         source_path=source_path,
@@ -3970,10 +4646,9 @@ def install_appimage(
         extracted_paths=(installed_path,),
         kind=INSTALL_APPIMAGE,
         executable_paths=(installed_path,),
-        link_paths=link_paths,
-        shortcut_paths=shortcut_paths,
-        notes=("AppImage marked executable.",),
+        notes=("AppImage marked executable.", *launchers.notes),
         source_removed=source_removed,
+        **launchers.info_fields(),
     )
 
 

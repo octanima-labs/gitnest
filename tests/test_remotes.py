@@ -119,7 +119,10 @@ def test_providers_include_builtins_and_custom_entries(monkeypatch) -> None:
         base_url="https://github.com",
         api_url="https://api.github.com",
         token_key="github.token",
+        token_env=("GH_TOKEN", "GITHUB_TOKEN"),
     )
+    assert registry["gitlab"].token_env == ("GITLAB_TOKEN",)
+    assert registry["gitea"].token_env == ()
     assert isinstance(remotes.remote_for("github", "o", "r"), Github)
     corp = remotes.remote_for("corp", "o", "r")
     assert not isinstance(corp, Github)
@@ -1519,6 +1522,121 @@ def test_instance_token_ignores_foreign_hosts() -> None:
     assert token(own).headers["Authorization"] == "Bearer secret"
 
 
+# --- tokens from the environment ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("env", "config", "expected"),
+    [
+        ({"GH_TOKEN": "gh"}, None, ("gh", "GH_TOKEN")),
+        ({"GITHUB_TOKEN": "env"}, "file", ("env", "GITHUB_TOKEN")),
+        ({"GH_TOKEN": "gh", "GITHUB_TOKEN": "env"}, "file", ("gh", "GH_TOKEN")),
+        ({"GH_TOKEN": "", "GITHUB_TOKEN": "  \t"}, "file", ("file", "github.token")),
+        ({"GH_TOKEN": "  gh \n"}, None, ("gh", "GH_TOKEN")),
+        ({}, None, None),
+    ],
+)
+def test_github_token_precedence(monkeypatch, env: dict[str, str], config, expected) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(**{"github.token": config}))
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    assert remotes.token_for(remotes.providers()["github"]) == expected
+
+
+@responses.activate
+def test_environment_token_authenticates_github(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(**{"github.token": "file"}))
+    monkeypatch.setenv("GITHUB_TOKEN", "env-secret")
+    responses.get("https://api.github.com/repos/o/r/tags", json=[])
+
+    Github(owner="o", repo="r").list_tags()
+
+    assert responses.calls[0].request.headers["Authorization"] == "Bearer env-secret"
+
+
+@responses.activate
+def test_gitlab_token_variable(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(**{"gitlab.token": "file"}))
+    monkeypatch.setenv("GITLAB_TOKEN", "glpat-env")
+    monkeypatch.setenv("GH_TOKEN", "gh-secret")
+    responses.get(f"{GL_API}/repository/tags?per_page=100", json=[])
+
+    remotes.remote_for("gitlab", "gitlab-org", "cli").list_tags()  # type: ignore[attr-defined]
+
+    assert responses.calls[0].request.headers["Authorization"] == "Bearer glpat-env"
+
+
+@pytest.mark.parametrize(
+    ("entry", "api"),
+    [
+        (GHE, f"{GHE_API}/tags"),
+        (
+            {"corp.url": "https://git.corp.test", "corp.provider": "gitlab"},
+            "https://git.corp.test/api/v4/projects/o%2Fr/repository/tags?per_page=100",
+        ),
+    ],
+)
+@responses.activate
+def test_token_variables_never_reach_custom_instances(monkeypatch, entry: dict[str, str], api: str) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(**entry))
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN"):
+        monkeypatch.setenv(name, "leak")
+    responses.get(api, json=[])
+
+    remotes.remote_for("corp", "o", "r").list_tags()  # type: ignore[attr-defined]
+
+    assert "Authorization" not in responses.calls[0].request.headers
+    assert remotes.token_for(remotes.providers()["corp"]) is None
+
+
+def test_token_variables_never_supply_gitea_or_direct(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN"):
+        monkeypatch.setenv(name, "leak")
+
+    registry = remotes.providers()
+
+    assert remotes.token_for(registry["gitea"]) is None
+    assert remotes.token_for(registry["direct"]) is None
+
+
+@responses.activate
+def test_environment_token_is_not_sent_to_download_hosts(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    monkeypatch.setenv("GH_TOKEN", "env-secret")
+    payload = _release_payload()
+    payload["assets"] = [_asset_payload(1, "tool-x86_64-unknown-linux-gnu.tar.gz")]
+    responses.get(LATEST_URL, json=payload)
+    responses.get(
+        f"{ASSET_API}/tool-x86_64-unknown-linux-gnu.tar.gz",
+        status=302,
+        headers={"Location": "https://objects.example.test/blob"},
+    )
+    responses.get("https://objects.example.test/blob", body=b"data")
+
+    Github(owner="apple", repo="swift-protobuf").download_asset()
+
+    api, asset, blob = (call.request for call in responses.calls)
+    assert api.headers["Authorization"] == asset.headers["Authorization"] == "Bearer env-secret"
+    assert "Authorization" not in blob.headers
+
+
+@responses.activate
+def test_token_source_is_logged_once_without_the_value(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    monkeypatch.setenv("GH_TOKEN", "env-secret")
+    responses.get("https://api.github.com/repos/o/r/tags", json=[])
+    caplog.set_level(logging.DEBUG, logger="gitnest")
+
+    Github(owner="o", repo="r").list_tags()
+    Github(owner="o", repo="r").list_tags()
+
+    sources = [record.getMessage() for record in caplog.records if "token from" in record.getMessage()]
+    assert sources == ["Using github token from GH_TOKEN"]
+    assert "env-secret" not in caplog.text
+
+
 @responses.activate
 def test_enterprise_download_uses_its_api_and_layout(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path, **GHE, **{"corp.token": "corp-secret"}))
@@ -1580,6 +1698,36 @@ def test_explain_http_error_names_the_enterprise_instance(monkeypatch) -> None:
     assert token is not None and token.startswith("github rejected the configured token") and "github.token" in token
     assert missing is not None and "Not found on github: https://api.github.com/repos/o/r/releases/tags/1.2.0" in missing
     assert "tags match exactly" in missing
+
+
+def test_error_hints_name_the_token_source(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(**GHE, **{"github.token": "file"}))
+    monkeypatch.setenv("GITHUB_TOKEN", "env-secret")
+    exhausted = {"X-RateLimit-Remaining": "0"}
+
+    rejected = remotes.explain_http_error(_http_error("https://api.github.com/repos/o/r", 401))
+    limit = remotes.explain_http_error(_http_error("https://api.github.com/repos/o/r", 403, exhausted))
+    corp = remotes.explain_http_error(_http_error(f"{GHE_API}/releases", 403, exhausted))
+
+    assert rejected == (
+        "github rejected the token from GITHUB_TOKEN (401 Client Error). Check or unset GITHUB_TOKEN."
+    )
+    assert limit == (
+        "github API rate limit exceeded (403 Client Error). "
+        "Set github.token with gitnest config, or GH_TOKEN, to raise the limit."
+    )
+    assert corp == "corp API rate limit exceeded (403 Client Error). Set corp.token with gitnest config to raise the limit."
+    assert "env-secret" not in f"{rejected}{limit}{corp}"
+
+
+def test_rejected_configured_token_keeps_the_config_hint(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(**{"github.token": "file"}))
+
+    rejected = remotes.explain_http_error(_http_error("https://api.github.com/repos/o/r", 401))
+
+    assert rejected == (
+        "github rejected the configured token (401 Client Error). Check github.token with gitnest config."
+    )
 
 
 def test_explain_http_error_uses_the_first_url_of_a_redirect(monkeypatch) -> None:
@@ -1938,9 +2086,30 @@ def test_gitlab_error_explanations(monkeypatch) -> None:
     rejected = remotes.explain_http_error(_http_error(f"{GL_API}/releases", 401))
 
     assert missing is not None and missing.startswith(f"Not found on gitlab: {GL_API}/releases/v9")
-    assert "Private projects need gitlab.token" in missing
-    assert limited is not None and "gitlab API rate limit exceeded" in limited and "gitlab.token" in limited
+    assert "Private projects need gitlab.token or GITLAB_TOKEN." in missing
+    assert limited is not None and "gitlab API rate limit exceeded" in limited
+    assert "Set gitlab.token with gitnest config, or GITLAB_TOKEN, to raise the limit." in limited
     assert rejected is not None and "Check gitlab.token" in rejected
+
+
+def test_gitlab_rejected_environment_token(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    monkeypatch.setenv("GITLAB_TOKEN", "glpat-env")
+
+    rejected = remotes.explain_http_error(_http_error(f"{GL_API}/releases", 401))
+
+    assert rejected == "gitlab rejected the token from GITLAB_TOKEN (401 Client Error). Check or unset GITLAB_TOKEN."
+
+
+def test_custom_gitlab_hints_name_no_variables(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(**{"corp.url": "https://git.corp.test", "corp.provider": "gitlab"}))
+    api = "https://git.corp.test/api/v4/projects/o%2Fr/releases"
+
+    missing = remotes.explain_http_error(_http_error(f"{api}/v9", 404))
+    limited = remotes.explain_http_error(_http_error(api, 429))
+
+    assert missing is not None and missing.endswith("Private projects need corp.token.")
+    assert limited is not None and limited.endswith("Set corp.token with gitnest config to raise the limit.")
 
 
 # --- release channels -----------------------------------------------------------

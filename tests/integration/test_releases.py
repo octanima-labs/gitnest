@@ -6,7 +6,14 @@ import csv
 import re
 from pathlib import Path
 
-from conftest import FRIDA_TAG, FRIDA_TAG_SHA, gitnest, gitnest_yaml
+from conftest import (
+    FRIDA_TAG,
+    FRIDA_TAG_SHA,
+    GITHUB_TOKEN,
+    gitnest,
+    gitnest_yaml,
+    write_conf,
+)
 
 FRIDA = "github/frida/frida"
 VERSION = re.compile(r"^\d+\.\d+\.\d+$")
@@ -33,6 +40,17 @@ def test_release_get_lists_every_asset() -> None:
     assert len(names) > 200
     assert f"frida-server-{FRIDA_TAG}-linux-x86_64.xz" in names
     assert f"frida-v{FRIDA_TAG}-napi-v8-linux-x64.tar.gz" in names
+
+
+def test_github_token_variable_without_config() -> None:
+    write_conf(token=False)
+    try:
+        result = gitnest("-v", "tag", "get", f"{FRIDA}/{FRIDA_TAG}", env={"GITHUB_TOKEN": GITHUB_TOKEN})
+    finally:
+        write_conf()
+    assert FRIDA_TAG_SHA in result.stdout
+    assert "Using github token from GITHUB_TOKEN" in result.stderr
+    assert GITHUB_TOKEN not in result.output
 
 
 def test_release_latest_from_url_is_stable() -> None:

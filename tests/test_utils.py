@@ -2971,6 +2971,57 @@ def test_desktop_exec_value_escapes_special_characters() -> None:
     )
 
 
+def test_desktop_entry_with_icon_and_window_metadata(monkeypatch) -> None:
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    metadata = utils.ShortcutMetadata(
+        icon_path=Path("/apps/100% tool/v1/.gitnest-icon.png"),
+        icon_source="appimage",
+        startup_wm_class="Tool Win",
+        categories="Office;Graphics",
+    )
+
+    text, executable = utils._shortcut_text("tool", Path("/apps/100% tool/v1/Tool.AppImage"), metadata)
+
+    assert not executable
+    assert text == (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=tool\n"
+        'Exec="/apps/100%% tool/v1/Tool.AppImage"\n'
+        "Icon=/apps/100% tool/v1/.gitnest-icon.png\n"
+        "Terminal=false\n"
+        "StartupWMClass=Tool Win\n"
+        "Categories=Office;Graphics;\n"
+    )
+
+
+def test_desktop_entry_without_metadata_keeps_the_default_category(monkeypatch) -> None:
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+
+    text, _executable = utils._shortcut_text("tool", Path("/apps/tool/bin/tool"))
+
+    assert text == (
+        "[Desktop Entry]\nType=Application\nName=tool\nExec=\"/apps/tool/bin/tool\"\nTerminal=false\nCategories=Utility;\n"
+    )
+
+
+def test_desktop_entry_icon_escapes_backslashes_only(monkeypatch) -> None:
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    metadata = utils.ShortcutMetadata(icon_path=Path("/a b/back\\slash/50%.svg"), icon_source="option")
+
+    text, _executable = utils._shortcut_text("tool", Path("/a b/tool"), metadata)
+
+    assert "Icon=/a b/back\\\\slash/50%.svg\n" in text
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_command_shortcuts_ignore_icon_metadata(monkeypatch, platform) -> None:
+    monkeypatch.setattr(utils.sys, "platform", platform)
+    metadata = utils.ShortcutMetadata(icon_path=Path("/x/icon.png"), icon_source="option", startup_wm_class="X")
+
+    assert utils._shortcut_text("tool", Path("/x/tool"), metadata) == utils._shortcut_text("tool", Path("/x/tool"))
+
+
 def test_uninstall_keeps_launchers_replaced_by_another_tool(monkeypatch, tmp_path) -> None:
     app_dir = tmp_path / "apps"
     link = tmp_path / "bin" / "tool"
@@ -3208,3 +3259,178 @@ def test_dry_run_update_reports_the_recorded_channel(monkeypatch, tmp_path) -> N
     report = resolve_install_url("github/apple/swift-protobuf", update=True).report()
 
     assert (report["release"], report["channel"]) == ("v2.0.0-rc1", "prerelease")
+
+
+# --- name-only links ----------------------------------------------------------------
+
+SCRIPT = b"#!/bin/sh\nexit 0\n"
+
+
+def _launcher(tmp_path: Path, name: str) -> Path:
+    return tmp_path.joinpath("bin", name)
+
+
+def test_name_only_link_runs_a_versioned_appimage(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "Joplin-3.7.24.AppImage")
+    path.write_bytes(b"appimage")
+    _linux_launcher_env(monkeypatch, app_dir)
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    result = install(path, links=(("joplin", None),))
+
+    assert result.link_paths == (_launcher(tmp_path, "joplin"),)
+    assert _launcher(tmp_path, "joplin").resolve() == path.resolve()
+    assert result.shortcut_paths == (_desktop_path(tmp_path, "joplin"),)
+    assert _desktop_path(tmp_path, "joplin").exists()
+    [record] = _records(app_dir)
+    assert record["executable_paths"] == [str(path.resolve())]
+
+
+def test_name_only_link_prefers_the_executable_named_like_it(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "nvim.tar.gz")
+    _tar_archive(
+        archive_path,
+        {
+            "nvim/bin/nvim": b"\x7fELF",
+            "nvim/lib/nvim/parser/c.so": b"\x7fELF",
+            "nvim/lib/nvim/parser/lua.so": b"\x7fELF",
+            "nvim/share/doc.txt": b"doc",
+        },
+        modes={"nvim/bin/nvim": 0o755, "nvim/lib/nvim/parser/c.so": 0o755, "nvim/lib/nvim/parser/lua.so": 0o755},
+    )
+    _linux_launcher_env(monkeypatch, app_dir)
+
+    result = install(archive_path, links=(("nvim", None),))
+
+    executable = archive_path.parent.joinpath("bin", "nvim").resolve()
+    assert result.executable_paths == (executable,)
+    assert _launcher(tmp_path, "nvim").resolve() == executable
+
+
+def test_name_only_link_ignores_windows_executable_suffixes_and_case(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(archive_path, {"tool/RG.exe": b"MZ", "tool/helper.cmd": b"@echo off", "tool/doc.txt": b"doc"})
+    _linux_launcher_env(monkeypatch, app_dir)
+
+    result = install(archive_path, links=(("rg", None),))
+
+    executable = archive_path.parent.joinpath("RG.exe").resolve()
+    assert result.executable_paths == (executable,)
+    assert _launcher(tmp_path, "rg").resolve() == executable
+
+
+def test_name_only_links_resolve_each_on_its_own(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "uv.tar.gz")
+    _tar_archive(archive_path, {"uv/uv": SCRIPT, "uv/uvx": SCRIPT})
+    _linux_launcher_env(monkeypatch, app_dir)
+
+    install(archive_path, links=(("uv", None), ("uvx", None)))
+
+    destination = archive_path.parent
+    assert _launcher(tmp_path, "uv").resolve() == destination.joinpath("uv").resolve()
+    assert _launcher(tmp_path, "uvx").resolve() == destination.joinpath("uvx").resolve()
+
+
+def test_name_only_and_name_path_links_combine(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(archive_path, {"tool/bin/tool": SCRIPT, "tool/libexec/helper": SCRIPT})
+    _linux_launcher_env(monkeypatch, app_dir)
+
+    result = install(archive_path, links=(("tool", None), ("helper", "libexec/helper")))
+
+    destination = archive_path.parent
+    assert result.link_paths == (_launcher(tmp_path, "tool"), _launcher(tmp_path, "helper"))
+    assert _launcher(tmp_path, "tool").resolve() == destination.joinpath("bin", "tool").resolve()
+    assert _launcher(tmp_path, "helper").resolve() == destination.joinpath("libexec", "helper").resolve()
+
+
+@pytest.mark.parametrize(
+    ("files", "message"),
+    [
+        ({"tool/bin/a": SCRIPT, "tool/bin/b": SCRIPT}, r"no executable is named tool .*: bin/a, bin/b\."),
+        ({"tool/README": b"text"}, r"no executable was detected"),
+    ],
+)
+def test_unresolvable_name_only_link_changes_nothing(monkeypatch, tmp_path, files, message) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(archive_path, files)
+    _linux_launcher_env(monkeypatch, app_dir)
+
+    with pytest.raises(ValueError, match=message) as excinfo:
+        install(archive_path, links=(("tool", None),))
+
+    assert "launcher 'tool'" in str(excinfo.value)
+    assert "--link NAME:PATH" in str(excinfo.value)
+    assert not _launcher(tmp_path, "tool").exists()
+    assert not _desktop_path(tmp_path, "tool").exists()
+    assert sorted(path.name for path in archive_path.parent.iterdir()) == ["tool.zip"]
+    assert not (app_dir / "installs.yaml").exists()
+
+
+def test_name_only_link_with_two_matching_executables_fails(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    archive_path = _downloaded_path(app_dir, "tool.zip")
+    _zip_archive(archive_path, {"tool/rg": SCRIPT, "tool/rg.exe": b"MZ"})
+    _linux_launcher_env(monkeypatch, app_dir)
+
+    with pytest.raises(ValueError, match=r"several executables are named rg .*: rg, rg\.exe\."):
+        install(archive_path, links=(("rg", None),))
+
+
+def test_windows_installer_ignores_name_only_links(monkeypatch, tmp_path) -> None:
+    _pin_host(monkeypatch, "windows")
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool-setup.exe")
+    path.write_bytes(b"MZ")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(utils.subprocess, "Popen", lambda command: commands.append(command) or _Process(pid=1, exit_code=0))
+    monkeypatch.setattr(utils, "_snapshot_installed_programs", lambda: set())
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(path, links=(("app", None),))
+
+    assert result.kind == "windows_installer"
+    assert commands == [[str(path)]]
+    assert result.link_paths == ()
+    assert not _launcher(tmp_path, "app").exists()
+
+
+def test_pipx_install_ignores_name_only_links(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool-1.0-py3-none-any.whl")
+    path.write_bytes(b"wheel")
+    monkeypatch.setattr(utils, "_run_process_output", lambda command: (10, 0, "installed package tool 1.0"))
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    result = install(path, pipx=True, links=(("app", None),))
+
+    assert result.kind == "pipx"
+    assert result.link_paths == ()
+    assert not _launcher(tmp_path, "app").exists()
+
+
+@responses.activate
+def test_install_from_url_resolves_name_only_links(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    assets = {
+        "ripgrep-x86_64-unknown-linux-musl.tar.gz": _tar_bytes(
+            tmp_path, {"ripgrep/rg": SCRIPT, "ripgrep/complete/rg.bash": b"complete"}
+        )
+    }
+    _serve_release("releases/latest", "v1.0.0", assets)
+
+    result = install_from_url("github/apple/swift-protobuf", links=[("rg", None)])
+
+    executable = app_dir.joinpath("github", "apple", "swift-protobuf", "v1.0.0", "rg").resolve()
+    assert result.install is not None
+    assert result.install.link_paths == (_launcher(tmp_path, "rg"),)
+    assert _launcher(tmp_path, "rg").resolve() == executable
+    assert _records(app_dir)[0]["executable_paths"] == [str(executable)]

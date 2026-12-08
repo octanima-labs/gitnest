@@ -93,6 +93,8 @@ release = gitnest.Github(owner="astral-sh", repo="uv").get_latest_release()
 Set a `github.token` to raise the API rate limit (60 requests per hour without one) and
 to reach private repositories; add entries for GitHub Enterprise or self-managed GitLab
 servers; choose preferred asset kinds per OS; move `APP_DIR` or the launcher directory.
+`GH_TOKEN`/`GITHUB_TOKEN` (github.com) and `GITLAB_TOKEN` (gitlab.com) take precedence
+over the file, as with `gh` and `glab`; no variable applies to other instances.
 
 ## Safety
 

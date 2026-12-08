@@ -294,6 +294,8 @@ def test_config_help_describes_custom_providers(capsys) -> None:
     out = " ".join(capsys.readouterr().out.split())
     for text in ("api_url", "NAME.token", "GitHub Enterprise", "url/api/v3", "web and API hosts"):
         assert text in out
+    for text in ("GH_TOKEN", "GITHUB_TOKEN (github.com only)", "GITLAB_TOKEN (gitlab.com only)", "take precedence"):
+        assert text in out
 
 
 def test_track_enterprise_commit_ids(monkeypatch, capsys) -> None:
@@ -658,6 +660,7 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         new_tag: str | None,
         install_id: str | None,
         origin: str | None = None,
+        icon: str | None = None,
     ) -> InstallInfo:
         called["path"] = path
         called["keep_source"] = keep_source
@@ -733,6 +736,7 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
         new_tag: str | None,
         install_id: str | None,
         origin: str | None = None,
+        icon: str | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -815,6 +819,7 @@ def test_install_command_passes_link_specs(monkeypatch, tmp_path) -> None:
         new_tag: str | None,
         install_id: str | None,
         origin: str | None = None,
+        icon: str | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -887,6 +892,7 @@ def test_install_command_passes_no_links(monkeypatch, tmp_path) -> None:
         new_tag: str | None,
         install_id: str | None,
         origin: str | None = None,
+        icon: str | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -950,6 +956,7 @@ def test_install_command_passes_venv(monkeypatch, tmp_path) -> None:
         new_tag: str | None,
         install_id: str | None,
         origin: str | None = None,
+        icon: str | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -1009,6 +1016,7 @@ def test_install_command_passes_pipx_options(monkeypatch, tmp_path) -> None:
         new_tag: str | None,
         install_id: str | None,
         origin: str | None = None,
+        icon: str | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -1044,11 +1052,66 @@ def test_install_command_passes_pipx_options(monkeypatch, tmp_path) -> None:
     }
 
 
-def test_install_command_rejects_invalid_link(capsys) -> None:
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("joplin", ("joplin", None)),
+        ("a:b", ("a", "b")),
+        ("rg:C:\\tools\\rg.exe", ("rg", "C:\\tools\\rg.exe")),
+    ],
+)
+def test_parse_link_accepts_a_name_with_or_without_a_path(value: str, expected: tuple[str, str | None]) -> None:
+    assert cli._parse_link(value) == expected
+
+
+@pytest.mark.parametrize("value", ["a:", ":b", ":"])
+def test_install_command_rejects_invalid_link(capsys, value: str) -> None:
     with pytest.raises(SystemExit) as exc:
-        cli.main(["install", "--link", "Toolbox", "tool.zip"])
+        cli.main(["install", "--link", value, "tool.zip"])
     assert exc.value.code == 1
-    assert "name:PATH" in capsys.readouterr().err
+    assert "NAME or NAME:PATH" in capsys.readouterr().err
+
+
+def test_install_command_passes_name_only_links(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_install(path: str, **kwargs: object) -> InstallInfo:
+        called["links"] = kwargs["links"]
+        return InstallInfo(
+            source_path=Path(path), destination=tmp_path / "apps", extracted_paths=(), kind="archive", keep_source=False
+        )
+
+    monkeypatch.setattr(cli, "install", fake_install)
+
+    cli.main(["install", "-l", "tool", "--link", "helper:libexec/helper", "tool.zip"])
+
+    assert called["links"] == (("tool", None), ("helper", "libexec/helper"))
+
+
+def test_link_help_shows_the_optional_path(capsys) -> None:
+    for command in ("install", "switch"):
+        with pytest.raises(SystemExit):
+            cli.main([command, "--help"])
+        out = " ".join(capsys.readouterr().out.split())
+        assert "--link NAME[:PATH]" in out
+
+
+def test_icon_help_describes_detection_and_scope(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["install", "--help"])
+    install_help = " ".join(capsys.readouterr().out.split())
+    with pytest.raises(SystemExit):
+        cli.main(["switch", "--help"])
+    switch_help = " ".join(capsys.readouterr().out.split())
+
+    assert "--icon PATH" in install_help
+    assert "--appimage-extract" in install_help
+    assert "share/icons/hicolor" in install_help
+    assert "updates keep an --icon image" in install_help
+    assert "Windows and macOS shortcuts carry no icon" in install_help
+    assert "--icon PATH" in switch_help
+    assert "with the active TAG it only rewrites its shortcuts" in switch_help
+    assert "ignored with a note on Windows and macOS" in switch_help
 
 
 def test_install_command_rejects_link_with_no_links(capsys) -> None:
@@ -1118,6 +1181,7 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
         new_tag: str | None,
         install_id: str | None,
         origin: str | None = None,
+        icon: str | None = None,
     ) -> UpdateInfo:
         called.update(
             {
@@ -1491,7 +1555,8 @@ def test_config_command_opens_editor_and_prints_path(monkeypatch, capsys, tmp_pa
     config_path = tmp_path / "conf.yaml"
 
     class FakeConf:
-        _path = config_path
+        path = config_path
+        system_paths = (tmp_path / "missing" / "conf.yaml",)
 
         def edit_file(self) -> FakeConf:
             called["opened"] = True
@@ -1510,7 +1575,8 @@ def test_config_command_prints_yaml_metadata(monkeypatch, capsys, tmp_path) -> N
     config_path = tmp_path / "conf.yaml"
 
     class FakeConf:
-        _path = config_path
+        path = config_path
+        system_paths = ()
 
         def edit_file(self) -> FakeConf:
             called["opened"] = True
@@ -1523,7 +1589,32 @@ def test_config_command_prints_yaml_metadata(monkeypatch, capsys, tmp_path) -> N
     assert called == {"opened": True}
     assert yaml.safe_load(capsys.readouterr().out) == {
         "path": str(config_path),
+        "system_paths": [],
     }
+
+
+def test_config_command_reports_existing_system_files(monkeypatch, capsys, tmp_path) -> None:
+    site = tmp_path / "etc-xdg" / "gitnest" / "conf.yaml"
+    site.parent.mkdir(parents=True)
+    site.write_text("APP_DIR: /opt/apps\n")
+
+    class FakeConf:
+        path = tmp_path / "conf.yaml"
+        system_paths = (site, tmp_path / "other" / "gitnest" / "conf.yaml")
+
+        def edit_file(self) -> FakeConf:
+            return self
+
+    monkeypatch.setattr(cli, "CONF", FakeConf())
+
+    cli.main(["config"])
+    assert capsys.readouterr().err == (
+        f"{INFO} Configuration editor closed: {tmp_path / 'conf.yaml'}\n"
+        f"{INFO} System configuration (applies below the user file): {site}\n"
+    )
+
+    cli.main(["config", "--yaml"])
+    assert yaml.safe_load(capsys.readouterr().out)["system_paths"] == [str(site)]
 
 
 def _download_install_info(tmp_path: Path, *, reused: bool = False, update: bool = False) -> DownloadInstallInfo:
@@ -2239,6 +2330,25 @@ def test_verbose_shows_requested_urls(monkeypatch, capsys) -> None:
     assert "GET https://api.github.com/repos/apple/swift-protobuf/releases/latest" in capsys.readouterr().err
 
 
+def test_verbose_names_the_token_source_without_the_value(monkeypatch, capsys) -> None:
+    sent: list[object] = []
+
+    def fake_get(self, url, **kwargs):
+        sent.append(kwargs["auth"].token)
+        raise requests.ConnectionError("offline")
+
+    monkeypatch.setattr(requests.Session, "get", fake_get)
+    monkeypatch.setenv("GH_TOKEN", "ghp-very-secret")
+
+    with pytest.raises(SystemExit):
+        cli.main(["-v", "release", "latest", "github/astral-sh/uv"])
+
+    out, err = capsys.readouterr()
+    assert sent == ["ghp-very-secret"]
+    assert "Using github token from GH_TOKEN" in err
+    assert "ghp-very-secret" not in out + err
+
+
 @pytest.mark.parametrize("argv", [["-q", "-v", "list"], ["-q", "list", "-v"], ["list", "--quiet", "--verbose"]])
 def test_quiet_and_verbose_together_is_a_usage_error(argv, capsys) -> None:
     with pytest.raises(SystemExit) as exc:
@@ -2530,7 +2640,7 @@ def test_switch_command_passes_options_and_reports_the_active_version(monkeypatc
 
     assert called == {
         "name": "swift-protobuf", "tag": "v2.0.0", "install_id": "new", "links": (("tool", "bin/tool"),),
-        "choose_links": None,
+        "choose_links": None, "icon": None,
     }
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -2549,6 +2659,15 @@ def test_switch_command_asks_for_launchers_only_on_a_terminal(monkeypatch, tmp_p
     assert called["links"] is None
 
 
+def test_switch_command_passes_name_only_links(monkeypatch, tmp_path) -> None:
+    called: dict[str, object] = {}
+    monkeypatch.setattr(cli, "switch", lambda name, tag, **kwargs: called.update(kwargs) or _switch_info(tmp_path))
+
+    cli.main(["switch", "joplin", "v3.7.24", "-l", "joplin"])
+
+    assert called["links"] == (("joplin", None),)
+
+
 def test_switch_command_prints_yaml(monkeypatch, capsys, tmp_path) -> None:
     monkeypatch.setattr(cli, "switch", lambda name, tag, **kwargs: _switch_info(tmp_path))
 
@@ -2557,7 +2676,7 @@ def test_switch_command_prints_yaml(monkeypatch, capsys, tmp_path) -> None:
     assert yaml.safe_load(capsys.readouterr().out) == {
         "provider": "github", "owner": "apple", "repo": "swift-protobuf", "tag": "v2.0.0", "install_id": "new",
         "previous_tag": "v1.0.0", "previous_install_id": "old", "link_paths": [str(tmp_path / "bin" / "tool")],
-        "shortcut_paths": [str(tmp_path / "tool.desktop")], "notes": [],
+        "shortcut_paths": [str(tmp_path / "tool.desktop")], "notes": [], "icon_path": None, "icon_source": None,
     }
 
 

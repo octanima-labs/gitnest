@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gitnest"
-version = "0.5.1"
+version = "0.6.0"
 description = "Grab the release. Give it a home."
 readme = "README.md"
 license = "MIT"
@@ -36,7 +36,7 @@ dependencies = [
   "PyYAML",
   "requests",
   "rich",
-  "confease==7.0.0",
+  "confease>=8,<9",
   "textual>=8,<9",
 ]
 

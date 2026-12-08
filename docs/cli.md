@@ -36,11 +36,11 @@ gitnest release latest PROVIDER/OWNER/REPO|URL
 gitnest release get PROVIDER/OWNER/REPO/TAG|URL
 
 gitnest download [SELECTION] TARGET
-gitnest install -D|--download [SELECTION] [-k|--keep-source] [-l|--link NAME:PATH ... | --no-links] TARGET
+gitnest install -D|--download [SELECTION] [-k|--keep-source] [-l|--link NAME[:PATH] ... | --no-links] TARGET
 gitnest install --update -D|--download [SELECTION] [--tag TAG] [--id ID] TARGET
-gitnest install [-k|--keep-source] [-l|--link NAME:PATH ... | --no-links] PATH
+gitnest install [-k|--keep-source] [-l|--link NAME[:PATH] ... | --no-links] PATH
 gitnest install -u|--untrusted --from PROVIDER/OWNER/REPO/TAG [--origin TEXT] \
-  [-l|--link NAME:PATH ... | --no-links] PATH
+  [-l|--link NAME[:PATH] ... | --no-links] PATH
 gitnest install --venv PATH PATH_TO_WHEEL.whl
 gitnest install --pipx [--suffix SUFFIX] PATH
 gitnest install --update [-k|--keep-source] [--tag TAG] [--id ID] PATH
@@ -48,7 +48,7 @@ gitnest install --update --untrusted --from PROVIDER/OWNER/REPO/NEW_TAG \
   [--origin TEXT] [--tag TAG] [--id ID] PATH
 gitnest install --confirm [-k|--keep-source] [--untrusted --from PROVIDER/OWNER/REPO/TAG] PACKAGE.deb|PACKAGE.rpm
 gitnest uninstall [-k|--keep-source] [-y|--yes] [--tag TAG] [--id ID] [--confirm] NAME
-gitnest switch [--id ID] [-l|--link NAME:PATH ...] NAME TAG
+gitnest switch [--id ID] [-l|--link NAME[:PATH] ...] NAME TAG
 gitnest list [-i|--installed]
 gitnest clean [--dry-run] [-y|--yes] [NAME [--tag TAG]]
 
@@ -74,6 +74,14 @@ URL, never a selector. `get` needs a tag (`github/OWNER/REPO/TAG`, or a URL such
 `/releases/tag/TAG` or `/tree/TAG`) and matches it exactly (`v1.2.0` is not
 `1.2.0`); `list` and `latest` take the repository only. `track` takes commit
 URLs, or commit IDs with `--repo PROVIDER/OWNER/REPO`.
+
+`-l/--link NAME:PATH` names a launcher and the executable it runs (`PATH` inside
+the installed version). `-l NAME` alone lets gitnest pick the executable: the
+one named `NAME`, ignoring case, `.AppImage`, and Windows suffixes such as
+`.exe`, else the only one detected. So `gitnest install -D github/BurntSushi/ripgrep -l rg`
+links `rg` on Linux and macOS and `rg.exe` on Windows. When neither rule picks
+exactly one, the install fails listing the executables; pass `NAME:PATH` then.
+`switch -l` accepts both forms. See [Launchers and PATH](installing.md#launchers-and-path).
 
 `--yaml` also works before the top-level command (`gitnest --yaml list`). The
 documented fields of every YAML document, their stability rule, and the exit

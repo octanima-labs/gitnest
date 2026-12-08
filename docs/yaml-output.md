@@ -215,6 +215,8 @@ and exactly one of `install`, `update`, or `handoff`.
 | `package_version` | string or null | System package version |
 | `package_manager` | string or null | `apt`, `dnf`, or `zypper` |
 | `venv` | path or null | Virtual environment of a `python_wheel` install |
+| `icon_path` | path or null | Icon of the Linux user-menu shortcuts this install created; `null` without one (see [Shortcut icons](installing.md#shortcut-icons)) |
+| `icon_source` | string or null | `appimage`, `archive`, or `option` (`--icon`); `null` without an icon |
 
 ## Update result
 
@@ -226,7 +228,7 @@ and exactly one of `install`, `update`, or `handoff`.
 | `owner` | string | Owner; nested groups joined with `/` |
 | `repo` | string | Repository |
 | `new_tag` | string | Installed tag |
-| `install` | mapping | The new version's [Install result](#install-result); its launchers come through `switch` |
+| `install` | mapping | The new version's [Install result](#install-result); its launchers and shortcut icon come through `switch` |
 | `switch` | mapping or null | The [Switch result](#switch-result) that made the new version active; `null` when nothing switched (`--no-links`, no active version, or a pipx update) |
 | `removed` | list | Versions the update removed, each a [Removed version](#removed-version): the oldest beyond `KEEP_VERSIONS`, or the replaced pipx version |
 | `notes` | list of strings | Update notes |
@@ -247,6 +249,8 @@ and exactly one of `install`, `update`, or `handoff`.
 | `link_paths` | list of paths | Launchers the active version owns |
 | `shortcut_paths` | list of paths | User-menu shortcuts the active version owns |
 | `notes` | list of strings | Switch notes |
+| `icon_path` | path or null | Icon the active version's Linux shortcuts show; `null` without one |
+| `icon_source` | string or null | `appimage`, `archive`, or `option`; `null` without an icon |
 
 ## Uninstall result
 
@@ -363,3 +367,4 @@ A downloaded tag directory, or an installed record.
 | Key | Type | Description |
 |---|---|---|
 | `path` | path or null | The user configuration file |
+| `system_paths` | list of paths | Existing read-only system configuration files, most important first; their values apply below the user file |
