@@ -52,6 +52,29 @@ install(download, links=[('tool', 'bin/tool')], icon='share/pixmaps/tool.svg')
 switch('repo', 'v1.0.0', icon='~/Pictures/tool.png')  # also for the active version
 ```
 
+Handoffs and failures are part of the results. `install_from_url` returns a
+`DownloadInstallInfo` whose `handoff` (a `HandoffInfo`) is set, and nothing recorded, when
+the selected file is a `.deb`/`.rpm` or a Windows installer: `handoff.kind` is
+`system_package` or `windows_installer`. gitnest never runs either; run the step yourself
+(for an installer, `handoff.installer_command` or the installer with your own arguments)
+and then record it with `confirm_system_package` or `confirm_windows_installer`. A pip or
+pipx run that fails raises `InstallFailedError` (a `RuntimeError` whose `info` is the
+failed attempt's `InstallInfo`), records nothing, and keeps the source:
+
+```python
+from gitnest import InstallFailedError, confirm_windows_installer, install_from_url
+
+result = install_from_url('github/laurent22/joplin/*Setup*.exe')
+if result.handoff is not None and result.handoff.kind == 'windows_installer':
+    run_my_installer(result.download.path, '/S')            # silent switches you know for this app
+    confirm_windows_installer(result.download.path, program='joplin',
+                              origin=result.download.source_url)  # Windows only; verified: True
+try:
+    install_from_url('github/owner/tool/.whl', pipx=True)
+except InstallFailedError as error:
+    print(error, error.info.exit_code)  # the pipx command, its exit code, and the kept source
+```
+
 Library calls print nothing and show no progress. gitnest reports its steps through
 the standard `logging` module under the `gitnest` logger (a `NullHandler` keeps it
 silent by default); configure logging to see them.

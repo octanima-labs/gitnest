@@ -62,8 +62,12 @@ class InstallMetadata:
     process_id: int | None = None
     exit_code: int | None = None
     success_verified: bool = False
-    verified_paths: tuple[Path, ...] = ()
-    installed_programs: tuple[str, ...] = ()
+    verified: bool | None = None
+    """For ``windows_installer`` records: ``True`` when ``--program`` matched an installed program,
+    ``False`` when recorded on acknowledgment alone. Other kinds and older records load with ``None``."""
+    programs: list[dict[str, Any]] | None = None
+    """For verified ``windows_installer`` records: the matched programs as ``{name, version}``
+    mappings; ``None`` otherwise and in older records."""
     selection: dict[str, Any] | None = None
     """Asset selection inputs for installs downloaded by ``install -D``; ``None`` otherwise."""
     package_name: str | None = None
@@ -316,8 +320,8 @@ def _install_metadata_model(metadata: InstallMetadata) -> dict[str, Any]:
         "process_id": metadata.process_id,
         "exit_code": metadata.exit_code,
         "success_verified": metadata.success_verified,
-        "verified_paths": _paths(metadata.verified_paths),
-        "installed_programs": list(metadata.installed_programs),
+        "verified": metadata.verified,
+        "programs": metadata.programs,
         "selection": metadata.selection,
         "package_name": metadata.package_name,
         "package_version": metadata.package_version,

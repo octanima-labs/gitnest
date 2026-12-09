@@ -71,10 +71,11 @@ Actions install exactly the checked asset; if the release changed since the chec
 new check. A new install asks which executables get launchers, as the CLI does;
 choosing none installs without launchers. Downloads show size and speed and can be
 cancelled with Escape or Cancel, leaving no partial file and no record; extraction
-and running processes are shown but cannot be cancelled. The output of pip, pipx,
-and installers goes to the Messages pane. A `.deb` or `.rpm` is downloaded and the
-panel shows the install-and-confirm command, with Copy and Confirm install (which
-records the package once the package manager installed it); gitnest never runs `sudo`.
+and running processes are shown but cannot be cancelled. The output of pip and pipx
+goes to the Messages pane. A `.deb`, an `.rpm`, or a Windows installer is downloaded
+and the panel shows the install-and-confirm command, with Copy and Confirm install
+(which records the package once the package manager installed it, or the installer once
+you ran it, as not verified); gitnest never runs `sudo` or installers.
 Results and failures (with the kept download and the retry command) appear in the
 panel, and the app list then selects the app.
 

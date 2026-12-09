@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-09
+
+### Breaking Changes
+
+- gitnest never runs Windows installers (`.msi` files, and `.exe` files whose name contains `setup`, `installer`, or `install`). `gitnest install -D` downloads a selected installer and prints a PowerShell handoff, `Start-Process -Wait -FilePath 'PATH'; gitnest install --confirm 'PATH' --origin 'URL'` (`msiexec /i` for `.msi`), exits 0, and records nothing, as it does for `.deb`/`.rpm`. `gitnest install PATH` for a local installer exits 1 with the same command. Installers started with no arguments waited for clicks and hung in sessions without a desktop (SSH, CI, front ends); front ends now run them with their own arguments and then confirm. The library's `install(..., expected_paths=)` parameter is gone, and `InstallInfo` lost the informational `verified_paths` and `installed_programs` fields.
+- Windows installers are selected only on request: `--ext .msi`/`.exe`, an extension or pattern selector such as `'github/OWNER/REPO/*Setup*.exe'`, an exact asset URL, or `assets.windows.preferred_extensions` (`--asset-name` alone does not request them). Otherwise `-D` and `gitnest download` choose among archives, standalone executables, and wheels, and `--dry-run` lists each excluded installer with how to request it. For example, `gitnest install -D github/laurent22/joplin` on Windows now selects `JoplinPortable.exe` instead of failing as ambiguous. Some portable apps keep their data next to the executable, inside the version directory; request the setup for the installed app.
+- An install that records nothing and is not a handoff fails: a pip or pipx run that exits with an error (or cannot start) now exits 1 with no `--yaml` document, naming the command and its exit code and keeping the source, instead of exiting 0. After `-D`, the error also shows the kept download and a retry command that repeats `--pipx`, `--suffix`, and `--venv`; a failed pipx update says that the previous version was already removed. The library raises the new `gitnest.InstallFailedError`.
+
+### Added
+
+- `gitnest install --confirm PATH` for a Windows installer (Windows only) records a `windows_installer` install on the caller's acknowledgment, with `verified: false` and a note; `--program NAME` records it only when Windows lists an installed program whose name contains `NAME` (any case), with the matched names and versions. Confirming replaces earlier installer records of the repository. Library: `gitnest.confirm_windows_installer()` and `gitnest.InstalledProgram`.
+- The `handoff` mapping gains `kind` (`system_package` or `windows_installer`) and `installer_command`; its `package_manager` is `null` for Windows installers. Install results and list items gain `verified` and `programs`; `gitnest list --installed` shows `verified`/`unverified`. YAML schema unchanged.
+- The terminal UI's install panel shows the installer handoff with Copy and Confirm install, as for system packages.
+
+### Changed
+
+- Uninstalling a Windows installer record notes that the program must be removed from Windows Settings, naming it when `--program` recorded it.
+- On Windows, commands in messages (failed pip/pipx runs, `Running:` lines, retry hints, the venv `pip uninstall` note) are PowerShell lines: arguments are single-quoted only when needed (`'` doubled) and a quoted program gets the `&` call operator, so they paste into PowerShell as shown.
+
 ## [0.6.0] - 2026-12-08
 
 ### Added

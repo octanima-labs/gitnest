@@ -1497,6 +1497,8 @@ def test_list_command_prints_grouped_yaml(monkeypatch, capsys, tmp_path) -> None
                                                 "package_manager": None,
                                                 "origin": "https://sourceforge.net/projects/tool/files/tool.zip",
                                                 "active": False,
+                                                "verified": None,
+                                                "programs": [],
                                             }
                                         ],
                                     }
@@ -1830,10 +1832,12 @@ def test_install_download_handoff_yaml(monkeypatch, capsys, tmp_path) -> None:
     payload = yaml.safe_load(capsys.readouterr().out)
     assert set(payload) == {"download", "handoff"}
     assert payload["handoff"] == {
+        "kind": "system_package",
         "package_manager": "apt",
         "command": info.handoff.command,
         "confirm_command": info.handoff.confirm_command,
         "package_name": None,
+        "installer_command": None,
     }
 
 

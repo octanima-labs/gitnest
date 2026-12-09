@@ -82,7 +82,7 @@ from .remotes import (
     require_release_support,
     tag_dir_name,
 )
-from . import platforms, syspkg, ui
+from . import installers, platforms, syspkg, ui
 
 log = logging.getLogger(__name__)
 
@@ -94,7 +94,6 @@ INSTALL_APP_BUNDLE = "app_bundle"
 INSTALL_PYTHON_WHEEL = "python_wheel"
 INSTALL_PIPX = "pipx"
 INSTALL_SYSTEM_PACKAGE = "system_package"
-INSTALLER_NAME_MARKERS = ("setup", "installer", "install")
 WINDOWS_EXECUTABLE_SUFFIXES = {".exe", ".bat", ".cmd", ".ps1"}
 PIPX_EXTENSIONS = [".tar", ".tgz", ".tar.gz", ".zip", ".whl"]
 EXTRACT_CHUNK_SIZE = 1024 * 1024
@@ -152,6 +151,32 @@ class ShortcutMetadata:
         record.data["categories"] = self.categories
 
 
+class InstallFailedError(RuntimeError):
+    """An install whose pip or pipx run failed (non-zero exit code, or the tool could not start).
+
+    Nothing was recorded and the source file was kept, so the install can be retried from it.
+    The message names the command and its exit code; ``info`` is the result of the failed
+    attempt (``exit_code`` is ``None`` when the tool could not start). Handoffs of system
+    packages and Windows installers are successes and never raise it. The CLI reports it as a
+    command failure (exit status 1, no ``--yaml`` document).
+    """
+
+    def __init__(self, info: InstallInfo) -> None:
+        reason = info.notes[0] if info.notes else f"exit code {info.exit_code}"
+        super().__init__(f"Install of {info.source_path.name} failed: {reason}. The source was kept: {info.source_path}")
+        self.info = info
+
+
+@dataclass(frozen=True)
+class InstalledProgram:
+    """A program Windows lists as installed (Settings > Apps), from the uninstall registry keys."""
+
+    name: str
+    """``DisplayName``."""
+    version: str | None = None
+    """``DisplayVersion``, or ``None`` when the entry has none."""
+
+
 @dataclass(frozen=True)
 class InstallInfo:
     """Result of :func:`install` and :func:`confirm_system_package`: what one install did.
@@ -161,7 +186,7 @@ class InstallInfo:
     ``APP_DIR/PROVIDER/OWNER/REPO/TAG`` directory; ``link_paths`` and ``shortcut_paths`` are the
     launchers and user-menu shortcuts created for ``executable_paths``. Fields listed in the
     "Install result" table of the YAML reference belong to the CLI ``--yaml`` contract; the
-    others (``process_id``, ``verified_paths``, ``installed_programs``) are informational.
+    others (``process_id``) are informational.
     """
 
     source_path: Path
@@ -177,8 +202,13 @@ class InstallInfo:
     process_id: int | None = None
     exit_code: int | None = None
     success_verified: bool = False
-    verified_paths: tuple[Path, ...] = ()
-    installed_programs: tuple[str, ...] = ()
+    """``True`` for a Windows installer confirmed with ``program`` (``--program``), whose program
+    Windows lists as installed."""
+    verified: bool | None = None
+    """For a ``windows_installer`` record: ``True`` when ``--program`` matched an installed program,
+    ``False`` when it was recorded on acknowledgment alone; ``None`` for other kinds."""
+    programs: tuple[InstalledProgram, ...] = ()
+    """The installed programs ``--program`` matched (name and version); empty otherwise."""
     pipx_name: str | None = None
     """The pipx app (venv) name: the package name plus ``pipx_suffix``, as pipx reports it."""
     pipx_suffix: str | None = None
@@ -327,6 +357,11 @@ class ListItemInfo:
     """Where an installed record's file came from; ``None`` for downloaded-only items."""
     active: bool = False
     """``True`` for an installed version that owns launchers or shortcuts; ``False`` for downloads."""
+    verified: bool | None = None
+    """For a ``windows_installer`` record: ``True`` when ``--program`` verified it, ``False`` when it was
+    recorded on acknowledgment; ``None`` for other kinds and for records of earlier gitnest versions."""
+    programs: tuple[InstalledProgram, ...] = ()
+    """For a verified ``windows_installer`` record: the matched installed programs; empty otherwise."""
 
 
 @dataclass(frozen=True)
@@ -341,21 +376,29 @@ class DownloadInstallInfo:
 
 @dataclass(frozen=True)
 class HandoffInfo:
-    """A system package install or removal left to the user or the calling program.
+    """A system package or Windows installer step left to the user or the calling program.
 
-    Run ``command`` to install (or remove) the package and then confirm, or run the
-    privileged step with your own tooling and then ``confirm_command`` alone. All
-    fields belong to the CLI ``--yaml`` contract.
+    Run ``command`` to install (or remove) and then confirm, or run the step with your own
+    tooling (for a Windows installer, ``installer_command`` or the installer with your own
+    arguments) and then ``confirm_command`` alone. All fields belong to the CLI ``--yaml``
+    contract.
     """
 
-    package_manager: str
-    """``apt``, ``dnf``, or ``zypper``."""
     command: str
-    """The package manager step joined with ``&&`` to ``confirm_command``."""
+    """The whole command line. For a system package, the package manager step joined with ``&&``
+    to ``confirm_command`` (a POSIX shell line); for a Windows installer, ``installer_command``
+    joined with ``;`` to ``confirm_command`` (a PowerShell line)."""
     confirm_command: str
     """The ``gitnest install --confirm`` or ``gitnest uninstall --confirm`` command alone."""
+    kind: str = INSTALL_SYSTEM_PACKAGE
+    """``system_package`` for a ``.deb``/``.rpm``, ``windows_installer`` for a Windows installer."""
+    package_manager: str | None = None
+    """``apt``, ``dnf``, or ``zypper``; ``None`` for a Windows installer."""
     package_name: str | None = None
     """The recorded package name; set for uninstall handoffs, ``None`` for install handoffs."""
+    installer_command: str | None = None
+    """For a Windows installer, the PowerShell ``Start-Process -Wait`` command that runs it and
+    waits; ``None`` for system packages."""
 
 
 @dataclass(frozen=True)
@@ -469,6 +512,11 @@ class InstallSource:
     def system_package(self) -> bool:
         """``True`` for ``.deb``/``.rpm`` files, which install through a handoff and ``--confirm``."""
         return self.kind == INSTALL_SYSTEM_PACKAGE
+
+    @property
+    def windows_installer(self) -> bool:
+        """``True`` for Windows installers, which gitnest never runs: they install through a handoff and ``--confirm``."""
+        return self.kind == INSTALL_WINDOWS_INSTALLER
 
 
 @dataclass(frozen=True)
@@ -616,10 +664,7 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
 
 
 def _windows_kind(path: Path) -> str:
-    if path.name.lower().endswith(".msi"):
-        return INSTALL_WINDOWS_INSTALLER
-    name = path.stem.lower()
-    if any(marker in name for marker in INSTALLER_NAME_MARKERS):
+    if platforms.is_windows_installer_name(path.name):
         return INSTALL_WINDOWS_INSTALLER
     return INSTALL_WINDOWS_EXECUTABLE
 
@@ -634,7 +679,7 @@ def _delete_source(path: Path, *, keep_source: bool) -> bool:
 
 def _run_reported(command: list[str], reporter: ui.Reporter) -> tuple[int, int]:
     """Run ``command`` with stdin closed, passing each output line (stdout and stderr) to ``reporter``."""
-    with ui.spinner(f"Running {shlex.join([Path(command[0]).name, *command[1:]])}"):
+    with ui.spinner(f"Running {_command_line([Path(command[0]).name, *command[1:]])}"):
         process = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,
@@ -648,15 +693,6 @@ def _run_reported(command: list[str], reporter: ui.Reporter) -> tuple[int, int]:
             for line in process.stdout:
                 reporter.process_output(line.rstrip("\r\n"))
         return process.pid, process.wait()
-
-
-def _run_installer(command: list[str]) -> tuple[int, int]:
-    """Run an installer on the terminal, or with its output sent to the reporter when one is installed."""
-    reporter = ui.current_reporter()
-    if reporter is not None:
-        return _run_reported(command, reporter)
-    process = subprocess.Popen(command)
-    return process.pid, process.wait()
 
 
 def _run_process(command: list[str]) -> tuple[int, int]:
@@ -704,8 +740,6 @@ def _parse_pipx_name(output: str) -> str | None:
 
 
 def _install_succeeded(info: InstallInfo) -> bool:
-    if info.kind == INSTALL_WINDOWS_INSTALLER:
-        return info.exit_code == 0 and info.success_verified
     if info.kind in {INSTALL_PYTHON_WHEEL, INSTALL_PIPX}:
         return info.exit_code == 0
     return True
@@ -747,8 +781,10 @@ def _record_successful_install(
             process_id=info.process_id,
             exit_code=info.exit_code,
             success_verified=info.success_verified,
-            verified_paths=info.verified_paths,
-            installed_programs=info.installed_programs,
+            verified=info.verified,
+            programs=[{"name": item.name, "version": item.version} for item in info.programs]
+            if info.verified
+            else None,
             selection=selection.as_record() if selection is not None else None,
             package_name=info.package_name,
             package_version=info.package_version,
@@ -1041,7 +1077,7 @@ def _venv_uninstall_note(record: InstallRecord) -> str:
     python = Path(venv) / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     return (
         f"gitnest does not remove packages from virtual environments: {package} is still installed in {venv}. "
-        f"Remove it with {shlex.quote(str(python))} -m pip uninstall {package}."
+        f"Remove it with {_command_line([str(python), '-m', 'pip', 'uninstall', package])}."
     )
 
 
@@ -1202,8 +1238,26 @@ def _scan_installs(groups: _ListGroups, data: dict[str, Any]) -> None:
                 package_manager=_record_text(record, "package_manager"),
                 origin=_record_text(record, "origin"),
                 active=_is_active(record),
+                verified=_record_verified(record),
+                programs=_record_programs(record),
             ),
         )
+
+
+def _record_verified(record: InstallRecord) -> bool | None:
+    value = record.data.get("verified")
+    return value if isinstance(value, bool) else None
+
+
+def _record_programs(record: InstallRecord) -> tuple[InstalledProgram, ...]:
+    programs = record.data.get("programs")
+    if not isinstance(programs, list):
+        return ()
+    return tuple(
+        InstalledProgram(str(item["name"]), str(item["version"]) if item.get("version") is not None else None)
+        for item in programs
+        if isinstance(item, dict) and item.get("name")
+    )
 
 
 def _interrupted_switch_notes(data: dict[str, Any]) -> tuple[str, ...]:
@@ -1423,35 +1477,25 @@ def _registry_string(key: Any, name: str, registry: Any) -> str | None:
     return None
 
 
-def _installed_program_signature(key: Any, registry: Any) -> str | None:
-    display_name = _registry_string(key, "DisplayName", registry)
-    if display_name is None:
-        return None
-    parts = [display_name]
-    for value_name in ("DisplayVersion", "Publisher", "InstallLocation"):
-        value = _registry_string(key, value_name, registry)
-        if value is not None:
-            parts.append(value)
-    return " | ".join(parts)
+_UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
 
 
-def _snapshot_installed_programs() -> set[str]:
+def _installed_programs() -> tuple[InstalledProgram, ...]:
+    """Return the programs Windows lists as installed, per user and per machine, in both registry views.
+
+    Reads ``DisplayName`` and ``DisplayVersion`` of every uninstall entry under ``HKCU`` and
+    ``HKLM``, in the 64-bit and 32-bit views; entries without a name are skipped and duplicates
+    dropped. Returns nothing outside Windows.
+    """
     if sys.platform != "win32":
-        return set()
-    try:
-        import winreg
-    except ImportError:
-        return set()
+        return ()
+    import winreg
 
-    uninstall_paths = (
-        r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
-        r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-    )
-    programs: set[str] = set()
+    programs: dict[tuple[str, str | None], InstalledProgram] = {}
     for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-        for uninstall_path in uninstall_paths:
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
             try:
-                root_key = winreg.OpenKey(root, uninstall_path)
+                root_key = winreg.OpenKey(root, _UNINSTALL_KEY, 0, winreg.KEY_READ | view)
             except OSError:
                 continue
             with root_key:
@@ -1461,34 +1505,15 @@ def _snapshot_installed_programs() -> set[str]:
                     continue
                 for index in range(subkey_count):
                     try:
-                        subkey_name = winreg.EnumKey(root_key, index)
-                        app_key = winreg.OpenKey(root_key, subkey_name)
+                        app_key = winreg.OpenKey(root_key, winreg.EnumKey(root_key, index), 0, winreg.KEY_READ | view)
                     except OSError:
                         continue
                     with app_key:
-                        signature = _installed_program_signature(app_key, winreg)
-                    if signature is not None:
-                        programs.add(signature)
-    return programs
-
-
-def _resolve_expected_paths(
-    destination: Path,
-    expected_paths: Sequence[str | Path] | None,
-) -> tuple[Path, ...]:
-    if expected_paths is None:
-        return ()
-    resolved: list[Path] = []
-    for expected_path in expected_paths:
-        path = Path(expected_path).expanduser()
-        if not path.is_absolute():
-            path = destination / path
-        resolved.append(path)
-    return tuple(resolved)
-
-
-def _verified_expected_paths(expected_paths: Sequence[Path]) -> tuple[Path, ...]:
-    return tuple(path for path in expected_paths if path.exists())
+                        name = _registry_string(app_key, "DisplayName", winreg)
+                        version = _registry_string(app_key, "DisplayVersion", winreg)
+                    if name is not None:
+                        programs.setdefault((name, version), InstalledProgram(name, version))
+    return tuple(programs.values())
 
 
 def _venv_python(venv: str | Path | None) -> Path:
@@ -2579,6 +2604,41 @@ def _local_package_error(
     return ValueError(f"gitnest does not install system packages. Run:\n  {command}")
 
 
+INSTALLER_HANDOFF_MESSAGE = "gitnest does not run installers"
+
+
+def _installer_handoff(path: Path, context: str | None = None, *, origin: str | None = None) -> HandoffInfo:
+    """Return the handoff of the Windows installer ``path``: run it in PowerShell, wait, then confirm."""
+    return HandoffInfo(
+        kind=INSTALL_WINDOWS_INSTALLER,
+        command=installers.handoff_command(path, context, origin=origin),
+        installer_command=installers.installer_command(path),
+        confirm_command=installers.confirm_command(path, context, origin=origin),
+    )
+
+
+def _local_installer_error(
+    path: Path,
+    *,
+    untrusted: bool,
+    provider: str | None,
+    owner: str | None,
+    repo: str | None,
+    tag: str | None,
+) -> ValueError:
+    """Return the error for installing a local Windows installer, carrying its handoff command."""
+    context: str | None = None
+    if untrusted:
+        context = format_target(provider or "PROVIDER", owner or "OWNER", repo or "REPO", tag or "TAG")
+    else:
+        try:
+            _install_context(path)
+        except ValueError:
+            context = "PROVIDER/OWNER/REPO/TAG"
+    command = _installer_handoff(path, context).command
+    return ValueError(f"{INSTALLER_HANDOFF_MESSAGE}. Run in PowerShell:\n  {command}")
+
+
 def _system_package_uninstall_check(
     record: InstallRecord,
     *,
@@ -2593,6 +2653,7 @@ def _system_package_uninstall_check(
     if not confirm:
         command = syspkg.uninstall_handoff_command(manager, package, record.repo_key, record.id)
         handoff = HandoffInfo(
+            kind=INSTALL_SYSTEM_PACKAGE,
             package_manager=manager,
             command=command,
             confirm_command=syspkg.confirm_uninstall_command(record.repo_key, record.id),
@@ -2614,6 +2675,13 @@ def _system_package_uninstall_check(
             f"run: {syspkg.remove_command(manager, package)}"
         )
     return None
+
+
+def _installer_uninstall_note(record: InstallRecord) -> str:
+    """Say that the program a ``windows_installer`` record installed must be removed from Windows Settings."""
+    names = [item.name for item in _record_programs(record)]
+    subject = ", ".join(names) if names else record.repo
+    return f"gitnest does not run uninstallers: remove {subject} from Windows Settings > Apps."
 
 
 def _check_shared_destination(data: dict[str, Any], record: InstallRecord, *, keep_source: bool) -> None:
@@ -2676,7 +2744,7 @@ def _uninstall_version(
     missing_paths.extend(missing)
 
     if record.data.get("kind") == INSTALL_WINDOWS_INSTALLER:
-        notes.append("System uninstall for Windows installer records is not supported yet.")
+        notes.append(_installer_uninstall_note(record))
     if record.data.get("kind") == INSTALL_PYTHON_WHEEL:
         notes.append(_venv_uninstall_note(record))
 
@@ -3350,17 +3418,21 @@ def _replace_version(
         )
 
     removed = _uninstall_version(data, old_record, keep_source=keep_source)
-    installed, _new_id = _install_local(
-        path,
-        keep_source=keep_source,
-        links=install_links,
-        no_links=no_links,
-        pipx=pipx,
-        pipx_suffix=pipx_suffix,
-        side_by_side=False,
-        retain=False,
-        **install_args,
-    )
+    try:
+        installed, _new_id = _install_local(
+            path,
+            keep_source=keep_source,
+            links=install_links,
+            no_links=no_links,
+            pipx=pipx,
+            pipx_suffix=pipx_suffix,
+            side_by_side=False,
+            retain=False,
+            **install_args,
+        )
+    except Exception as exc:
+        exc.add_note(f"The previous version {old_record.tag} was removed before the new install failed.")
+        raise
     return UpdateInfo(
         provider=context.provider,
         owner=context.owner,
@@ -3383,7 +3455,6 @@ def install(
     tag: str | None = None,
     links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
-    expected_paths: Sequence[str | Path] | None = None,
     venv: str | Path | None = None,
     pipx: bool = False,
     pipx_suffix: str | None = None,
@@ -3421,6 +3492,13 @@ def install(
     raises ``ValueError`` before anything changes (source archives and other names
     without platform tokens fit anywhere); ``ignore_platform`` skips the check.
 
+    gitnest never runs Windows installers or system package managers: a ``.deb``/``.rpm``
+    or a Windows installer (an ``.msi``, or an ``.exe`` whose name contains ``setup``,
+    ``installer``, or ``install``) raises ``ValueError`` whose message carries the handoff
+    command; record it afterwards with :func:`confirm_system_package` or
+    :func:`confirm_windows_installer`. A pip or pipx run that fails raises
+    :class:`InstallFailedError`, records nothing, and keeps the source.
+
     Installing another version of an app that already has an active version (one
     that owns launchers) installs it inactive: without ``links`` it gets no
     launchers and no question is asked, and the notes suggest :func:`switch`.
@@ -3442,8 +3520,9 @@ def install(
         matches, the only offered executable. When neither picks exactly one, ``ValueError``
         lists the offered executables before any launcher is created, and archive installs keep
         the source and remove their extracted files. ``[("rg", None)]`` links ``rg`` on Linux
-        and macOS and ``rg.exe`` on Windows. Kinds that create no launchers (installers, pipx
-        apps, wheels, app bundles, system packages) ignore ``links``.
+        and macOS and ``rg.exe`` on Windows. Kinds that create no launchers (pipx apps, wheels,
+        app bundles) ignore ``links``, and so do the handed-off kinds (Windows installers,
+        system packages).
     :param icon: image the Linux user-menu shortcuts show, instead of the detected one: a path
         relative to the installed version, or an absolute (or ``~``) path, which is copied to
         ``DESTINATION/.gitnest-icon.EXT``. It must be a ``.png``, ``.svg``, or ``.xpm`` file;
@@ -3459,8 +3538,8 @@ def install(
     path = _install_path(source)
     _check_origin(origin)
     if update:
-        if venv is not None or expected_paths is not None:
-            raise ValueError("--venv and expected paths are not supported for updates")
+        if venv is not None:
+            raise ValueError("--venv is not supported for updates")
         return globals()["update"](
             path,
             keep_source=keep_source,
@@ -3493,7 +3572,6 @@ def install(
         tag=tag,
         links=links,
         no_links=no_links,
-        expected_paths=expected_paths,
         venv=venv,
         pipx=pipx,
         pipx_suffix=pipx_suffix,
@@ -3545,7 +3623,8 @@ def check_install_source(
     :func:`gitnest.remotes.parse_from_target` for ``--from`` text). The file name must fit this
     machine unless ``ignore_platform``. ``.deb``/``.rpm`` files report the ``system_package``
     kind: they are recorded with :func:`confirm_system_package` after the package manager
-    installed them.
+    installed them. Windows installers report ``windows_installer``: they are recorded with
+    :func:`confirm_windows_installer` after the user or a front end ran them.
 
     :raises ValueError: with the message :func:`install` would raise.
     """
@@ -3582,7 +3661,6 @@ def _install_local(
     tag: str | None = None,
     links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
-    expected_paths: Sequence[str | Path] | None = None,
     venv: str | Path | None = None,
     pipx: bool = False,
     pipx_suffix: str | None = None,
@@ -3593,8 +3671,10 @@ def _install_local(
     retain: bool = True,
     choose_links: LaunchersChooser | None = None,
     icon: str | Path | None = None,
-) -> tuple[InstallInfo, str | None]:
-    """Install ``path`` (see :func:`install`) and return the result and the new record ID, if recorded.
+) -> tuple[InstallInfo, str]:
+    """Install ``path`` (see :func:`install`) and return the result and the new record ID.
+
+    A pip or pipx run that fails records nothing and raises :class:`InstallFailedError`.
 
     ``side_by_side`` installs another version of an app with an active version without launchers;
     ``retain`` applies version retention afterwards. Updates turn both off and handle them.
@@ -3612,7 +3692,6 @@ def _install_local(
             tag=tag,
             links=links,
             no_links=no_links,
-            expected_paths=expected_paths,
             venv=venv,
             pipx=pipx,
             pipx_suffix=pipx_suffix,
@@ -3638,7 +3717,6 @@ def _install_local_with(
     tag: str | None,
     links: Sequence[LinkSpec] | None,
     no_links: bool,
-    expected_paths: Sequence[str | Path] | None,
     venv: str | Path | None,
     pipx: bool,
     pipx_suffix: str | None,
@@ -3648,12 +3726,14 @@ def _install_local_with(
     side_by_side: bool,
     retain: bool,
     icon: str | Path | None,
-) -> tuple[InstallInfo, str | None]:
+) -> tuple[InstallInfo, str]:
     keep = config_keep_versions(CONF)
     _check_icon_option(icon, no_links=no_links)
     _check_platform(path.name, ignore_platform=ignore_platform)
     if syspkg.package_kind(path) is not None:
         raise _local_package_error(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
+    if platforms.is_windows_installer_name(path.name):
+        raise _local_installer_error(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     repo_key = make_repo_key(context.provider, context.owner, context.repo)
     extra_notes: list[str] = []
@@ -3716,7 +3796,7 @@ def _install_local_with(
             tag=tag,
             venv=venv,
         )
-    elif _check_file_ext(path, [".exe", ".msi"]):
+    elif _check_file_ext(path, ".exe"):
         info = install_windows(
             path,
             keep_source=keep_source,
@@ -3727,7 +3807,6 @@ def _install_local_with(
             tag=tag,
             links=links,
             no_links=no_links,
-            expected_paths=expected_paths,
             icon=icon,
         )
     elif _check_file_ext(path, [".appimage", ".AppImage"]):
@@ -3750,7 +3829,9 @@ def _install_local_with(
     if extra_notes:
         info = replace(info, notes=(*info.notes, *extra_notes))
     install_id = _record_successful_install(context, info, selection, origin)
-    if retain and install_id is not None and info.kind in SWITCHABLE_KINDS:
+    if install_id is None:
+        raise InstallFailedError(info)
+    if retain and info.kind in SWITCHABLE_KINDS:
         removed, retention_notes = _apply_retention(repo_key, keep=keep, keep_source=False)
         if removed or retention_notes:
             info = replace(info, notes=(*info.notes, *_retention_notes(repo_key, keep, removed), *retention_notes))
@@ -4004,10 +4085,19 @@ def install_from_url(
     source archive, not ``url``.
 
     An existing downloaded file with the expected size is reused. When the install
-    fails after the download, the file is kept and the exception notes name it.
-    A selected ``.deb``/``.rpm`` package is downloaded but not installed: the result
-    carries a :class:`HandoffInfo` with the install-and-confirm command, whose
-    ``--origin`` keeps the download URL, and no install record is written.
+    fails after the download (including a failed pip or pipx run, which raises
+    :class:`InstallFailedError`), the file is kept and the exception notes name it and a
+    ``gitnest install`` retry command that repeats ``pipx``, ``pipx_suffix``, and ``venv``.
+
+    A selected ``.deb``/``.rpm`` package or Windows installer is downloaded but not
+    installed: the result carries a :class:`HandoffInfo` (``kind`` ``system_package`` or
+    ``windows_installer``) with the install-and-confirm command, whose ``--origin`` keeps
+    the download URL, and no install record is written. For an installer, ``command`` is a
+    PowerShell line (``Start-Process -Wait`` on the installer, then ``gitnest install
+    --confirm``); front ends may run the installer with their own arguments instead and
+    then run ``confirm_command`` or call :func:`confirm_windows_installer`. Windows
+    installers are selected only on request: ``ext`` ``.exe`` or ``.msi``, an extension or
+    pattern selector, an exact asset URL, or ``assets.windows.preferred_extensions``.
     """
     if update and venv is not None:
         raise ValueError("--venv is not supported for updates")
@@ -4078,11 +4168,16 @@ def install_from_url(
             raise ValueError("--pipx and --venv cannot install system packages")
         manager = syspkg.manager_for(package_kind)
         handoff = HandoffInfo(
+            kind=INSTALL_SYSTEM_PACKAGE,
             package_manager=manager,
             command=syspkg.install_handoff_command(manager, download.path, origin=download.source_url),
             confirm_command=syspkg.confirm_install_command(download.path, origin=download.source_url),
         )
         return DownloadInstallInfo(download=download, handoff=handoff)
+    if platforms.is_windows_installer_name(download.path.name):
+        if pipx or venv is not None:
+            raise ValueError("--pipx and --venv cannot install Windows installers")
+        return DownloadInstallInfo(download=download, handoff=_installer_handoff(download.path, origin=download.source_url))
 
     try:
         result = install(
@@ -4103,8 +4198,15 @@ def install_from_url(
         )
     except Exception as exc:
         if download.path.exists():
+            retry = ["gitnest", "install"]
+            if pipx:
+                retry.append("--pipx")
+                if pipx_suffix is not None:
+                    retry += ["--suffix", pipx_suffix]
+            if venv is not None:
+                retry += ["--venv", str(venv)]
             exc.add_note(f"Downloaded file kept at {download.path}")
-            exc.add_note(f"Retry with: gitnest install {shlex.quote(str(download.path))}")
+            exc.add_note(f"Retry with: {_command_line([*retry, str(download.path)])}")
         raise
     if isinstance(result, UpdateInfo):
         return DownloadInstallInfo(download=download, update=result)
@@ -4338,7 +4440,7 @@ def install_wheel(
     venv_root = Path(str(venv)).expanduser().absolute()
     command = [str(python), "-m", "pip", "install", str(source_path)]
 
-    log.info("Running: %s", shlex.join(command))
+    log.info("Running: %s", _command_line(command))
     try:
         process_id, exit_code = _run_process(command)
     except OSError as exc:
@@ -4347,7 +4449,7 @@ def install_wheel(
             destination=context.destination,
             extracted_paths=(),
             kind=INSTALL_PYTHON_WHEEL,
-            notes=(f"Wheel installer could not be started: {exc}",),
+            notes=(f"{_command_line(command)} could not be started: {exc}",),
             keep_source=keep_source,
         )
 
@@ -4356,7 +4458,7 @@ def install_wheel(
         source_removed = _delete_source(source_path, keep_source=keep_source)
         notes = (f"Wheel installed with {python}.",)
     else:
-        notes = (f"Wheel install exited with code {exit_code}; source was kept.",)
+        notes = (f"{_command_line(command)} exited with code {exit_code}",)
 
     return InstallInfo(
         source_path=source_path,
@@ -4421,9 +4523,9 @@ def install_pipx(
         install_source = extracted.destination
         extracted_paths = extracted.extracted_paths
 
+    command = _pipx_command(install_source, suffix)
     try:
-        command = _pipx_command(install_source, suffix)
-        log.debug("Running: %s", shlex.join(command))
+        log.debug("Running: %s", _command_line(command))
         with ui.spinner(f"Running pipx install {Path(install_source).name}"):
             process_id, exit_code, output = _run_process_output(command)
     except OSError as exc:
@@ -4432,7 +4534,7 @@ def install_pipx(
             destination=context.destination,
             extracted_paths=extracted_paths,
             kind=INSTALL_PIPX,
-            notes=(f"pipx installer could not be started: {exc}",),
+            notes=(f"{_command_line(command)} could not be started: {exc}",),
             keep_source=keep_source,
         )
 
@@ -4451,7 +4553,7 @@ def install_pipx(
         source_removed = _delete_source(source_path, keep_source=keep_source)
         notes = (f"pipx installed {pipx_name} from {install_source}.",)
     else:
-        notes = (f"pipx install exited with code {exit_code}; source was kept.",)
+        notes = (f"{_command_line(command)} exited with code {exit_code}",)
 
     return InstallInfo(
         source_path=source_path,
@@ -4479,117 +4581,54 @@ def install_windows(
     tag: str | None = None,
     links: Sequence[LinkSpec] | None = None,
     no_links: bool = False,
-    expected_paths: Sequence[str | Path] | None = None,
     icon: str | Path | None = None,
 ) -> InstallInfo:
-    """Install a Windows ``.exe`` or ``.msi``.
+    """Install a standalone Windows ``.exe``: move it into its tag directory and add launchers.
 
-    A standalone executable (no installer marker such as ``setup`` in its name) is moved into
-    its tag directory and gets launchers. Installer-like ``.exe`` files run directly and ``.msi``
-    files through ``msiexec /i`` (Windows only). The installer source is deleted only after exit
-    code ``0`` plus a stronger signal: a new entry in the Windows installed-programs registry or
-    every ``expected_paths`` entry existing. Low-level helper of :func:`install`; it writes no
-    install record.
+    Low-level helper of :func:`install`; it writes no install record. Windows installers
+    (see :func:`gitnest.platforms.is_windows_installer_name`) are never run: they raise
+    ``ValueError`` carrying the handoff command, as :func:`install` does.
 
-    :param links: launchers for a standalone executable, as in :func:`install`; a name-only
-        link always runs that executable. Installers ignore ``links``.
-    :param icon: icon of the Linux shortcuts of a standalone executable (Wine), as in :func:`install`.
-    :raises RuntimeError: for an ``.msi`` outside Windows.
+    :param links: launchers for the executable, as in :func:`install`; a name-only link always
+        runs that executable.
+    :param icon: icon of the Linux shortcuts of the executable (Wine), as in :func:`install`.
+    :raises ValueError: for a Windows installer.
     """
     source_path = Path(path).expanduser()
+    if platforms.is_windows_installer_name(source_path.name):
+        raise _local_installer_error(
+            _install_path(source_path), untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag
+        )
     context = _install_context(source_path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     destination = context.destination
-    kind = _windows_kind(source_path)
-    if kind == INSTALL_WINDOWS_EXECUTABLE:
-        executable_path = source_path
-        source_removed = False
-        if not _is_relative_to(source_path, destination):
-            destination.mkdir(parents=True, exist_ok=True)
-            executable_path = destination / _path_segment(source_path.name, "filename")
-            if executable_path.exists():
-                raise _install_target_exists(executable_path)
-            move(str(source_path), str(executable_path))
-            source_removed = True
-        executable_path = executable_path.resolve(strict=False)
-        launchers = _create_launchers(
-            context,
-            (executable_path,),
-            kind=kind,
-            links=links,
-            no_links=no_links,
-            icon=icon,
-        )
-        return InstallInfo(
-            source_path=source_path,
-            destination=destination,
-            extracted_paths=(),
-            kind=kind,
-            executable_paths=(executable_path,),
-            notes=("Windows executable classified only.", *launchers.notes),
-            keep_source=keep_source,
-            source_removed=source_removed,
-            **launchers.info_fields(),
-        )
-
-    if source_path.name.lower().endswith(".msi"):
-        if sys.platform != "win32":
-            raise RuntimeError("MSI installers can only be executed on Windows")
-        command = ["msiexec", "/i", str(source_path)]
-    else:
-        command = [str(source_path)]
-
-    installed_before = _snapshot_installed_programs()
-    log.info("Running: %s", shlex.join(command))
-    try:
-        process_id, exit_code = _run_installer(command)
-    except OSError as exc:
-        return InstallInfo(
-            source_path=source_path,
-            destination=destination,
-            extracted_paths=(),
-            kind=kind,
-            notes=(f"Installer could not be started: {exc}",),
-            keep_source=keep_source,
-        )
-
-    installed_programs: tuple[str, ...] = ()
-    verified_paths: tuple[Path, ...] = ()
-    success_verified = False
+    executable_path = source_path
     source_removed = False
-    notes: tuple[str, ...]
-    if exit_code == 0:
-        installed_after = _snapshot_installed_programs()
-        installed_programs = tuple(sorted(installed_after - installed_before))
-        resolved_expected_paths = _resolve_expected_paths(destination, expected_paths)
-        verified_paths = _verified_expected_paths(resolved_expected_paths)
-        expected_paths_verified = bool(resolved_expected_paths) and len(verified_paths) == len(
-            resolved_expected_paths
-        )
-        success_verified = bool(installed_programs) or expected_paths_verified
-        if success_verified:
-            source_removed = _delete_source(source_path, keep_source=keep_source)
-            notes = ("Installer exited with code 0 and success was verified.",)
-        else:
-            notes = (
-                "Installer exited with code 0, but no registry or expected-path verification "
-                "succeeded; source was kept.",
-            )
-    else:
-        notes = (f"Installer exited with code {exit_code}; source was kept.",)
-
+    if not _is_relative_to(source_path, destination):
+        destination.mkdir(parents=True, exist_ok=True)
+        executable_path = destination / _path_segment(source_path.name, "filename")
+        if executable_path.exists():
+            raise _install_target_exists(executable_path)
+        move(str(source_path), str(executable_path))
+        source_removed = True
+    executable_path = executable_path.resolve(strict=False)
+    launchers = _create_launchers(
+        context,
+        (executable_path,),
+        kind=INSTALL_WINDOWS_EXECUTABLE,
+        links=links,
+        no_links=no_links,
+        icon=icon,
+    )
     return InstallInfo(
         source_path=source_path,
         destination=destination,
         extracted_paths=(),
-        kind=kind,
-        notes=notes,
+        kind=INSTALL_WINDOWS_EXECUTABLE,
+        executable_paths=(executable_path,),
+        notes=("Windows executable classified only.", *launchers.notes),
         keep_source=keep_source,
         source_removed=source_removed,
-        process_id=process_id,
-        exit_code=exit_code,
-        success_verified=success_verified,
-        verified_paths=verified_paths,
-        installed_programs=installed_programs,
+        **launchers.info_fields(),
     )
 
 
@@ -4722,28 +4761,12 @@ def confirm_system_package(
         )
 
     notes = [f"Confirmed {manager} package {package.name} {package.version}."]
-    data = load_metadata(_metadata_file())
-    repo_key = make_repo_key(context.provider, context.owner, context.repo)
-    replaced = [
-        record
-        for record in installed_records(data)
-        if record.repo_key == repo_key
-        and record.data.get("kind") == INSTALL_SYSTEM_PACKAGE
-        and record.data.get("package_name") == package.name
-    ]
-    for record in replaced:
-        delete_install_record(data, repo_key, record.id)
-        notes.append(f"Replaced install record {record.id}.")
-    if replaced:
-        save_metadata(data, _metadata_file())
-        remaining_destinations = {record.destination for record in installed_records(data)}
-        for record in replaced:
-            if (
-                not keep_source
-                and record.destination != context.destination
-                and record.destination not in remaining_destinations
-            ):
-                _remove_paths((record.destination,))
+    notes += _replace_confirmed_records(
+        context,
+        lambda record: record.data.get("kind") == INSTALL_SYSTEM_PACKAGE
+        and record.data.get("package_name") == package.name,
+        keep_source=keep_source,
+    )
 
     info = InstallInfo(
         source_path=path,
@@ -4758,4 +4781,126 @@ def confirm_system_package(
         package_manager=manager,
     )
     _record_successful_install(context, info, SelectionInputs(ext=kind), origin)
+    return info
+
+
+def _replace_confirmed_records(
+    context: _InstallContext, replaces: Callable[[InstallRecord], bool], *, keep_source: bool
+) -> list[str]:
+    """Delete the repository's records that a confirmed install replaces, and their directories.
+
+    A directory is kept with ``keep_source``, when it is the new install's directory, or when
+    another record still uses it. Returns one note per replaced record.
+    """
+    data = load_metadata(_metadata_file())
+    repo_key = make_repo_key(context.provider, context.owner, context.repo)
+    replaced = [record for record in installed_records(data) if record.repo_key == repo_key and replaces(record)]
+    notes: list[str] = []
+    for record in replaced:
+        delete_install_record(data, repo_key, record.id)
+        notes.append(f"Replaced install record {record.id}.")
+    if replaced:
+        save_metadata(data, _metadata_file())
+        remaining_destinations = {record.destination for record in installed_records(data)}
+        for record in replaced:
+            if (
+                not keep_source
+                and record.destination != context.destination
+                and record.destination not in remaining_destinations
+            ):
+                _remove_paths((record.destination,))
+    return notes
+
+
+def _is_windows_host() -> bool:
+    return sys.platform == "win32"
+
+
+def _command_line(command: Sequence[str]) -> str:
+    """Return ``command`` as shown in messages: a PowerShell line on Windows, a POSIX shell line elsewhere."""
+    return installers.command_line(command, powershell=_is_windows_host())
+
+
+UNVERIFIED_INSTALLER_NOTE = "Recorded on acknowledgment; the install was not verified."
+
+
+def confirm_windows_installer(
+    source: DownloadInfo | str | Path,
+    *,
+    program: str | None = None,
+    keep_source: bool = False,
+    untrusted: bool = False,
+    provider: str | None = None,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+    origin: str | None = None,
+) -> InstallInfo:
+    """Record a Windows installer that the user or a front end ran.
+
+    gitnest never runs installers: :func:`install_from_url` hands them off with a PowerShell
+    command that runs the installer, waits, and then calls ``gitnest install --confirm``. Front
+    ends may run the installer with their own arguments (silent switches, time limits) and then
+    call this function. It works only on Windows.
+
+    Without ``program`` the caller's acknowledgment is recorded as is: the ``windows_installer``
+    record has ``verified: false`` and a note saying the install was not verified. With
+    ``program``, Windows' installed programs (per user and per machine, from the uninstall
+    registry keys) must include one whose name contains ``program``, ignoring case; the matches
+    are recorded in ``programs`` (name and version) with ``verified: true``. Pick a distinctive
+    name: ``code`` matches many programs.
+
+    Every earlier ``windows_installer`` record of the same repository is replaced (its directory
+    is removed unless ``keep_source`` or shared), and the installer file is removed unless
+    ``keep_source``. The source context follows the trusted-layout and ``untrusted``
+    (``provider``, ``owner``, ``repo``, ``tag``) rules of :func:`install`; ``origin`` is stored as
+    in :func:`install`. The installed program itself is never touched; uninstalling the record
+    notes that the program must be removed from Windows Settings.
+
+    :raises ValueError: when ``source`` is not a Windows installer, gitnest does not run on
+        Windows, no installed program matches ``program``, or ``program`` or ``origin`` is empty.
+    :raises FileNotFoundError: when ``source`` does not exist.
+    """
+    path = _install_path(source)
+    _check_origin(origin)
+    if not platforms.is_windows_installer_name(path.name):
+        raise ValueError(f"{path.name} is not a Windows installer (.msi, or .exe named setup, installer, or install)")
+    if program is not None and not program.strip():
+        raise ValueError("The program name cannot be empty; pass part of the name Windows lists, or omit --program")
+    if not _is_windows_host():
+        raise ValueError("Windows installers can be confirmed only on Windows")
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
+
+    matches: tuple[InstalledProgram, ...] = ()
+    if program is not None:
+        needle = program.strip().casefold()
+        matches = tuple(item for item in _installed_programs() if needle in item.name.casefold())
+        if not matches:
+            raise ValueError(
+                f"No installed program matches {program.strip()!r}: the installer may have failed or been "
+                "cancelled. Check the name in Windows Settings > Apps, or confirm without --program."
+            )
+        listed = ", ".join(f"{item.name} {item.version}" if item.version else item.name for item in matches)
+        notes = [f"Verified installed program: {listed}."]
+    else:
+        notes = [UNVERIFIED_INSTALLER_NOTE]
+    notes += _replace_confirmed_records(
+        context, lambda record: record.data.get("kind") == INSTALL_WINDOWS_INSTALLER, keep_source=keep_source
+    )
+
+    info = InstallInfo(
+        source_path=path,
+        destination=context.destination,
+        extracted_paths=(),
+        kind=INSTALL_WINDOWS_INSTALLER,
+        notes=tuple(notes),
+        keep_source=keep_source,
+        source_removed=_delete_source(path, keep_source=keep_source),
+        success_verified=bool(matches),
+        verified=bool(matches),
+        programs=matches,
+    )
+    _record_successful_install(context, info, SelectionInputs(ext=asset_extension(path.name)), origin)
     return info

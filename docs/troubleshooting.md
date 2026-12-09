@@ -40,6 +40,25 @@ the error names the `gitnest switch NAME TAG` command that activates it.
 runs `sudo`. Run the printed command: it installs the package and then records it with
 `gitnest install --confirm`. See [System packages](installing.md#system-packages-deb-and-rpm).
 
+**A Windows installer download exits 0 but `gitnest list` does not show it.** gitnest
+never runs installers. Run the printed PowerShell command: it runs the installer, waits,
+and then records it with `gitnest install --confirm`. See
+[Windows installers](installing.md#windows-installers).
+
+**A Windows installer record says `unverified`.** It was confirmed on your word, so the
+install may have failed or been cancelled. Check Windows Settings > Apps; next time pass
+`--program NAME` to `--confirm` so gitnest records the install only when Windows lists
+the program. `gitnest uninstall NAME` removes a wrong record.
+
+**`-D` picks a portable `.exe` instead of the setup.** Installers are selected only on
+request: pass `--ext .exe`, `--ext .msi`, or a pattern such as
+`'github/OWNER/REPO/*Setup*.exe'`. `--dry-run` lists excluded installers with the reason.
+
+**A pip or pipx install fails.** gitnest exits 1, records nothing, and keeps the source;
+the error names the command and its exit code, and the pip or pipx output above it says
+why. After `-D`, the error also shows the downloaded file and the retry command. If a
+pipx update failed, the previous version was already removed: install it again.
+
 **`gitnest list` warns that launchers run another version.** A switch was interrupted;
 run the `gitnest switch` command the warning names.
 

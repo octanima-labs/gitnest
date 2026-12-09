@@ -121,6 +121,18 @@ TAURI = (
     "latest.json",
 )
 
+JOPLIN = (
+    "Joplin-3.7.24.AppImage",
+    "Joplin-3.7.24.dmg",
+    "Joplin-3.7.24-arm64.DMG",
+    "Joplin-Setup-3.7.24.exe",
+    "Joplin-Setup-3.7.24.exe.blockmap",
+    "JoplinPortable.exe",
+    "latest.yml",
+    "latest-linux.yml",
+    "latest-mac.yml",
+)
+
 WHEELS = (
     "pkg-1.0-cp312-cp312-manylinux_2_28_x86_64.whl",
     "pkg-1.0-cp312-cp312-musllinux_1_2_x86_64.whl",
@@ -184,12 +196,22 @@ def _select(names: tuple[str, ...], target: Platform, **kwargs: object) -> tuple
         (FD, Platform("linux", "armv7", "gnu"), {}, ("fd-v10.2.0-arm-unknown-linux-gnueabihf.tar.gz",)),
         (NEOVIM, LINUX_GNU, {}, ("nvim-linux64.tar.gz",)),
         (NEOVIM, LINUX_GNU, {"ext": ".AppImage"}, ("nvim.appimage",)),
-        (NEOVIM, WINDOWS, {}, ("nvim-win64.msi", "nvim-win64.zip")),
+        # Windows installers are handed off, so they are chosen only on request.
+        (NEOVIM, WINDOWS, {}, ("nvim-win64.zip",)),
+        (NEOVIM, WINDOWS, {"ext": ".msi"}, ("nvim-win64.msi",)),
         (NEOVIM, WINDOWS, {"ext": "zip"}, ("nvim-win64.zip",)),
         (NEOVIM, MACOS_ARM64, {}, ("nvim-macos-arm64.tar.gz",)),
         (TAURI, LINUX_GNU, {}, ("MyApp_1.2.0_amd64.AppImage",)),
-        (TAURI, WINDOWS, {}, ("MyApp_1.2.0_x64-setup.exe", "MyApp_1.2.0_x64_en-US.msi")),
+        (TAURI, WINDOWS, {}, ()),
         (TAURI, WINDOWS, {"ext": ".msi"}, ("MyApp_1.2.0_x64_en-US.msi",)),
+        (TAURI, WINDOWS, {"ext": ".exe"}, ("MyApp_1.2.0_x64-setup.exe",)),
+        (TAURI, WINDOWS, {"pattern": "*setup*"}, ("MyApp_1.2.0_x64-setup.exe",)),
+        (TAURI, WINDOWS, {"filters": ["setup"]}, ()),
+        (JOPLIN, WINDOWS, {}, ("JoplinPortable.exe",)),
+        (JOPLIN, WINDOWS, {"pattern": "*Setup*.exe"}, ("Joplin-Setup-3.7.24.exe",)),
+        (JOPLIN, WINDOWS, {"ext": ".exe"}, ("Joplin-Setup-3.7.24.exe", "JoplinPortable.exe")),
+        (JOPLIN, WINDOWS, {"filters": ["Setup"]}, ()),
+        (JOPLIN, LINUX_GNU, {}, ("Joplin-3.7.24.AppImage",)),
         (TAURI, MACOS_ARM64, {}, ("MyApp_aarch64.app.tar.gz",)),
         (WHEELS, LINUX_GNU, {"ext": ".whl"}, ("pkg-1.0-cp312-cp312-manylinux_2_28_x86_64.whl",)),
         (WHEELS, LINUX_MUSL, {"ext": ".whl"}, ("pkg-1.0-cp312-cp312-musllinux_1_2_x86_64.whl",)),
@@ -535,6 +557,57 @@ def test_pattern_without_kind_uses_preferences() -> None:
     result = _pref(names, LINUX_GNU, AssetPreferences(extensions=(".AppImage", ".tar.gz")), pattern="*musl*")
     assert [asset.name for asset in result.candidates] == ["tool-musl-x86_64.AppImage"]
     assert result.pattern == "*musl*"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("app-1.0.msi", True),
+        ("APP-1.0.MSI", True),
+        ("Joplin-Setup-3.7.24.exe", True),
+        ("tool-installer.exe", True),
+        ("Install-Tool.EXE", True),
+        ("JoplinPortable.exe", False),
+        ("rg.exe", False),
+        ("setup.zip", False),
+        ("setup-notes.txt", False),
+    ],
+)
+def test_windows_installer_names(name, expected) -> None:
+    assert platforms.is_windows_installer_name(name) is expected
+
+
+def test_excluded_installers_carry_the_reason() -> None:
+    result = select_assets(_assets(*JOPLIN), WINDOWS)
+    reasons = {decision.name: decision.reason for decision in result.decisions}
+    assert reasons["Joplin-Setup-3.7.24.exe"] == platforms.WINDOWS_INSTALLER_REASON
+    assert "--ext .exe/.msi" in platforms.WINDOWS_INSTALLER_REASON
+    assert "'*Setup*.exe'" in platforms.WINDOWS_INSTALLER_REASON
+    assert reasons["JoplinPortable.exe"] is None
+
+
+def test_only_installers_give_no_match_with_the_request_hint() -> None:
+    result = select_assets(_assets("app-1.0.msi", "app-setup-1.0.exe", "app-1.0.tar.gz.sha256"), WINDOWS)
+    assert result.candidates == ()
+    with pytest.raises(AssetSelectionError) as exc:
+        pick_asset(result)
+    message = str(exc.value)
+    assert "--ext .msi" in message
+    assert "--ext .exe" in message
+    assert f"app-1.0.msi: {platforms.WINDOWS_INSTALLER_REASON}" in message
+
+
+def test_installer_filter_alone_does_not_request_installers() -> None:
+    result = select_assets(_assets(*JOPLIN), WINDOWS, filters=["Setup"])
+    assert result.candidates == ()
+    assert platforms.WINDOWS_INSTALLER_HINT in platforms.no_match_message(result)
+
+
+def test_preferred_msi_is_a_request() -> None:
+    names = ("tool-x64.msi", "tool-windows-x64.zip")
+    result = _pref(names, WINDOWS, AssetPreferences(extensions=(".msi", ".zip")))
+    assert [asset.name for asset in result.candidates] == ["tool-x64.msi"]
+    assert result.preference == ".msi"
 
 
 def test_pattern_kind_replaces_preferences() -> None:
