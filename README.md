@@ -18,10 +18,10 @@ package manager.
 - **Picks the right file**: OS, architecture, and Linux libc are matched against asset
   names, with fallbacks such as musl on glibc and Rosetta on Apple silicon. `--dry-run`
   shows every asset and why it was kept or excluded.
-- **Installs most release formats**: archives, AppImages, Windows executables and
-  installers, Python apps through pipx or into a virtual environment. `.deb`/`.rpm`
-  packages are handed to your package manager with one copy-paste command; gitnest never
-  runs `sudo`.
+- **Installs most release formats**: archives, AppImages, Windows executables, Python
+  apps through pipx or into a virtual environment. `.deb`/`.rpm` packages and Windows
+  installers are handed to you with one copy-paste command that installs and then
+  records them; gitnest never runs `sudo` or installers.
 - **Keeps versions side by side**: updates install beside the old version and move the
   launchers to it; `gitnest switch` rolls back instantly.
 - **Respects your system**: launchers never overwrite existing files, and uninstall
@@ -72,8 +72,11 @@ Every command documents itself: `gitnest --help`, `gitnest install --help`.
 ## Scripting and Python
 
 Add `--yaml` to any command for one YAML document on stdout; messages and progress go
-to stderr, and the exit status tells the outcome. Documented fields are stable within a
-schema number (`gitnest --yaml --version`).
+to stderr, and the exit status tells the outcome: `0` success, `1` failure (stdout stays
+empty; a failed pip or pipx install too), `2` usage error, `130` interrupted. A
+`.deb`/`.rpm` or Windows installer handoff is a success that records nothing, recognized
+by its `handoff` key. Documented fields are stable within a schema number
+(`gitnest --yaml --version`).
 
 ```sh
 gitnest install --yaml -D github/sharkdp/fd > result.yaml
@@ -100,10 +103,9 @@ over the file, as with `gh` and `glab`; no variable applies to other instances.
 
 - Only install assets you trust. `--untrusted` allows files from outside gitnest's
   download directory; it is not a sandbox.
-- Installer-like Windows assets run when installed: check what `-D` picks with
-  `--dry-run` first.
-- `.deb`/`.rpm` installs happen only when you run the printed package manager command,
-  and package scripts then run as root.
+- `.deb`/`.rpm` and Windows installer installs happen only when you run the printed
+  command, and package scripts and installers then run with the rights you give them.
+  Check what `-D` picks with `--dry-run` first.
 - Updates of archives, AppImages, and standalone `.exe` files keep the old version until
   the new one is active, so `gitnest switch` rolls back; pipx updates replace the old
   version and have no rollback.

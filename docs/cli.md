@@ -47,6 +47,8 @@ gitnest install --update [-k|--keep-source] [--tag TAG] [--id ID] PATH
 gitnest install --update --untrusted --from PROVIDER/OWNER/REPO/NEW_TAG \
   [--origin TEXT] [--tag TAG] [--id ID] PATH
 gitnest install --confirm [-k|--keep-source] [--untrusted --from PROVIDER/OWNER/REPO/TAG] PACKAGE.deb|PACKAGE.rpm
+gitnest install --confirm [--program NAME] [-k|--keep-source] [--untrusted --from PROVIDER/OWNER/REPO/TAG] \
+  INSTALLER.msi|INSTALLER-setup.exe       (Windows only)
 gitnest uninstall [-k|--keep-source] [-y|--yes] [--tag TAG] [--id ID] [--confirm] NAME
 gitnest switch [--id ID] [-l|--link NAME[:PATH] ...] NAME TAG
 gitnest list [-i|--installed]
@@ -83,6 +85,13 @@ links `rg` on Linux and macOS and `rg.exe` on Windows. When neither rule picks
 exactly one, the install fails listing the executables; pass `NAME:PATH` then.
 `switch -l` accepts both forms. See [Launchers and PATH](installing.md#launchers-and-path).
 
+gitnest never runs Windows installers (`.msi`, or `.exe` named `setup`, `installer`, or
+`install`): `install -D` selects them only on request (for example
+`'github/OWNER/REPO/*Setup*.exe'` or `--ext .msi`) and prints a PowerShell command that
+runs the installer and then `gitnest install --confirm`. `--program NAME`, only with
+`--confirm` for an installer, records the install only when Windows lists a program
+whose name contains `NAME`. See [Windows installers](installing.md#windows-installers).
+
 `--yaml` also works before the top-level command (`gitnest --yaml list`). The
 documented fields of every YAML document, their stability rule, and the exit
 statuses are in [YAML output](yaml-output.md).
@@ -93,7 +102,8 @@ statuses are in [YAML output](yaml-output.md).
 stdout carries data only: `track`, `tag`, `release`, and `list` results, the
 `--dry-run` report, and every `--yaml` document. Everything else goes to stderr:
 status messages (selected asset, download, install result, created launchers
-and shortcuts, notes), warnings such as the `.deb`/`.rpm` handoff command,
+and shortcuts, notes), warnings such as the `.deb`/`.rpm` or Windows installer
+handoff command,
 errors, and interactive questions. Messages appear when each step happens, with
 a level prefix: `[*]` information, `[+]` success, `[-]` warning, `[!]` error.
 So `gitnest install --yaml -D ... > result.yaml` stays a valid YAML document even

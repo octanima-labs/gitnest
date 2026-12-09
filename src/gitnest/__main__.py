@@ -24,7 +24,12 @@ from rich.panel import Panel
 
 from . import YAML_SCHEMA, ui
 from .config import CONF
-from .platforms import SELECTION_HINT, Platform, resolve_platform
+from .platforms import (
+    SELECTION_HINT,
+    Platform,
+    is_windows_installer_name,
+    resolve_platform,
+)
 from .remotes import (
     DIRECT,
     AssetInfo,
@@ -41,6 +46,8 @@ from .remotes import (
     require_release_support,
 )
 from .utils import (
+    INSTALL_WINDOWS_INSTALLER,
+    INSTALLER_HANDOFF_MESSAGE,
     AppListInfo,
     CleanInfo,
     DownloadInstallInfo,
@@ -55,6 +62,7 @@ from .utils import (
     check_install_options,
     clean_downloads,
     confirm_system_package,
+    confirm_windows_installer,
     ensure_path,
     install,
     install_from_url,
@@ -186,7 +194,10 @@ def _print_download_install(info: DownloadInstallInfo, *, yaml_output: bool) -> 
         return
     # The selection and the download are reported by the library when they happen.
     if info.handoff is not None:
-        log.warning("gitnest does not install system packages. Run:\n  %s", info.handoff.command)
+        if info.handoff.kind == INSTALL_WINDOWS_INSTALLER:
+            log.warning("%s. Run in PowerShell:\n  %s", INSTALLER_HANDOFF_MESSAGE, info.handoff.command)
+        else:
+            log.warning("gitnest does not install system packages. Run:\n  %s", info.handoff.command)
     elif info.update is not None:
         _print_update(info.update, yaml_output=False)
     elif info.install is not None:
@@ -377,6 +388,11 @@ def _list_item_line(item: ListItemInfo) -> str:
         parts.append(f"id={escape(item.install_id)}")
     if item.missing:
         parts.append("missing")
+    if item.verified is not None:
+        parts.append("verified" if item.verified else "unverified")
+    if item.programs:
+        programs = ", ".join(f"{p.name} {p.version}" if p.version else p.name for p in item.programs)
+        parts.append(f"program={escape(programs)}")
     if item.origin is not None:
         parts.append(f"from={escape(_origin_label(item.origin))}")
     if item.content_counts:
@@ -697,6 +713,33 @@ def _install_confirm(args: Namespace) -> None:
     if conflicts:
         raise ValueError(f"--confirm cannot be used with {', '.join(conflicts)}")
     provider, owner, repo, tag = _untrusted_args(args)
+    if is_windows_installer_name(Path(args.path).name):
+        info = confirm_windows_installer(
+            args.path,
+            program=args.program,
+            keep_source=args.keep_source,
+            untrusted=args.untrusted,
+            provider=provider,
+            owner=owner,
+            repo=repo,
+            tag=tag,
+            origin=args.origin,
+        )
+        if args.yaml:
+            _print_yaml(info)
+            return
+        programs = ", ".join(f"{item.name} {item.version}" if item.version else item.name for item in info.programs)
+        log.log(
+            ui.SUCCESS,
+            "Confirmed Windows installer %s%s into %s",
+            info.source_path.name,
+            f" ({programs})" if programs else "",
+            info.destination,
+        )
+        _log_notes(info.notes)
+        return
+    if args.program is not None:
+        args.command_parser.error("argument --program: only for a Windows installer PATH (.msi, or .exe named setup)")
     info = confirm_system_package(
         args.path,
         keep_source=args.keep_source,
@@ -724,6 +767,8 @@ def _install_confirm(args: Namespace) -> None:
 def _install(args: Namespace) -> None:
     if args.icon is not None and args.no_links:
         args.command_parser.error("argument --icon: not allowed with argument --no-links")
+    if args.program is not None and not args.confirm:
+        args.command_parser.error("argument --program: requires --confirm")
     if args.confirm:
         _install_confirm(args)
         return
@@ -917,7 +962,8 @@ def _parser() -> ArgumentParser:
             "  gitnest tag --yaml latest github/astral-sh/uv\n"
             "Every --yaml document follows a numbered schema whose documented fields stay\n"
             "stable; gitnest --yaml --version reports the gitnest version and that schema number.\n"
-            "Exit status: 0 success (also a .deb/.rpm handoff, recognized by its handoff key),\n"
+            "Exit status: 0 success (also a .deb/.rpm or Windows installer handoff, recognized\n"
+            "by its handoff key), "
             "1 failure (stdout stays empty), 2 usage error, 130 interrupted.\n"
             "Remote operations support github.com, gitlab.com, and custom GitHub Enterprise\n"
             "and GitLab providers."
@@ -1087,8 +1133,9 @@ def _parser() -> ArgumentParser:
             "supported forge (SourceForge, vendor sites, file-sharing links) use the direct\n"
             "provider: --from direct/PUBLISHER/APP/VERSION. --origin records where the file came\n"
             "from; -D records the download URL itself, and updates never keep the old origin.\n\n"
-            "Archives are extracted; installer-like Windows files execute. Successful installs\n"
-            "remove disposable sources unless --keep-source is set.\n"
+            "Archives are extracted. Successful installs remove disposable sources unless\n"
+            "--keep-source is set. A pip or pipx run that fails exits 1, keeps the source,\n"
+            "and records nothing.\n"
             "Files whose names mark another OS, architecture, or libc (e.g. --os/--arch picks,\n"
             "or a foreign-arch .deb) are refused before download or install; use gitnest download\n"
             "for them, or --ignore-platform to install anyway (Wine, emulation).\n\n"
@@ -1097,7 +1144,17 @@ def _parser() -> ArgumentParser:
             "(apt, dnf, or zypper; exit 0, no record); the confirm part adds --origin with\n"
             "the download URL. A local .deb/.rpm PATH exits 1 with the same command (without\n"
             "--origin). --confirm verifies the installed name and version, then\n"
-            "records the package; it replaces an older record of the same package."
+            "records the package; it replaces an older record of the same package.\n\n"
+            "Windows installers (.msi, or .exe named setup, installer, or install) are never\n"
+            "run by gitnest. -D selects them only on request (--ext .msi/.exe, a selector such\n"
+            "as '*Setup*.exe', an exact asset URL, or assets.windows.preferred_extensions),\n"
+            "downloads them, and prints a PowerShell line (exit 0, no record):\n"
+            "  Start-Process -Wait -FilePath 'PATH'; gitnest install --confirm 'PATH' --origin 'URL'\n"
+            "A local installer PATH exits 1 with the same command. On Windows, --confirm records\n"
+            "the installer run on your word (verified: false); --program NAME verifies it first:\n"
+            "Windows must list an installed program whose name contains NAME (any case). It\n"
+            "replaces older installer records of the repository. Front ends may run the\n"
+            "installer with their own arguments, then run only the confirm command."
         ),
         formatter_class=RawDescriptionHelpFormatter,
         epilog=(
@@ -1114,7 +1171,9 @@ def _parser() -> ArgumentParser:
             "  gitnest install --pipx ~/.gitnest/github/OWNER/REPO/v1.0.0/app.whl\n"
             "  gitnest install --update --tag v1.0.0 ~/.gitnest/github/OWNER/REPO/v2.0.0/app.zip\n"
             "  gitnest install -D github/OWNER/REPO/.deb\n"
-            "  gitnest install --confirm ~/.gitnest/github/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb\n\n"
+            "  gitnest install --confirm ~/.gitnest/github/OWNER/REPO/v1.2.0/app_1.2.0_amd64.deb\n"
+            "  gitnest install -D 'github/OWNER/REPO/*Setup*.exe'\n"
+            "  gitnest install --confirm --program APP ~/.gitnest/github/OWNER/REPO/v1.2.0/APP-Setup-1.2.0.exe\n\n"
             "-D also accepts repository, /releases/latest, /releases/tag/TAG, /tree/TAG,\n"
             "/releases/download/TAG/FILE (exact file), and /archive/refs/tags/TAG.ext URLs.\n"
             "An already downloaded file of the expected size is reused; if the install\n"
@@ -1137,8 +1196,8 @@ def _parser() -> ArgumentParser:
             "picks it among the executables gitnest would offer: the one named NAME, ignoring case,\n"
             ".AppImage, and Windows suffixes such as .exe, else the only one. -l rg links rg on\n"
             "Linux and macOS and rg.exe on Windows. When neither picks exactly one, the install\n"
-            "fails listing the executables; pass NAME:PATH then. Installers, pipx apps, wheels,\n"
-            "app bundles, and system packages create no launchers and ignore --link.\n"
+            "fails listing the executables; pass NAME:PATH then. pipx apps, wheels, app bundles,\n"
+            "and the handed-off Windows installers and system packages ignore --link.\n"
             "On Linux each shortcut shows the app's icon: an AppImage's own (gitnest runs the\n"
             "AppImage's runtime with --appimage-extract to read it; the app does not start), or\n"
             "one an archive ships for the linked executable (its desktop entry, or a single\n"
@@ -1152,7 +1211,8 @@ def _parser() -> ArgumentParser:
             "new version is removed and the old one stays active. KEEP_VERSIONS (default 3,\n"
             "gitnest config) then uninstalls the oldest inactive versions; the active one is never\n"
             "removed. --no-links installs the new version inactive. pipx updates replace the\n"
-            "old version. --venv wheels and system installers cannot be updated.\n"
+            "old version. --venv wheels, Windows installers, and system packages cannot be\n"
+            "updated with --update PATH; install the new release with -D and confirm it.\n"
             "APP_DIR defaults to ~/.gitnest and install records live in APP_DIR/installs.yaml."
         ),
     )
@@ -1189,8 +1249,14 @@ def _parser() -> ArgumentParser:
     install_parser.add_argument(
         "--confirm",
         action="store_true",
-        help="record a .deb/.rpm PATH after the system package manager installed it; "
-        "verifies the package name and version",
+        help="record a .deb/.rpm PATH after the system package manager installed it (verifies the package "
+        "name and version), or a Windows installer PATH after it ran (Windows only)",
+    )
+    install_parser.add_argument(
+        "--program",
+        metavar="NAME",
+        help="with --confirm for a Windows installer: require an installed program whose name contains NAME "
+        "(any case) and record it; pick a distinctive name",
     )
     install_parser.add_argument("--venv", metavar="PATH", help="existing venv root containing pyvenv.cfg for wheels; unavailable with --update")
     install_parser.add_argument("--pipx", action="store_true", help="install a Python app asset with pipx")
@@ -1233,8 +1299,8 @@ def _parser() -> ArgumentParser:
         "which gitnest reports as now active. "
         "Each version's recorded launchers, metadata, and normally its whole repo/tag directory are removed; "
         "launchers that no longer point to the app (e.g. replaced by another tool) are kept with a note; "
-        "pipx uninstall runs first when recorded (if it fails, that version stays). Windows system installers "
-        "require manual system uninstall. "
+        "pipx uninstall runs first when recorded (if it fails, that version stays). For Windows installer records "
+        "gitnest removes only its record and files: remove the program from Windows Settings > Apps. "
         "For .deb/.rpm system packages, gitnest prints 'sudo apt remove PKG && gitnest uninstall --confirm "
         "PROVIDER/OWNER/REPO --id ID' "
         "(exit 0) and keeps the record; --confirm checks the package is gone, then removes the record. "

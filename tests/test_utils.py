@@ -717,7 +717,7 @@ def test_uninstall_windows_installer_removes_source_only_and_notes_manual_uninst
     assert result.removed_paths == (source_path,)
     assert destination.exists()
     assert not source_path.exists()
-    assert result.notes == ("System uninstall for Windows installer records is not supported yet.",)
+    assert result.notes == ("gitnest does not run uninstallers: remove swift-protobuf from Windows Settings > Apps.",)
 
 
 def test_update_keeps_the_old_version_and_moves_its_launchers(monkeypatch, tmp_path) -> None:
@@ -1341,137 +1341,6 @@ class _OutputProcess:
         return self.stdout, self.stderr
 
 
-def test_install_msi_deletes_when_registry_detects_new_program(monkeypatch, tmp_path) -> None:
-    _pin_host(monkeypatch, "windows")
-    app_dir = tmp_path / "apps"
-    path = _downloaded_path(app_dir, "tool.msi")
-    path.write_bytes(b"msi")
-    called: dict[str, object] = {}
-    snapshots = iter([{"Existing App"}, {"Existing App", "Tool 1.0 | Example"}])
-
-    def popen(command: list[str]) -> _Process:
-        called["command"] = command
-        return _Process(pid=123, exit_code=0)
-
-    monkeypatch.setattr(utils.sys, "platform", "win32")
-    monkeypatch.setattr(utils.subprocess, "Popen", popen)
-    monkeypatch.setattr(utils, "_snapshot_installed_programs", lambda: next(snapshots))
-    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
-
-    result = install(path)
-
-    assert result.kind == "windows_installer"
-    assert called == {"command": ["msiexec", "/i", str(path)]}
-    assert result.process_id == 123
-    assert result.exit_code == 0
-    assert result.success_verified is True
-    assert result.installed_programs == ("Tool 1.0 | Example",)
-    assert result.source_removed is True
-    assert not path.exists()
-
-
-def test_install_msi_keeps_source_when_success_is_not_verified(monkeypatch, tmp_path) -> None:
-    _pin_host(monkeypatch, "windows")
-    app_dir = tmp_path / "apps"
-    path = _downloaded_path(app_dir, "tool.msi")
-    path.write_bytes(b"msi")
-
-    monkeypatch.setattr(utils.sys, "platform", "win32")
-    monkeypatch.setattr(utils.subprocess, "Popen", lambda command: _Process(pid=123, exit_code=0))
-    monkeypatch.setattr(utils, "_snapshot_installed_programs", lambda: {"Existing App"})
-    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
-
-    result = install(path)
-
-    assert result.exit_code == 0
-    assert result.success_verified is False
-    assert result.source_removed is False
-    assert path.exists()
-    assert result.notes == (
-        "Installer exited with code 0, but no registry or expected-path verification succeeded; "
-        "source was kept.",
-    )
-
-
-def test_install_msi_raises_on_non_windows(monkeypatch, tmp_path) -> None:
-    _pin_host(monkeypatch, "windows")
-    app_dir = tmp_path / "apps"
-    path = _downloaded_path(app_dir, "tool.msi")
-    path.write_bytes(b"msi")
-    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
-
-    with pytest.raises(RuntimeError, match="MSI installers can only be executed on Windows"):
-        install(path)
-
-
-def test_install_setup_exe_executes_and_keeps_source_on_nonzero_exit(monkeypatch, tmp_path) -> None:
-    _pin_host(monkeypatch, "windows")
-    app_dir = tmp_path / "apps"
-    path = _downloaded_path(app_dir, "tool-setup.exe")
-    path.write_bytes(b"exe")
-    called: dict[str, object] = {}
-
-    def popen(command: list[str]) -> _Process:
-        called["command"] = command
-        return _Process(pid=456, exit_code=1)
-
-    monkeypatch.setattr(utils.subprocess, "Popen", popen)
-    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
-
-    result = install(path)
-
-    assert result.kind == "windows_installer"
-    assert called == {"command": [str(path)]}
-    assert result.process_id == 456
-    assert result.exit_code == 1
-    assert result.source_removed is False
-    assert path.exists()
-
-
-def test_install_setup_exe_keep_source_prevents_delete_on_success(monkeypatch, tmp_path) -> None:
-    _pin_host(monkeypatch, "windows")
-    app_dir = tmp_path / "apps"
-    path = _downloaded_path(app_dir, "tool-setup.exe")
-    path.write_bytes(b"exe")
-    monkeypatch.setattr(utils.subprocess, "Popen", lambda command: _Process(pid=789, exit_code=0))
-    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
-
-    result = install(path, keep_source=True)
-
-    assert result.kind == "windows_installer"
-    assert result.keep_source is True
-    assert result.source_removed is False
-    assert result.exit_code == 0
-    assert path.exists()
-
-
-def test_install_setup_exe_deletes_when_expected_paths_exist(monkeypatch, tmp_path) -> None:
-    _pin_host(monkeypatch, "windows")
-    app_dir = tmp_path / "apps"
-    path = _downloaded_path(app_dir, "tool-setup.exe")
-    path.write_bytes(b"exe")
-    expected_path = path.parent / "tool.exe"
-
-    class Process:
-        pid = 987
-
-        def wait(self) -> int:
-            expected_path.write_bytes(b"installed")
-            return 0
-
-    monkeypatch.setattr(utils.subprocess, "Popen", lambda command: Process())
-    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
-
-    result = install(path, expected_paths=("tool.exe",))
-
-    assert result.kind == "windows_installer"
-    assert result.success_verified is True
-    assert result.verified_paths == (expected_path,)
-    assert result.source_removed is True
-    assert not path.exists()
-    assert expected_path.read_bytes() == b"installed"
-
-
 def test_install_classifies_exe_as_standalone_executable(monkeypatch, tmp_path) -> None:
     _pin_host(monkeypatch, "windows")
     app_dir = tmp_path / "apps"
@@ -1824,12 +1693,17 @@ def test_install_wheel_keeps_source_on_nonzero_exit(monkeypatch, tmp_path) -> No
     monkeypatch.setattr(utils.subprocess, "Popen", lambda command, **kwargs: _Process(pid=321, exit_code=1))
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    result = install(path, venv=venv)
+    with pytest.raises(utils.InstallFailedError) as exc:
+        install(path, venv=venv)
 
+    result = exc.value.info
     assert result.kind == "python_wheel"
     assert result.exit_code == 1
     assert result.source_removed is False
     assert path.exists()
+    assert "-m pip install" in str(exc.value) and "exited with code 1" in str(exc.value)
+    assert f"The source was kept: {path}" in str(exc.value)
+    assert not (app_dir / "installs.yaml").exists()
 
 
 def test_install_pipx_archive_deletes_source_on_success(monkeypatch, tmp_path) -> None:
@@ -1961,8 +1835,10 @@ def test_install_pipx_keeps_source_on_nonzero_exit(monkeypatch, tmp_path) -> Non
     )
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    result = install(path, pipx=True)
+    with pytest.raises(utils.InstallFailedError, match=r"-m pipx install .* exited with code 1") as exc:
+        install(path, pipx=True)
 
+    result = exc.value.info
     assert result.kind == "pipx"
     assert result.exit_code == 1
     assert result.source_removed is False
@@ -2662,6 +2538,8 @@ def test_install_from_url_hands_off_preferred_deb(monkeypatch, tmp_path) -> None
     path = app_dir / "github" / "apple" / "swift-protobuf" / "v1.2.0" / "app_1.2.0_amd64.deb"
     assert result.install is None and result.update is None
     assert result.handoff is not None
+    assert result.handoff.kind == "system_package"
+    assert result.handoff.installer_command is None
     assert result.handoff.package_manager == "apt"
     origin = "https://example.test/v1.2.0/app_1.2.0_amd64.deb"
     assert result.handoff.command == f"sudo apt install {path} && gitnest install --confirm --origin {origin} {path}"
@@ -3389,15 +3267,14 @@ def test_windows_installer_ignores_name_only_links(monkeypatch, tmp_path) -> Non
     path = _downloaded_path(app_dir, "tool-setup.exe")
     path.write_bytes(b"MZ")
     commands: list[list[str]] = []
-    monkeypatch.setattr(utils.subprocess, "Popen", lambda command: commands.append(command) or _Process(pid=1, exit_code=0))
-    monkeypatch.setattr(utils, "_snapshot_installed_programs", lambda: set())
+    monkeypatch.setattr(utils.subprocess, "Popen", lambda command, **kwargs: commands.append(command))
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
-    result = install(path, links=(("app", None),))
+    with pytest.raises(ValueError, match="gitnest does not run installers"):
+        install(path, links=(("app", None),))
 
-    assert result.kind == "windows_installer"
-    assert commands == [[str(path)]]
-    assert result.link_paths == ()
+    assert commands == []
+    assert path.exists()
     assert not _launcher(tmp_path, "app").exists()
 
 

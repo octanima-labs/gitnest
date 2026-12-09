@@ -26,7 +26,8 @@ from tui_support import (
     zip_bytes,
 )
 
-from gitnest import syspkg, ui, utils
+from gitnest import platforms, syspkg, ui, utils
+from gitnest.platforms import Platform
 from gitnest.syspkg import PackageInfo
 from gitnest.tui.app import GitnestApp, ProgressState
 from gitnest.tui.dialogs import LaunchersDialog
@@ -486,6 +487,31 @@ async def test_local_file_install_with_origin(app_dir, tmp_path, monkeypatch) ->
         assert notes.text("error") == ""
 
 
+async def test_local_installer_shows_the_handoff(app_dir, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(platforms, "detect_platform", lambda: Platform("windows", "x86_64"))
+    setup = tmp_path / "downloads" / "tool-setup-1.2.exe"
+    setup.parent.mkdir()
+    setup.write_bytes(b"MZ")
+    app, notes = _app(monkeypatch)
+
+    async with app.run_test(size=SIZE) as pilot:
+        panel = await _open(pilot)
+        panel.query_one(TabbedContent).active = FILE_MODE
+        await pilot.pause()
+        panel.query_one("#path", Input).value = str(setup)
+        panel.query_one("#from", Input).value = "direct/acme/tool/1.2"
+        panel.query_one("#path", Input).focus()
+        await pilot.press("enter")
+        await _settle(pilot)
+
+        summary = _summary(app)
+        assert "gitnest does not run installers" in summary
+        assert "--untrusted --from 'direct/acme/tool/1.2'" in summary
+        assert _offered(app) == ["confirm_install"]
+        assert panel.query_one("#copy").display
+        assert notes.text("error") == ""
+
+
 async def test_local_file_outside_app_dir_needs_a_release(app_dir, tmp_path, monkeypatch) -> None:
     path = tmp_path / "tool.zip"
     path.write_bytes(b"zip")
@@ -546,6 +572,59 @@ async def test_deb_handoff_and_confirm(app_dir, tmp_path, monkeypatch, http) -> 
         assert record["origin"] == "https://github.com/sharkdp/fd/releases/download/v10.4.0/fd_10.4.0_amd64.deb"
         assert "Confirmed apt package fd 10.4.0" in _summary(app)
         assert "not installed" in notes.text("error")
+
+
+async def test_windows_installer_handoff_runs_nothing_and_confirms(app_dir, monkeypatch, http) -> None:
+    monkeypatch.setattr(platforms, "detect_platform", lambda: Platform("windows", "x86_64"))
+    monkeypatch.setattr(utils, "_is_windows_host", lambda: True)
+    monkeypatch.setattr(utils, "_installed_programs", lambda: ())
+    started: list[object] = []
+    monkeypatch.setattr(utils.subprocess, "Popen", lambda command, **kwargs: started.append(command))
+    serve_release(FD, "v10.4.0", {"fd-setup-10.4.0.exe": b"MZ-setup", "fd-portable.exe": b"MZ"})
+    app, notes = _app(monkeypatch)
+    copied: list[str] = []
+    monkeypatch.setattr(app, "copy_to_clipboard", copied.append)
+
+    async with app.run_test(size=SIZE) as pilot:
+        await _open(pilot, f"{FD}/*setup*.exe")
+        await _check(pilot)
+        await _act(pilot, "install")
+
+        path = tag_dir(app_dir, FD, "v10.4.0") / "fd-setup-10.4.0.exe"
+        summary = _summary(app)
+        assert "gitnest does not run installers" in summary
+        assert f"Start-Process -Wait -FilePath '{path}'" in summary
+        assert started == []
+        assert path.exists()
+        assert records(app_dir, FD) == []
+
+        await pilot.click("#copy")
+        assert copied and copied[0].startswith("Start-Process -Wait -FilePath")
+
+        await _act(pilot, "confirm_install")
+        [record] = records(app_dir, FD)
+        assert (record["kind"], record["verified"]) == ("windows_installer", False)
+        assert record["origin"].endswith("/fd-setup-10.4.0.exe")
+        assert "Confirmed Windows installer fd-setup-10.4.0.exe (not verified)" in _summary(app)
+        assert started == []
+        assert notes.text("error") == ""
+
+
+async def test_failed_pipx_install_shows_the_error(app_dir, tmp_path, monkeypatch, http) -> None:
+    serve_release(RIPGREP, "1.0", {"rg_tool-1.0-py3-none-any.whl": b"wheel"})
+    monkeypatch.setattr(utils, "_pipx_command", lambda source, suffix: [sys.executable, "-c", "raise SystemExit(1)"])
+    app, notes = _app(monkeypatch)
+
+    async with app.run_test(size=SIZE) as pilot:
+        panel = await _open(pilot, RIPGREP)
+        panel.query_one("#pipx").value = True  # type: ignore[attr-defined]
+        await _check(pilot)
+        await _act(pilot, "install")
+
+        assert "exited with code 1" in _summary(app)
+        assert "exited with code 1" in notes.text("error")
+        assert records(app_dir, RIPGREP) == []
+        assert (tag_dir(app_dir, RIPGREP, "1.0") / "rg_tool-1.0-py3-none-any.whl").exists()
 
 
 async def test_pipx_output_goes_to_the_log_pane(app_dir, tmp_path, monkeypatch, http, capfd) -> None:

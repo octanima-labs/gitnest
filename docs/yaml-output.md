@@ -31,16 +31,21 @@ informational and can change in any release.
 
 | Exit | Meaning | stdout |
 |---|---|---|
-| `0` | Success, including a `.deb`/`.rpm` handoff that records nothing | Exactly one YAML document |
+| `0` | Success, including a `.deb`/`.rpm` or Windows installer handoff that records nothing | Exactly one YAML document |
 | `1` | Command failure | Empty; the error goes to stderr |
 | `2` | Usage error | Empty; the usage text goes to stderr |
 | `130` | Interrupted (Ctrl-C) | Empty |
 
-A system-package handoff is recognized by the `handoff` key in the
-`install -D` and `uninstall` documents, not by the exit status. To run the
-privileged step with your own tooling, install `download.path` (or remove
-`handoff.package_name`) with `handoff.package_manager`, then run
+A handoff is recognized by the `handoff` key in the `install -D` and `uninstall`
+documents, not by the exit status; its `kind` is `system_package` or
+`windows_installer`. To run the step with your own tooling, install
+`download.path` (or remove `handoff.package_name`) with `handoff.package_manager`,
+or run the Windows installer `download.path` with your own arguments, then run
 `handoff.confirm_command`.
+
+An install that records nothing and is not a handoff is a failure: a pip or pipx
+run that exits with an error exits `1` with no YAML document, and stderr names
+the command and its exit code.
 
 **Notation.** `a.b` is key `b` inside mapping `a`; `a[].b` is key `b` in each
 item of list `a`; the items of a list document are `[]`. Documented keys are
@@ -179,7 +184,7 @@ and exactly one of `install`, `update`, or `handoff`.
 | Key | Type | Description |
 |---|---|---|
 | `download` | mapping | Always present |
-| `download.path` | path | The downloaded file; for a handoff, the package to install |
+| `download.path` | path | The downloaded file; for a handoff, the package or installer to run |
 | `download.filename` | string | File name |
 | `download.tag` | string | Release tag |
 | `download.source` | string | `asset` or `archive` |
@@ -189,7 +194,7 @@ and exactly one of `install`, `update`, or `handoff`.
 | `download.selection` | mapping or null | [Selection inputs](#selection-inputs) |
 | `install` | mapping | Present for a new install: the [Install result](#install-result) |
 | `update` | mapping | Present for an update: the [Update result](#update-result) |
-| `handoff` | mapping | Present when a `.deb`/`.rpm` was selected: the [Handoff](#handoff); nothing is recorded |
+| `handoff` | mapping | Present when a `.deb`/`.rpm` or a Windows installer was selected: the [Handoff](#handoff); nothing is recorded |
 
 ## Install result
 
@@ -207,8 +212,10 @@ and exactly one of `install`, `update`, or `handoff`.
 | `notes` | list of strings | Result notes |
 | `keep_source` | boolean | Whether `--keep-source` was given |
 | `source_removed` | boolean | `true` when the source file was deleted |
-| `exit_code` | integer or null | Exit status of the installer, pip, or pipx process |
-| `success_verified` | boolean | `true` when an installer's success was verified |
+| `exit_code` | integer or null | Exit status of the pip or pipx process |
+| `success_verified` | boolean | `true` when `--confirm --program` verified a Windows installer |
+| `verified` | boolean or null | For a `windows_installer`: `true` when `--program` matched an installed program, `false` when recorded on acknowledgment; `null` for other kinds |
+| `programs` | list | For a verified `windows_installer`: the matched installed programs, each with `name` and `version` (string or null); empty otherwise |
 | `pipx_name` | string or null | pipx app name (package name plus suffix) |
 | `pipx_suffix` | string or null | pipx `--suffix` |
 | `package_name` | string or null | System package name (`system_package` only) |
@@ -286,13 +293,15 @@ One installed version removed by `uninstall`, an update, or `KEEP_VERSIONS`.
 
 ## Handoff
 
-A system package step left to the user or the calling program.
+A system package or Windows installer step left to the user or the calling program.
 
 | Key | Type | Description |
 |---|---|---|
-| `package_manager` | string | `apt`, `dnf`, or `zypper` |
+| `kind` | string | `system_package` (`.deb`/`.rpm`) or `windows_installer` |
+| `package_manager` | string or null | `apt`, `dnf`, or `zypper`; `null` for a Windows installer |
 | `package_name` | string or null | Package to remove; set in uninstall handoffs, `null` in install handoffs |
-| `command` | string | The package manager step joined with `&&` to `confirm_command` |
+| `command` | string | A system package: the package manager step joined with `&&` to `confirm_command` (POSIX shell). A Windows installer: `installer_command` joined with `;` to `confirm_command` (PowerShell) |
+| `installer_command` | string or null | For a Windows installer, `Start-Process -Wait` on the installer (`msiexec /i` for `.msi`); `null` for system packages |
 | `confirm_command` | string | The `gitnest install --confirm` or `gitnest uninstall --confirm` command alone |
 
 ## App list
@@ -333,6 +342,8 @@ A downloaded tag directory, or an installed record.
 | `package_manager` | string or null | `apt`, `dnf`, or `zypper` |
 | `origin` | string or null | Where the installed file came from |
 | `active` | boolean | `true` for an installed version that owns launchers or shortcuts; `false` for downloads |
+| `verified` | boolean or null | For a `windows_installer` record: `true` when `--program` verified it, `false` when recorded on acknowledgment; `null` for other kinds and for records of gitnest 0.6.0 and earlier |
+| `programs` | list | For a verified `windows_installer` record: the matched installed programs, each with `name` and `version`; empty otherwise |
 
 ## Clean result
 

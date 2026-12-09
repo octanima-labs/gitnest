@@ -1162,6 +1162,48 @@ def test_resolve_asset_report_lists_every_asset(monkeypatch) -> None:
     assert statuses["tool-x86_64-unknown-linux-gnu.tar.gz.sha256"] == ("excluded", "checksum or signature file")
 
 
+def _joplin_payload() -> dict:
+    payload = _release_payload()
+    payload["assets"] = [
+        _asset_payload(1, "Joplin-3.7.24.AppImage"),
+        _asset_payload(2, "Joplin-Setup-3.7.24.exe"),
+        _asset_payload(3, "JoplinPortable.exe"),
+        _asset_payload(4, "latest.yml"),
+    ]
+    return payload
+
+
+@responses.activate
+def test_dry_run_on_windows_lists_the_excluded_installer(monkeypatch) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    responses.get(LATEST_URL, json=_joplin_payload(), status=200)
+    github = Github(owner="apple", repo="swift-protobuf")
+
+    report = github.resolve_asset(platform=Platform("windows", "x86_64")).report()
+
+    assert report["selected"] == "JoplinPortable.exe"
+    statuses = {item["name"]: (item["status"], item["reason"]) for item in report["assets"]}
+    assert statuses["Joplin-Setup-3.7.24.exe"] == ("excluded", platforms.WINDOWS_INSTALLER_REASON)
+
+
+@responses.activate
+@pytest.mark.parametrize(
+    ("kwargs", "selected"),
+    [
+        ({"pattern": "*Setup*.exe"}, "Joplin-Setup-3.7.24.exe"),
+        ({"filename": "Joplin-Setup-3.7.24.exe"}, "Joplin-Setup-3.7.24.exe"),
+    ],
+)
+def test_requested_installer_is_selected(monkeypatch, kwargs, selected) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf())
+    responses.get(LATEST_URL, json=_joplin_payload(), status=200)
+    platform = None if "filename" in kwargs else Platform("windows", "x86_64")
+
+    report = Github(owner="apple", repo="swift-protobuf").resolve_asset(platform=platform, **kwargs).report()
+
+    assert report["selected"] == selected
+
+
 @responses.activate
 def test_pattern_never_falls_back_to_source_archive(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))

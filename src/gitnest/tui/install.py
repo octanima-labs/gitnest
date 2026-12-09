@@ -36,7 +36,7 @@ from textual.widgets import (
     TabPane,
 )
 
-from .. import syspkg, ui
+from .. import installers, syspkg, ui
 from ..metadata import make_repo_key
 from ..remotes import (
     DIRECT,
@@ -50,6 +50,8 @@ from ..remotes import (
     tag_dir_name,
 )
 from ..utils import (
+    INSTALL_WINDOWS_INSTALLER,
+    INSTALLER_HANDOFF_MESSAGE,
     DownloadInstallInfo,
     InstallInfo,
     InstallSource,
@@ -58,6 +60,7 @@ from ..utils import (
     check_install_options,
     check_install_source,
     confirm_system_package,
+    confirm_windows_installer,
     install,
     install_from_url,
     resolution_names,
@@ -93,12 +96,25 @@ CHECK_HINT = "Press Enter in a field (or Check) to see what gitnest would instal
 
 @dataclass(frozen=True)
 class _Handoff:
-    """A system package waiting for the package manager: the file, its origin, and the command."""
+    """A system package or Windows installer waiting for the user: the file, its origin, and the command."""
 
     path: Path
     origin: str | None
     command: str
     untrusted: tuple[str, str, str, str] | None = None
+    kind: str = "system_package"
+    """``system_package`` or ``windows_installer`` (see :class:`gitnest.HandoffInfo`)."""
+
+    @property
+    def installer(self) -> bool:
+        return self.kind == INSTALL_WINDOWS_INSTALLER
+
+    @property
+    def instructions(self) -> str:
+        """What the user does with ``command``, ending before the command itself."""
+        if self.installer:
+            return f"{INSTALLER_HANDOFF_MESSAGE}. Run this in PowerShell, then Confirm install:"
+        return "gitnest does not install system packages. Run this in a shell, then Confirm install:"
 
 
 class InstallScreen(Screen[None]):
@@ -516,7 +532,15 @@ class InstallScreen(Screen[None]):
                 self._summary(f"gitnest does not install system packages, and {error}.", error=True)
                 return
             self.handoff = _Handoff(source.path, origin, command, context)
-            lines.append("gitnest does not install system packages. Run this in a shell, then Confirm install:")
+            lines.append(self.handoff.instructions)
+            lines.append(f"  {self.handoff.command}")
+            self.offer = Offer()
+        elif source.windows_installer:
+            origin = self._value("#origin") or None
+            release = format_target(*context) if context is not None else None
+            command = installers.handoff_command(source.path, release, origin=origin)
+            self.handoff = _Handoff(source.path, origin, command, context, kind=INSTALL_WINDOWS_INSTALLER)
+            lines.append(self.handoff.instructions)
             lines.append(f"  {self.handoff.command}")
             self.offer = Offer()
         else:
@@ -615,15 +639,12 @@ class InstallScreen(Screen[None]):
         handoff = result.handoff if isinstance(result, DownloadInstallInfo) else None
         if handoff is not None:
             download = result.download
-            self.handoff = _Handoff(download.path, download.source_url, handoff.command)
-            lines = [
-                (
-                    f"Downloaded {download.filename}. gitnest does not install system packages. Run this in a shell, "
-                    "then Confirm install:"
-                ),
-                f"  {handoff.command}",
-            ]
-            log.warning("gitnest does not install system packages. Run:\n  %s", handoff.command)
+            self.handoff = _Handoff(download.path, download.source_url, handoff.command, kind=handoff.kind)
+            lines = [f"Downloaded {download.filename}. {self.handoff.instructions}", f"  {handoff.command}"]
+            if self.handoff.installer:
+                log.warning("%s. Run in PowerShell:\n  %s", INSTALLER_HANDOFF_MESSAGE, handoff.command)
+            else:
+                log.warning("gitnest does not install system packages. Run:\n  %s", handoff.command)
         else:
             log.log(ui.SUCCESS, "%s", lines[0])
             for line in lines[1:]:
@@ -654,11 +675,17 @@ class InstallScreen(Screen[None]):
         keep = self._checked_box("#keep")
 
         def confirm() -> InstallInfo:
+            if handoff.installer:
+                return confirm_windows_installer(handoff.path, keep_source=keep, origin=handoff.origin, **untrusted)
             return confirm_system_package(handoff.path, keep_source=keep, origin=handoff.origin, **untrusted)
 
         def confirmed(info: InstallInfo) -> None:
             self.handoff = None
-            line = f"Confirmed {info.package_manager} package {info.package_name} {info.package_version}"
+            if info.kind == INSTALL_WINDOWS_INSTALLER:
+                verified = "verified" if info.verified else "not verified"
+                line = f"Confirmed Windows installer {info.source_path.name} ({verified})"
+            else:
+                line = f"Confirmed {info.package_manager} package {info.package_name} {info.package_version}"
             log.log(ui.SUCCESS, "%s into %s", line, info.destination)
             self._summary(f"{line}; gitnest recorded it.")
             if self.repo_key is not None:

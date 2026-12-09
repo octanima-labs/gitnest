@@ -145,6 +145,8 @@ SECTIONS: dict[str, list[Entry]] = {
         "source_removed",
         "exit_code",
         "success_verified",
+        "verified",
+        "programs",
         "pipx_name",
         "pipx_suffix",
         "package_name",
@@ -206,7 +208,7 @@ SECTIONS: dict[str, list[Entry]] = {
         "handoff",
         ("handoff.", "Handoff"),
     ],
-    "Handoff": ["package_manager", "package_name", "command", "confirm_command"],
+    "Handoff": ["kind", "package_manager", "package_name", "command", "installer_command", "confirm_command"],
     "App list": [
         "app_dir",
         "installed_only",
@@ -237,6 +239,8 @@ SECTIONS: dict[str, list[Entry]] = {
         "package_manager",
         "origin",
         "active",
+        "verified",
+        "programs",
     ],
     "Clean result": ["dry_run", "paths", "paths[].path", "paths[].size", "freed"],
     "PATH setup": ["target_path", "changed", "already_configured", "method", "modified_path", "registry_key", "notes"],
@@ -613,10 +617,12 @@ def test_uninstall_handoff_yaml_from_a_real_record(monkeypatch, capsys, tmp_path
     confirm = f"gitnest uninstall --confirm github/o/r --id {shlex.quote(record_id)}"
     [removed] = payload["removed"]
     assert removed["handoff"] == {
+        "kind": "system_package",
         "package_manager": "apt",
         "command": f"sudo apt remove app && {confirm}",
         "confirm_command": confirm,
         "package_name": "app",
+        "installer_command": None,
     }
     assert "handoff_command" not in removed
     assert removed["metadata_removed"] is False

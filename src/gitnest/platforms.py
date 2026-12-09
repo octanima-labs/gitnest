@@ -284,6 +284,17 @@ EXTENSION_CONTENT_TYPES = {
     ".whl": {"application/x-wheel+zip", "application/vnd.python-wheel"},
 }
 SELECTION_HINT = "Narrow the selection with --asset-name, --os, --arch, --ext, or a target selector."
+WINDOWS_INSTALLER_KINDS = (".exe", ".msi")
+"""Asset kinds that may be Windows installers; :func:`is_windows_installer_name` decides by name."""
+INSTALLER_NAME_MARKERS = ("setup", "installer", "install")
+"""Words that make an ``.exe`` a Windows installer when its name (without the extension) contains one."""
+WINDOWS_INSTALLER_REASON = (
+    "Windows installer: gitnest hands it off; request it with --ext .exe/.msi or a pattern such as '*Setup*.exe'"
+)
+WINDOWS_INSTALLER_HINT = (
+    "Windows installers are selected only on request: pass --ext .msi or --ext .exe, "
+    "or a pattern such as '*Setup*.exe'."
+)
 
 _WHEEL_LINUX_PLATFORM = re.compile(r"^(?P<family>manylinux|musllinux|linux)(?:\d+|_\d+_\d+)?_(?P<arch>.+)$")
 _WHEEL_MACOS_PLATFORM = re.compile(r"^macosx_\d+_\d+_(?P<arch>.+)$")
@@ -721,6 +732,22 @@ def matches_pattern(name: str, pattern: str) -> bool:
     return fnmatchcase(name.lower(), pattern.lower())
 
 
+def is_windows_installer_name(name: str) -> bool:
+    """Return whether the file ``name`` is a Windows installer, judged by its name alone on every OS.
+
+    An ``.msi`` file is an installer; an ``.exe`` file is one when its name without the extension
+    contains ``setup``, ``installer``, or ``install``, ignoring case. Other ``.exe`` files are
+    standalone executables. gitnest never runs installers: it hands them off.
+    """
+    lower = name.lower()
+    if lower.endswith(".msi"):
+        return True
+    if not lower.endswith(".exe"):
+        return False
+    stem = lower[: -len(".exe")]
+    return any(marker in stem for marker in INSTALLER_NAME_MARKERS)
+
+
 def is_sidecar(name: str) -> bool:
     """Return whether an asset is a checksum, signature, certificate, SBOM, or attestation file."""
     lower = name.lower()
@@ -968,6 +995,12 @@ def select_assets(
     note, and with ``check_explicit_packages`` an explicit ``ext`` outside it
     matches nothing.
 
+    Windows installers (see :func:`is_windows_installer_name`) are likewise never chosen
+    implicitly on Windows targets: only an ``ext`` of ``.exe`` or ``.msi`` (including one
+    taken from ``pattern``), a ``pattern`` that matches them, or a preference entry selects
+    them. ``filters`` alone do not. Excluded installers carry
+    :data:`WINDOWS_INSTALLER_REASON`.
+
     :returns: a :class:`SelectionResult`; a single candidate is the selection.
     """
     asset_pattern = normalize_pattern(pattern)
@@ -1088,6 +1121,12 @@ def _run_pipeline(
             [i for i in pool if asset_extension(assets[i].name) in installable],
             lambda i: _kind_reason(assets[i].name, target.os),
         )
+        if target.os == OS_WINDOWS and pattern is None:
+            # Installers are handed off, never run: only an explicit kind or a pattern requests them.
+            pool = keep(
+                [i for i in pool if not is_windows_installer_name(assets[i].name)],
+                _constant_reason(WINDOWS_INSTALLER_REASON),
+            )
     kind_matched = bool(pool)
 
     for asset_filter in asset_filters:
@@ -1186,6 +1225,8 @@ def no_match_message(result: SelectionResult[Any]) -> str:
     )
     if unsupported:
         parts.append(f"Formats gitnest cannot install yet: {', '.join(unsupported)}")
+    if any(decision.reason == WINDOWS_INSTALLER_REASON for decision in result.decisions):
+        parts.append(WINDOWS_INSTALLER_HINT)
     parts.append(SELECTION_HINT)
     return "\n".join(parts)
 

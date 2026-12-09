@@ -144,13 +144,12 @@ CHILD = [
 ]
 
 
-@pytest.mark.parametrize("runner", [utils._run_process, utils._run_installer])
-def test_process_output_goes_to_the_reporter_with_stdin_closed(monkeypatch, capfd, runner) -> None:
+def test_process_output_goes_to_the_reporter_with_stdin_closed(monkeypatch, capfd) -> None:
     monkeypatch.setattr("sys.stdin", _TTY(""))
     recorder = Recorder()
 
     with ui.use_reporter(recorder):
-        _pid, exit_code = runner(CHILD)
+        _pid, exit_code = utils._run_process(CHILD)
 
     assert exit_code == 0
     assert sorted(recorder.lines) == ["err line", "out line", "stdin closed"]  # stdout is block-buffered

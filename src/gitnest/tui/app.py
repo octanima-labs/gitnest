@@ -274,7 +274,7 @@ class GitnestApp(App[None]):
         self.progress: ProgressState | None = None
         """The download or extraction in progress, or ``None``."""
         self.activity: str | None = None
-        """The process or request running now (pipx, pip, an installer, an API query), or ``None``."""
+        """The process or request running now (pipx, pip, an API query), or ``None``."""
         self._app_key: str | None = None
         self._version_key: str | None = None
 
