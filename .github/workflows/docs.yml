@@ -16,12 +16,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: Build and deploy documentation
+  # Build and deploy run as separate jobs: deploy-pages lists the run's
+  # artifacts right away, and an upload from the same job may not be listed
+  # yet ("No artifacts named github-pages were found").
+  build:
+    name: Build documentation
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
       - name: Check out repository
@@ -46,6 +46,15 @@ jobs:
         with:
           path: docs/_build/html
 
+  deploy:
+    name: Deploy documentation
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
