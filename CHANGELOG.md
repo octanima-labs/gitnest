@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-09
+
 ### Breaking Changes
 
 - gitnest never runs Windows installers (`.msi` files, and `.exe` files whose name contains `setup`, `installer`, or `install`). `gitnest install -D` downloads a selected installer and prints a PowerShell handoff, `Start-Process -Wait -FilePath 'PATH'; gitnest install --confirm 'PATH' --origin 'URL'` (`msiexec /i` for `.msi`), exits 0, and records nothing, as it does for `.deb`/`.rpm`. `gitnest install PATH` for a local installer exits 1 with the same command. Installers started with no arguments waited for clicks and hung in sessions without a desktop (SSH, CI, front ends); front ends now run them with their own arguments and then confirm. The library's `install(..., expected_paths=)` parameter is gone, and `InstallInfo` lost the informational `verified_paths` and `installed_programs` fields.
