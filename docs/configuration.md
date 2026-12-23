@@ -49,7 +49,7 @@ assets:
 
 `assets.<os>` holds per-OS preferences for platform-based asset selection (`linux`, `windows`, or `macos`; the target OS chooses the list, so `--os windows` uses the Windows one):
 
-- `preferred_extensions`: asset kinds tried in order, as if each were `--ext`. The first kind that fits this machine wins; when none fits, selection works as without preferences. Kinds not installable on that OS (such as `.exe` under `linux`) are ignored and shown by `--dry-run`. Under `linux`, `.deb` and `.rpm` entries are allowed and are skipped (with a `--dry-run` note) unless this machine's distribution supports them; see [System packages](installing.md#system-packages-deb-and-rpm).
+- `preferred_extensions`: asset kinds tried in order, as if each were `--ext`. The first kind that fits this machine wins; when none fits, selection works as without preferences. Kinds not installable on that OS (such as `.exe` under `linux`) are ignored and shown by `--dry-run`. Under `linux`, `.deb` and `.rpm` entries are allowed and are skipped (with a `--dry-run` note) unless this machine's distribution supports them; see [System packages](installing.md#system-packages-deb-and-rpm). Under `linux` and `macos`, `executable` (no dot) prefers [bare executables](downloads.md#bare-executables), program files without an extension; under `windows` it is ignored.
 - `preferred_variants`: words that only break ties, matched against whole words in asset names. The default `windows.preferred_variants: [msvc]` picks the MSVC build when a release ships both `gnu` and `msvc` Windows builds.
 
 ```yaml

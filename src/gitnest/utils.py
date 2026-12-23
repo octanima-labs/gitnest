@@ -37,7 +37,7 @@ from pathlib import Path, PurePosixPath
 from shutil import copyfile, move, rmtree
 import subprocess
 import sys
-from typing import IO, Any
+from typing import IO, Any, Literal
 
 from packaging.utils import InvalidWheelFilename, parse_wheel_filename
 
@@ -94,6 +94,8 @@ INSTALL_APP_BUNDLE = "app_bundle"
 INSTALL_PYTHON_WHEEL = "python_wheel"
 INSTALL_PIPX = "pipx"
 INSTALL_SYSTEM_PACKAGE = "system_package"
+INSTALL_EXECUTABLE = platforms.EXECUTABLE_KIND
+"""Install kind of bare executables: one native program file without an extension (Linux, macOS)."""
 WINDOWS_EXECUTABLE_SUFFIXES = {".exe", ".bat", ".cmd", ".ps1"}
 PIPX_EXTENSIONS = [".tar", ".tgz", ".tar.gz", ".zip", ".whl"]
 EXTRACT_CHUNK_SIZE = 1024 * 1024
@@ -832,7 +834,9 @@ def _platform_problem(name: str, *, ignore_platform: bool) -> str | None:
     )
 
 
-UPDATABLE_KINDS = frozenset({INSTALL_ARCHIVE, INSTALL_APPIMAGE, INSTALL_WINDOWS_EXECUTABLE, INSTALL_PIPX})
+UPDATABLE_KINDS = frozenset(
+    {INSTALL_ARCHIVE, INSTALL_APPIMAGE, INSTALL_EXECUTABLE, INSTALL_WINDOWS_EXECUTABLE, INSTALL_PIPX}
+)
 
 
 def _check_update_kind(kind: str) -> None:
@@ -847,8 +851,11 @@ def _check_update_kind(kind: str) -> None:
     raise ValueError(f"Unsupported installed record for update: {kind}")
 
 
-SWITCHABLE_KINDS = frozenset({INSTALL_ARCHIVE, INSTALL_APPIMAGE, INSTALL_WINDOWS_EXECUTABLE})
+SWITCHABLE_KINDS = frozenset({INSTALL_ARCHIVE, INSTALL_APPIMAGE, INSTALL_EXECUTABLE, INSTALL_WINDOWS_EXECUTABLE})
 """Kinds whose launchers gitnest creates, so several versions can stay installed and switch."""
+
+SINGLE_FILE_KINDS = frozenset({INSTALL_APPIMAGE, INSTALL_EXECUTABLE, INSTALL_WINDOWS_EXECUTABLE})
+"""Switchable kinds that install one file, which every launcher of the version runs."""
 
 LinkSpec = tuple[str, str | None]
 """A launcher requested by name: ``(name, path)`` runs ``path`` inside the installed version
@@ -863,6 +870,12 @@ to ``(name, executable)`` pairs. :func:`ask_launchers` asks on the terminal."""
 
 _LINK_CHOOSER: ContextVar[LaunchersChooser | None] = ContextVar("gitnest_link_chooser", default=None)
 """The ``choose_links`` callback of the install running in this thread (see :func:`_install_local`)."""
+
+_LINK_SHORTCUTS: ContextVar[bool] = ContextVar("gitnest_link_shortcuts", default=True)
+"""While a ``choose_links`` callback runs: whether the chosen launchers get user-menu shortcuts.
+
+False for bare executables, so a front end can say so and check names against the launcher directory only.
+"""
 
 
 def _is_switchable(record: InstallRecord) -> bool:
@@ -1100,6 +1113,8 @@ def _safe_update_source(path: Path, *, pipx: bool) -> None:
         return
     if _check_file_ext(path, ".exe") and _windows_kind(path) == INSTALL_WINDOWS_EXECUTABLE:
         return
+    if _is_bare_source(path):
+        return
     raise ValueError(f"Unsupported update source: {path.name}")
 
 
@@ -1119,6 +1134,100 @@ def _infer_link_specs(record: InstallRecord) -> tuple[tuple[str, str], ...]:
     return tuple(specs)
 
 
+_ELF_MACHINES = {3: platforms.ARCH_X86, 40: platforms.ARCH_ARMV7, 62: platforms.ARCH_X86_64, 183: platforms.ARCH_ARM64}
+_MACHO_CPU_TYPES = {
+    7: platforms.ARCH_X86,
+    0x01000007: platforms.ARCH_X86_64,
+    12: platforms.ARCH_ARMV7,
+    0x0100000C: platforms.ARCH_ARM64,
+}
+_ByteOrder = Literal["big", "little"]
+_MACHO_THIN: dict[bytes, _ByteOrder] = {
+    b"\xfe\xed\xfa\xce": "big",
+    b"\xfe\xed\xfa\xcf": "big",
+    b"\xce\xfa\xed\xfe": "little",
+    b"\xcf\xfa\xed\xfe": "little",
+}
+_MACHO_FAT = {b"\xca\xfe\xba\xbe": 20, b"\xca\xfe\xba\xbf": 32}  # fat_arch entry sizes
+_MACHO_MAX_SLICES = 20
+"""Universal Mach-O files have few slices; Java class files put a version of 45 or more there."""
+_NATIVE_HEADER_SIZE = 4096
+
+
+@dataclass(frozen=True)
+class _NativeFormat:
+    """What the header of a file says: the OS whose program format it has, and its architectures.
+
+    ``os`` is ``linux`` for ELF and ``macos`` for Mach-O, else ``None``; ``arches`` lists each
+    slice's architecture (``unknown (N)`` for machine values gitnest does not know).
+    """
+
+    os: str | None
+    arches: tuple[str, ...] = ()
+    description: str = "an unrecognized file"
+
+
+def _native_format(path: Path) -> _NativeFormat:
+    """Read the header of ``path`` and tell an ELF or Mach-O program from any other file."""
+    with path.open("rb") as file:
+        header = file.read(_NATIVE_HEADER_SIZE)
+    if header.startswith(b"\x7fELF") and len(header) >= 20:
+        order: _ByteOrder = "big" if header[5] == 2 else "little"
+        machine = int.from_bytes(header[18:20], order)
+        arch = _ELF_MACHINES.get(machine, f"unknown ({machine})")
+        return _NativeFormat(platforms.OS_LINUX, (arch,), f"an ELF (Linux) program for {arch}")
+    magic = header[:4]
+    if magic in _MACHO_THIN and len(header) >= 8:
+        cpu = int.from_bytes(header[4:8], _MACHO_THIN[magic])
+        arch = _MACHO_CPU_TYPES.get(cpu, f"unknown ({cpu:#x})")
+        return _NativeFormat(platforms.OS_MACOS, (arch,), f"a Mach-O (macOS) program for {arch}")
+    if magic in _MACHO_FAT and len(header) >= 8:
+        count = int.from_bytes(header[4:8], "big")
+        entry = _MACHO_FAT[magic]
+        if 0 < count < _MACHO_MAX_SLICES and len(header) >= 8 + count * entry:
+            arches = tuple(
+                _MACHO_CPU_TYPES.get(cpu, f"unknown ({cpu:#x})")
+                for index in range(count)
+                for cpu in (int.from_bytes(header[8 + index * entry : 12 + index * entry], "big"),)
+            )
+            return _NativeFormat(
+                platforms.OS_MACOS, arches, f"a universal Mach-O (macOS) program for {', '.join(arches)}"
+            )
+    if not header:
+        return _NativeFormat(None, description="an empty file")
+    if header.startswith(b"#!"):
+        first = header.splitlines()[0].decode(errors="replace")
+        return _NativeFormat(None, description=f"a script ({first[:60]})")
+    if b"\0" not in header:
+        return _NativeFormat(None, description="a text file")
+    return _NativeFormat(None)
+
+
+def _check_native_program(path: Path, *, ignore_platform: bool) -> None:
+    """Raise unless ``path`` is a native program this machine runs (see :func:`install_executable`)."""
+    host_os = platforms.host_os()
+    found = _native_format(path)
+    expected = {platforms.OS_LINUX: "a Linux", platforms.OS_MACOS: "a macOS"}.get(host_os or "", "a native")
+    if found.os is None or (host_os is not None and found.os != host_os):
+        raise ValueError(f"{path.name} is not {expected} program: it is {found.description}.")
+    if ignore_platform:
+        return
+    try:
+        host = platforms.detect_platform()
+    except ValueError:
+        return
+    if not any(platforms.runs_arch(host, arch) for arch in found.arches):
+        raise ValueError(
+            f"{path.name} is {found.description}, not for this machine ({host}). Use gitnest download for "
+            "files meant for other platforms, or pass --ignore-platform to install it anyway."
+        )
+
+
+def _is_bare_source(path: Path) -> bool:
+    """Return whether the local file ``path`` installs as a bare executable here (never on Windows)."""
+    return not _is_windows_host() and platforms.is_bare_name(path.name) and path.is_file()
+
+
 def _list_item_kind(path: Path) -> str:
     if path.is_dir():
         if _check_file_ext(path, ".app"):
@@ -1132,6 +1241,12 @@ def _list_item_kind(path: Path) -> str:
         return _windows_kind(path)
     if _check_file_ext(path, ".whl"):
         return INSTALL_PYTHON_WHEEL
+    if platforms.is_bare_name(path.name):
+        try:
+            if _native_format(path).os is not None:
+                return INSTALL_EXECUTABLE
+        except OSError:
+            pass
     return "file"
 
 
@@ -1710,6 +1825,7 @@ def _select_links(
     repo: str,
     links: Sequence[LinkSpec] | None,
     no_links: bool,
+    shortcuts: bool = True,
 ) -> tuple[tuple[str, Path], ...]:
     if links is not None:
         return _resolve_links(destination, links, candidates)
@@ -1718,15 +1834,18 @@ def _select_links(
     chooser = _LINK_CHOOSER.get()
     if chooser is not None:
         # A front end asks instead of the terminal; its names are checked like --link names.
-        return tuple(
-            (_path_segment(name, "launcher name"), Path(executable))
-            for name, executable in chooser(destination, candidates, repo)
-        )
+        token = _LINK_SHORTCUTS.set(shortcuts)
+        try:
+            chosen = chooser(destination, candidates, repo)
+        finally:
+            _LINK_SHORTCUTS.reset(token)
+        return tuple((_path_segment(name, "launcher name"), Path(executable)) for name, executable in chosen)
     if not sys.stdin.isatty():
         return ()
 
+    where = f"launchers in {_bin_dir()} and user-menu shortcuts" if shortcuts else f"launchers in {_bin_dir()}"
     selection = ui.choose(
-        f"Select executables for launchers in {_bin_dir()} and user-menu shortcuts (Enter for none):",
+        f"Select executables for {where} (Enter for none):",
         [str(candidate.relative_to(destination)) for candidate in candidates],
     )
     if not selection:
@@ -1738,21 +1857,24 @@ def _select_links(
             ui.ask(
                 f"Launcher name for {target.relative_to(destination)}",
                 proposal,
-                validate=lambda name: _launcher_name_problem(name, names),
+                validate=lambda name: _launcher_name_problem(name, names, shortcuts=shortcuts),
             )
         )
     return tuple(zip(names, selected, strict=True))
 
 
-def _launcher_name_problem(name: str, chosen: Sequence[str]) -> str | None:
-    """Return why ``name`` cannot name a new launcher, or ``None`` when it can."""
+def _launcher_name_problem(name: str, chosen: Sequence[str], *, shortcuts: bool = True) -> str | None:
+    """Return why ``name`` cannot name a new launcher, or ``None`` when it can.
+
+    ``shortcuts`` is false for kinds without user-menu shortcuts, whose names only need a free launcher path.
+    """
     try:
         _path_segment(name, "launcher name")
     except ValueError:
         return f"{name!r} is not a valid launcher name: use one file name without path separators."
     if name in chosen:
         return f"Launcher name {name} is already chosen for another executable."
-    for path in _launcher_targets((name,)):
+    for path in _launcher_targets((name,), shortcuts=shortcuts):
         if _path_taken(path):
             return f"Launcher name {name} is taken: {path} already exists."
     return None
@@ -1932,8 +2054,10 @@ def _replace_symlink(path: Path, target: Path) -> None:
     os.replace(temporary, path)
 
 
-def _point_launcher(name: str, target: Path, metadata: ShortcutMetadata | None = None) -> tuple[Path, Path]:
-    """Create or atomically retarget the launcher and shortcut ``name`` to run ``target``.
+def _point_launcher(
+    name: str, target: Path, metadata: ShortcutMetadata | None = None, *, shortcut: bool = True
+) -> tuple[Path, Path | None]:
+    """Create or atomically retarget the launcher ``name``, and its shortcut when ``shortcut``, to run ``target``.
 
     The shortcut is rewritten with ``metadata`` (the target version's icon and window class).
     """
@@ -1942,10 +2066,12 @@ def _point_launcher(name: str, target: Path, metadata: ShortcutMetadata | None =
         _replace_text(link, _command_text(target, windows=True), executable=False)
     else:
         _replace_symlink(link, target)
-    shortcut = _shortcut_path(name)
+    if not shortcut:
+        return link, None
+    shortcut_path = _shortcut_path(name)
     text, executable = _shortcut_text(name, target, metadata)
-    _replace_text(shortcut, text, executable=executable)
-    return link, shortcut
+    _replace_text(shortcut_path, text, executable=executable)
+    return link, shortcut_path
 
 
 def _path_taken(path: Path) -> bool:
@@ -1966,9 +2092,21 @@ def _launcher_conflict(path: Path) -> FileExistsError:
     )
 
 
-def _launcher_targets(names: Iterable[str]) -> tuple[Path, ...]:
-    """Return every launcher and shortcut path that the given launcher names would create."""
-    return tuple(path for name in names for path in (_launcher_path(name), _shortcut_path(name)))
+def _creates_shortcuts(kind: object) -> bool:
+    """Return whether launchers of an install ``kind`` come with user-menu shortcuts.
+
+    Bare executables are command-line programs, so they get launchers only.
+    """
+    return kind != INSTALL_EXECUTABLE
+
+
+def _launcher_targets(names: Iterable[str], *, shortcuts: bool = True) -> tuple[Path, ...]:
+    """Return every launcher path, and shortcut path when ``shortcuts``, that the launcher names would create."""
+    return tuple(
+        path
+        for name in names
+        for path in ((_launcher_path(name), _shortcut_path(name)) if shortcuts else (_launcher_path(name),))
+    )
 
 
 def _check_launcher_paths(paths: Sequence[Path], *, owned: Callable[[Path], bool] | None = None) -> None:
@@ -2334,6 +2472,13 @@ def _shortcut_metadata(
     return ShortcutMetadata(), ()
 
 
+def _unused_icon_notes(icon: str | Path | None) -> tuple[str, ...]:
+    """Explain that ``icon`` was not used because bare executables get no user-menu shortcut."""
+    if icon is None:
+        return ()
+    return (f"Bare executables get no user-menu shortcut, so --icon {icon} was not used.",)
+
+
 def _remove_copied_icon(metadata: ShortcutMetadata) -> None:
     if metadata.icon_path is not None and metadata.icon_path.name.startswith(f"{ICON_COPY_STEM}."):
         metadata.icon_path.unlink(missing_ok=True)
@@ -2378,20 +2523,25 @@ def _create_launchers(
     so nothing is read or run for an install without launchers. A later failure removes the
     launchers created so far and a copied icon.
     """
+    shortcuts = _creates_shortcuts(kind)
     selected = _select_links(
         context.destination,
         candidates,
         repo=context.repo,
         links=links,
         no_links=no_links,
+        shortcuts=shortcuts,
     )
     if not selected:
         return _Launchers(notes=(f"No launchers were created, so --icon {icon} was not used.",) if icon is not None else ())
-    _check_launcher_paths(_launcher_targets(name for name, _target in selected))
+    _check_launcher_paths(_launcher_targets((name for name, _target in selected), shortcuts=shortcuts))
     targets = [(name, target.resolve(strict=False)) for name, target in selected]
-    metadata, notes = _shortcut_metadata(
-        context.destination, kind, [target for _name, target in targets], members=members, icon=icon
-    )
+    if shortcuts:
+        metadata, notes = _shortcut_metadata(
+            context.destination, kind, [target for _name, target in targets], members=members, icon=icon
+        )
+    else:
+        metadata, notes = ShortcutMetadata(), _unused_icon_notes(icon)
 
     executable_paths: list[Path] = []
     link_paths: list[Path] = []
@@ -2401,8 +2551,11 @@ def _create_launchers(
             _make_executable(target)
             executable_paths.append(target)
             link_paths.append(_create_bin_link(launcher_name, target))
-            shortcut_paths.append(_create_shortcut(launcher_name, target, metadata))
-            log.debug("Created launcher %s and shortcut %s for %s", link_paths[-1], shortcut_paths[-1], target)
+            if shortcuts:
+                shortcut_paths.append(_create_shortcut(launcher_name, target, metadata))
+                log.debug("Created launcher %s and shortcut %s for %s", link_paths[-1], shortcut_paths[-1], target)
+            else:
+                log.debug("Created launcher %s for %s", link_paths[-1], target)
     except BaseException:
         log.debug("Removing launchers created before the failure")
         _remove_paths((*link_paths, *shortcut_paths))
@@ -2818,12 +2971,13 @@ def _installed_file(record: InstallRecord) -> Path:
 def _map_launchers(sources: Sequence[InstallRecord], target: InstallRecord) -> tuple[_LauncherMove, ...]:
     """Map every launcher of ``sources`` to the same executable inside ``target``.
 
-    Archives keep the relative path; AppImages and standalone executables use the target's own file,
-    whatever its (often versioned) name.
+    Archives keep the relative path; AppImages, bare executables, and standalone executables use
+    the target's own file, whatever its (often versioned) name. A launcher of a single-file version
+    moving to an archive runs the archive executable its name picks, as a name-only link would.
     """
     moves: list[_LauncherMove] = []
     seen: set[str] = set()
-    single_file = target.data.get("kind") in {INSTALL_APPIMAGE, INSTALL_WINDOWS_EXECUTABLE}
+    single_file = target.data.get("kind") in SINGLE_FILE_KINDS
     for source in sources:
         links = _record_paths(source, "link_paths")
         executables = _record_paths(source, "executable_paths")
@@ -2834,6 +2988,10 @@ def _map_launchers(sources: Sequence[InstallRecord], target: InstallRecord) -> t
             seen.add(name)
             if single_file:
                 moves.append(_LauncherMove(name, _installed_file(target)))
+                continue
+            if source.data.get("kind") in SINGLE_FILE_KINDS:
+                # A single file's name says nothing about the archive layout: pick by launcher name.
+                moves.append(_LauncherMove(name, _resolve_named_link(target.destination, name, _switch_candidates(target))))
                 continue
             relative = _relative_to_destination(executables[index], source.destination) if len(executables) == len(links) else None
             if relative is None:
@@ -2852,7 +3010,7 @@ def _map_launchers(sources: Sequence[InstallRecord], target: InstallRecord) -> t
 
 
 def _switch_candidates(target: InstallRecord) -> tuple[Path, ...]:
-    if target.data.get("kind") in {INSTALL_APPIMAGE, INSTALL_WINDOWS_EXECUTABLE}:
+    if target.data.get("kind") in SINGLE_FILE_KINDS:
         return (_installed_file(target),)
     return _detect_executables(_record_paths(target, "extracted_paths"))
 
@@ -2882,7 +3040,7 @@ def _switch_to(
     if not _is_switchable(target):
         raise ValueError(
             f"{label} is a {target.data.get('kind')} install, which cannot switch versions; only archives, "
-            "AppImages, and standalone Windows executables can."
+            "AppImages, bare executables, and standalone Windows executables can."
         )
     others = [record for record in _install_order(records) if _is_active(record) and record.id != target.id]
     for record in others:
@@ -2913,10 +3071,12 @@ def _switch_to(
     elif _is_active(target):  # a new icon for the active version rewrites its own launchers in place
         moves = _map_launchers([target], target)
     elif choose_links is not None:
-        moves = tuple(
-            _LauncherMove(name, path)
-            for name, path in choose_links(target.destination, _switch_candidates(target), target.repo)
-        )
+        token = _LINK_SHORTCUTS.set(_creates_shortcuts(target.data.get("kind")))
+        try:
+            chosen = choose_links(target.destination, _switch_candidates(target), target.repo)
+        finally:
+            _LINK_SHORTCUTS.reset(token)
+        moves = tuple(_LauncherMove(name, path) for name, path in chosen)
     else:
         raise ValueError(
             f"No version of {target.repo_key} is active, so there are no launcher names to keep. "
@@ -2928,16 +3088,20 @@ def _switch_to(
     repeated = sorted({name for name in names if names.count(name) > 1})
     if repeated:
         raise ValueError(f"Launcher names must differ: {', '.join(repeated)}")
+    # The target's kind decides whether its launchers come with shortcuts (bare executables: none).
+    shortcuts = _creates_shortcuts(target.data.get("kind"))
     for planned in moves:
         if not planned.executable.is_file():
             raise ValueError(f"Executable does not exist: {planned.executable}")
-        for path in _launcher_targets((planned.name,)):
+        for path in _launcher_targets((planned.name,), shortcuts=shortcuts):
             if _path_taken(path) and not _owned_by_app(path, records):
                 raise FileExistsError(
                     f"{path} is not a launcher of {target.repo_key}, so another tool may own it; nothing was "
                     "switched. Remove it, or pass -l NAME:PATH to use another launcher name."
                 )
-    if icon is not None or detect:
+    if not shortcuts:
+        metadata, notes = ShortcutMetadata(), _unused_icon_notes(icon)
+    elif icon is not None or detect:
         metadata, notes = _shortcut_metadata(
             target.destination,
             str(target.data.get("kind")),
@@ -2954,15 +3118,16 @@ def _switch_to(
         for record in (*others, target)
         for path in (*_record_paths(record, "link_paths"), *_record_paths(record, "shortcut_paths"))
     ]
-    new_paths = set(_launcher_targets(names))
+    new_paths = set(_launcher_targets(names, shortcuts=shortcuts))
     link_paths: list[Path] = []
     shortcut_paths: list[Path] = []
     for planned in moves:
         _make_executable(planned.executable)
-        link, shortcut = _point_launcher(planned.name, planned.executable, metadata)
+        link, shortcut = _point_launcher(planned.name, planned.executable, metadata, shortcut=shortcuts)
         link_paths.append(link)
-        shortcut_paths.append(shortcut)
-        log.debug("Launcher %s and shortcut %s now run %s", link, shortcut, planned.executable)
+        if shortcut is not None:
+            shortcut_paths.append(shortcut)
+        log.debug("Launcher %s (shortcut %s) now runs %s", link, shortcut, planned.executable)
     kept_notes: list[str] = []
     for path in previous_paths:
         if path in new_paths or not _path_taken(path):
@@ -3021,8 +3186,11 @@ def switch(
     ``name`` follows the :func:`uninstall` naming rules; ``install_id`` selects among versions with
     the same tag. The launchers and shortcuts of the active versions move to the target with the same
     names, running the same executable inside it: the same relative path for archives, and the
-    target's own file for AppImages and standalone Windows executables. The previous versions stay
-    installed, inactive. Only archives, AppImages, and standalone Windows executables can switch.
+    target's own file for AppImages, bare executables, and standalone Windows executables (a
+    launcher moving from such a file to an archive runs the archive executable its name picks).
+    The previous versions stay installed, inactive. Only those kinds can switch. Bare executables
+    have no shortcuts: switching to one removes the app's shortcuts, and switching to another
+    kind creates them for its launchers.
 
     ``links`` gives the target exactly those launchers; owned launchers of previous versions with
     other names are removed. When no version is active and ``links`` is not given, ``choose_links``
@@ -3227,7 +3395,7 @@ def update(
     the new install record (see :func:`install_from_url`). ``origin`` is the new file's origin (see
     :func:`install`); the old record's origin is never carried over.
 
-    Archives, AppImages, and standalone Windows executables are installed beside the installed
+    Archives, AppImages, bare executables, and standalone Windows executables are installed beside the installed
     versions, then the launchers of the active version move to the new one (see :func:`switch`;
     ``links`` gives the new version exactly those launchers), and version retention
     (``KEEP_VERSIONS``) removes the oldest inactive versions. The old version stays untouched until
@@ -3323,7 +3491,10 @@ def update(
             else [_launcher_name(link) for record in active for link in _record_paths(record, "link_paths")]
         )
         # Fail before installing when another tool now owns a launcher name.
-        _check_launcher_paths(_launcher_targets(names), owned=lambda launcher: _owned_by_app(launcher, repo_records))
+        _check_launcher_paths(
+            _launcher_targets(names, shortcuts=not _is_bare_source(path)),
+            owned=lambda launcher: _owned_by_app(launcher, repo_records),
+        )
 
     switch_info: SwitchInfo | None = None
     if no_links or (not active and links is None):
@@ -3502,7 +3673,11 @@ def install(
     Installing another version of an app that already has an active version (one
     that owns launchers) installs it inactive: without ``links`` it gets no
     launchers and no question is asked, and the notes suggest :func:`switch`.
-    After an archive, AppImage, or standalone executable install, version retention
+    A bare executable (a program file without an extension, see :func:`install_executable`)
+    must be an ELF (Linux) or Mach-O (macOS) program for this machine, or ``ValueError`` is
+    raised before anything changes; it gets launchers but no user-menu shortcuts.
+
+    After an archive, AppImage, bare executable, or standalone executable install, version retention
     (``KEEP_VERSIONS``, default 3) uninstalls the oldest inactive versions of the
     app beyond that count; an invalid setting raises before anything changes.
 
@@ -3514,8 +3689,8 @@ def install(
 
     :param links: launchers to create instead of asking, as :data:`LinkSpec` pairs.
         ``(name, path)`` runs ``path`` inside the installed version. ``(name, None)`` runs the
-        executable that would be offered for launchers (the AppImage or standalone executable
-        itself, or an executable detected in the extracted archive) whose file name is ``name``,
+        executable that would be offered for launchers (the AppImage, bare executable, or standalone
+        executable itself, or an executable detected in the extracted archive) whose file name is ``name``,
         ignoring case, ``.AppImage``, and Windows suffixes such as ``.exe``; when not exactly one
         matches, the only offered executable. When neither picks exactly one, ``ValueError``
         lists the offered executables before any launcher is created, and archive installs keep
@@ -3584,8 +3759,12 @@ def install(
     return info
 
 
-def _source_kind(path: Path, *, pipx: bool) -> str:
-    """Return the install kind :func:`install` gives ``path``; raise like it for unsupported files."""
+def _source_kind(path: Path, *, pipx: bool, ignore_platform: bool = False) -> str:
+    """Return the install kind :func:`install` gives ``path``; raise like it for unsupported files.
+
+    A bare executable is checked like :func:`install_executable` checks it, so a file that is not a
+    program for this machine fails here already.
+    """
     if syspkg.package_kind(path) is not None:
         return INSTALL_SYSTEM_PACKAGE
     if pipx:
@@ -3602,6 +3781,9 @@ def _source_kind(path: Path, *, pipx: bool) -> str:
         return INSTALL_APPIMAGE
     if _check_file_ext(path, ".app") and path.is_dir():
         return INSTALL_APP_BUNDLE
+    if _is_bare_source(path):
+        _check_native_program(path, ignore_platform=ignore_platform)
+        return INSTALL_EXECUTABLE
     raise ValueError(f"Unsupported install archive: {path.name}")
 
 
@@ -3640,12 +3822,12 @@ def check_install_source(
         repo=context.repo,
         tag=context.tag,
         destination=context.destination,
-        kind=_source_kind(source, pipx=pipx),
+        kind=_source_kind(source, pipx=pipx, ignore_platform=ignore_platform),
     )
 
 
 def _switchable_source(path: Path) -> bool:
-    if _is_archive_path(path) or _check_file_ext(path, ".appimage"):
+    if _is_archive_path(path) or _check_file_ext(path, ".appimage") or _is_bare_source(path):
         return True
     return _check_file_ext(path, ".exe") and _windows_kind(path) == INSTALL_WINDOWS_EXECUTABLE
 
@@ -3823,6 +4005,19 @@ def _install_local_with(
         )
     elif _check_file_ext(path, ".app") and path.is_dir():
         info = install_app_bundle(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
+    elif _is_bare_source(path):
+        info = install_executable(
+            path,
+            untrusted=untrusted,
+            provider=provider,
+            owner=owner,
+            repo=repo,
+            tag=tag,
+            links=links,
+            no_links=no_links,
+            icon=icon,
+            ignore_platform=ignore_platform,
+        )
     else:
         raise ValueError(f"Unsupported install archive: {path.name}")
 
@@ -3924,7 +4119,10 @@ def _plan_url_install(
             pattern = recorded.pattern
         if user_kind is None and not names_file:
             source_path = old_record.data.get("source_path")
-            locked_kind = asset_extension(Path(str(source_path)).name) if source_path else None
+            if old_kind == INSTALL_EXECUTABLE:  # a bare file has no extension to lock
+                locked_kind = INSTALL_EXECUTABLE
+            else:
+                locked_kind = asset_extension(Path(str(source_path)).name) if source_path else None
             if locked_kind is not None:
                 ext = locked_kind
 
@@ -4686,6 +4884,73 @@ def install_appimage(
         kind=INSTALL_APPIMAGE,
         executable_paths=(installed_path,),
         notes=("AppImage marked executable.", *launchers.notes),
+        source_removed=source_removed,
+        **launchers.info_fields(),
+    )
+
+
+def install_executable(
+    path: str | Path,
+    *,
+    untrusted: bool = False,
+    provider: str | None = None,
+    owner: str | None = None,
+    repo: str | None = None,
+    tag: str | None = None,
+    links: Sequence[LinkSpec] | None = None,
+    no_links: bool = False,
+    icon: str | Path | None = None,
+    ignore_platform: bool = False,
+) -> InstallInfo:
+    """Keep a bare executable in its tag directory (moving it there if needed), make it executable, add launchers.
+
+    Low-level helper of :func:`install`; it writes no install record. A bare executable is a native
+    program published as one file without an extension (see :func:`gitnest.platforms.is_bare_name`),
+    such as ``asciinema-x86_64-unknown-linux-gnu``. Before anything moves, the file must be a program
+    for this machine: an ELF file on Linux or a Mach-O file (single or universal) on macOS, built for
+    an architecture the host runs (natively, x86_64 under Rosetta, or 32-bit x86 on x86_64 Linux).
+    Bare executables are command-line programs, so they get launchers but no user-menu shortcuts.
+
+    :param links: launchers to create, as in :func:`install`; a name-only link always runs the
+        file, so ``[("asciinema", None)]`` links ``asciinema-x86_64-unknown-linux-gnu``.
+    :param icon: accepted for symmetry with :func:`install`; without shortcuts it is not used, and a
+        note says so.
+    :param ignore_platform: skip the architecture part of the check; the file must still be an
+        ELF (Linux) or Mach-O (macOS) program.
+    :raises ValueError: when the file is not a native program for this machine.
+    """
+    source_path = Path(path).expanduser()
+    context = _install_context(source_path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
+    _check_native_program(source_path, ignore_platform=ignore_platform)
+    destination = context.destination
+    destination.mkdir(parents=True, exist_ok=True)
+    source_removed = False
+    if _is_relative_to(source_path, destination):
+        installed_path = source_path
+    else:
+        installed_path = destination / _path_segment(source_path.name, "filename")
+        if installed_path.exists():
+            raise _install_target_exists(installed_path)
+        move(str(source_path), str(installed_path))
+        source_removed = True
+
+    installed_path = installed_path.resolve(strict=False)
+    installed_path.chmod(installed_path.stat().st_mode | 0o111)
+    launchers = _create_launchers(
+        context,
+        (installed_path,),
+        kind=INSTALL_EXECUTABLE,
+        links=links,
+        no_links=no_links,
+        icon=icon,
+    )
+    return InstallInfo(
+        source_path=source_path,
+        destination=destination,
+        extracted_paths=(installed_path,),
+        kind=INSTALL_EXECUTABLE,
+        executable_paths=(installed_path,),
+        notes=("Executable file marked executable.", *launchers.notes),
         source_removed=source_removed,
         **launchers.info_fields(),
     )

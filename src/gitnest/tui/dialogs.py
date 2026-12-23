@@ -144,16 +144,26 @@ class LaunchersDialog(Dialog[tuple[tuple[str, Path], ...] | None]):
     """Ask which executables of a version get launchers, and their names, as installs do.
 
     Names are proposed from the app name like the CLI proposes them and are checked with the same
-    rules: a valid file name, not chosen twice, and not taken in the launcher directory. Enter or
-    the Switch button answers ``(name, executable)`` pairs; Escape answers ``None``.
+    rules: a valid file name, not chosen twice, and not taken in the launcher directory (or the
+    shortcut location, unless ``shortcuts`` is false, as for bare executables). Enter or the Switch
+    button answers ``(name, executable)`` pairs; Escape answers ``None``.
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Cancel")]
 
     def __init__(
-        self, label: str, destination: Path, candidates: Sequence[Path], repo: str, *, install: bool = False
+        self,
+        label: str,
+        destination: Path,
+        candidates: Sequence[Path],
+        repo: str,
+        *,
+        install: bool = False,
+        shortcuts: bool = True,
     ) -> None:
         super().__init__()
+        self.shortcuts = shortcuts
+        """Whether the launchers come with user-menu shortcuts (bare executables get none)."""
         self.label = label
         self.destination = destination
         self.candidates = tuple(candidates)
@@ -166,15 +176,16 @@ class LaunchersDialog(Dialog[tuple[tuple[str, Path], ...] | None]):
     def compose(self) -> ComposeResult:
         with Vertical():
             yield Label(Text(f"Launchers for {self.label}"), classes="title")
+            where = f"{_bin_dir()} and user-menu shortcuts" if self.shortcuts else f"{_bin_dir()}"
             if self.candidates and self.install:
                 intro = (
-                    f"Choose the executables that get launchers in {_bin_dir()} and user-menu shortcuts, "
+                    f"Choose the executables that get launchers in {where}, "
                     "and their names. Choose none to install without launchers."
                 )
             elif self.candidates:
                 intro = (
-                    f"No version is active. Choose the executables that get launchers in {_bin_dir()} "
-                    "and user-menu shortcuts, and their names."
+                    f"No version is active. Choose the executables that get launchers in {where}, "
+                    "and their names."
                 )
             else:
                 intro = f"No executables were found in {self.destination}. Press Escape to cancel."
@@ -254,7 +265,7 @@ class LaunchersDialog(Dialog[tuple[tuple[str, Path], ...] | None]):
         for index in selected:
             field = self.query_one(f"#name-{index}", Input)
             name = field.value.strip()
-            reason = _launcher_name_problem(name, names)
+            reason = _launcher_name_problem(name, names, shortcuts=self.shortcuts)
             if reason is not None:
                 problem.update(Text(reason))
                 field.focus()

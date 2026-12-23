@@ -789,3 +789,112 @@ def test_package_preferences_ignored_off_linux() -> None:
     result = _pref(TAURI, WINDOWS, AssetPreferences(extensions=(".deb", ".msi")), package_kinds=frozenset())
     assert result.ignored_preferences == (".deb",)
     assert result.preference == ".msi"
+
+
+# --- bare executables -------------------------------------------------------
+
+ASCIINEMA = (  # github/asciinema/asciinema v3.2.1
+    "asciinema-aarch64-apple-darwin",
+    "asciinema-aarch64-unknown-linux-gnu",
+    "asciinema-x86_64-apple-darwin",
+    "asciinema-x86_64-unknown-linux-gnu",
+    "asciinema-x86_64-unknown-linux-musl",
+)
+
+
+def _reasons(result) -> dict[str, str | None]:
+    return {decision.name: decision.reason for decision in result.decisions}
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("asciinema-x86_64-unknown-linux-gnu", True),
+        ("tool-1.2.3-linux-amd64", True),
+        ("tool-linux-amd64-v1.2", True),
+        ("LICENSE", True),
+        ("tool-linux-amd64.tar.gz", False),
+        ("libtool-linux-x86_64.so", False),
+        ("ext-linux-x64.vsix", False),
+        ("disk-linux.img", False),
+        ("tool-linux.", False),
+        ("tool.AppImage", False),
+    ],
+)
+def test_bare_names(name: str, expected: bool) -> None:
+    assert platforms.is_bare_name(name) is expected
+
+
+@pytest.mark.parametrize(
+    ("names", "target", "kwargs", "expected"),
+    [
+        (ASCIINEMA, LINUX_GNU, {}, ("asciinema-x86_64-unknown-linux-gnu",)),
+        (ASCIINEMA, LINUX_MUSL, {}, ("asciinema-x86_64-unknown-linux-musl",)),
+        (ASCIINEMA, LINUX_ARM64, {}, ("asciinema-aarch64-unknown-linux-gnu",)),
+        (ASCIINEMA, MACOS_ARM64, {}, ("asciinema-aarch64-apple-darwin",)),
+        (ASCIINEMA, MACOS_X86_64, {}, ("asciinema-x86_64-apple-darwin",)),
+        (ASCIINEMA, WINDOWS, {}, ()),
+        (ASCIINEMA, LINUX_GNU, {"pattern": "*-linux-musl"}, ("asciinema-x86_64-unknown-linux-musl",)),
+        (ASCIINEMA, LINUX_GNU, {"ext": "EXECUTABLE"}, ("asciinema-x86_64-unknown-linux-gnu",)),
+        (("tool-linux-amd64.tar.gz", "tool-linux-amd64"), LINUX_GNU, {}, ("tool-linux-amd64.tar.gz",)),
+        (("tool-linux-amd64.tar.gz", "tool-linux-amd64"), LINUX_GNU, {"ext": "executable"}, ("tool-linux-amd64",)),
+        (("tool-linux-amd64", "tool-darwin-arm64", "completions.tar.gz"), LINUX_GNU, {}, ("tool-linux-amd64",)),
+        (("tool-linux-386.tar.gz", "tool-linux-amd64"), LINUX_GNU, {}, ("tool-linux-amd64",)),
+        (("tool-x86_64-apple-darwin.tar.gz", "tool-aarch64-apple-darwin"), MACOS_ARM64, {}, ("tool-aarch64-apple-darwin",)),
+        (("tool-x86_64-linux-musl.tar.gz", "tool-x86_64-linux-gnu"), LINUX_GNU, {}, ("tool-x86_64-linux-gnu",)),
+        (("tool-1.2.3-linux-amd64",), LINUX_GNU, {}, ("tool-1.2.3-linux-amd64",)),
+        (("tool-x86_64", "LICENSE"), LINUX_GNU, {"pattern": "tool-*"}, ("tool-x86_64",)),
+        (("tool-x86_64", "tool-linux-amd64"), LINUX_GNU, {"pattern": "tool-*"}, ("tool-linux-amd64",)),
+        (("LICENSE", "install", "tool.sha256", "libtool-linux-x86_64.so"), LINUX_GNU, {}, ()),
+        (("LICENSE", "tool-x86_64"), LINUX_GNU, {"ext": "executable"}, ()),
+    ],
+)
+def test_select_bare_executables(names, target, kwargs, expected) -> None:
+    assert _select(names, target, **kwargs) == expected
+
+
+def test_archive_wins_a_tie_with_a_bare_executable() -> None:
+    result = select_assets(_assets("tool-linux-amd64.tar.gz", "tool-linux-amd64"), LINUX_GNU)
+    assert _reasons(result)["tool-linux-amd64"] == platforms.BARE_TIE_REASON
+
+
+def test_names_that_are_not_bare_executables_are_explained() -> None:
+    result = select_assets(_assets("LICENSE", "install", "tool.sha256", "libtool-linux-x86_64.so"), LINUX_GNU)
+    reasons = _reasons(result)
+    assert reasons["LICENSE"] == platforms.BARE_NO_OS_REASON
+    assert reasons["install"] == platforms.BARE_NO_OS_REASON
+    assert reasons["libtool-linux-x86_64.so"] == "no installable file extension"
+
+
+def test_preferred_bare_executable() -> None:
+    names = ("tool-linux-amd64.tar.gz", "tool-linux-amd64")
+    result = _pref(names, LINUX_GNU, AssetPreferences(extensions=("executable", ".tar.gz")))
+    assert [asset.name for asset in result.candidates] == ["tool-linux-amd64"]
+    assert result.preference == "executable"
+    assert _reasons(result)["tool-linux-amd64.tar.gz"] == "not the preferred executable kind"
+
+
+def test_executable_preference_ignored_on_windows() -> None:
+    result = _pref(("tool-windows-x64.zip",), WINDOWS, AssetPreferences(extensions=("executable", ".zip")))
+    assert result.ignored_preferences == ("executable",)
+    assert result.preference == ".zip"
+
+
+def test_executable_kind_on_windows_names_exe_files() -> None:
+    result = select_assets(_assets(*ASCIINEMA), WINDOWS, ext="executable")
+    assert result.candidates == ()
+    message = platforms.no_match_message(result)
+    assert message.startswith("No release asset is a bare executable")
+    assert platforms.BARE_WINDOWS_HINT in message
+    assert _reasons(result)["asciinema-x86_64-unknown-linux-gnu"] == "bare executables do not run on windows"
+
+
+def test_executable_kind_normalizes_without_a_dot() -> None:
+    assert platforms.normalize_ext(" Executable ") == "executable"
+    assert AssetPreferences(extensions=("EXECUTABLE",)).extensions == ("executable",)
+
+
+def test_existing_fixtures_select_the_same_assets_with_bare_executables_known() -> None:
+    for names, target in ((UV, LINUX_GNU), (RIPGREP, LINUX_MUSL), (FD, MACOS_ARM64), (NEOVIM, LINUX_GNU), (TAURI, WINDOWS)):
+        result = select_assets(_assets(*names), target)
+        assert all(platforms.asset_extension(asset.name) is not None for asset in result.candidates)

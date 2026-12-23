@@ -216,7 +216,7 @@ def switch_problem(app: AppView, version: VersionView) -> str | None:
     if version.state == MISSING:
         return f"{label} is missing: its directory {version.path} is gone."
     if not version.switchable:
-        return f"{version.kind} installs cannot switch versions; only archives, AppImages, and standalone Windows executables can."
+        return f"{version.kind} installs cannot switch versions; only archives, AppImages, bare executables, and standalone Windows executables can."
     if version.state == ACTIVE and all(other.state != ACTIVE for other in app.versions if other is not version):
         return f"{label} is already active."
     blocking = next((other for other in app.versions if other.state == ACTIVE and not other.switchable), None)

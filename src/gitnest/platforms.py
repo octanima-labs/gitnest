@@ -284,6 +284,20 @@ EXTENSION_CONTENT_TYPES = {
     ".whl": {"application/x-wheel+zip", "application/vnd.python-wheel"},
 }
 SELECTION_HINT = "Narrow the selection with --asset-name, --os, --arch, --ext, or a target selector."
+EXECUTABLE_KIND = "executable"
+"""Asset kind of bare executables: native programs published as one file without an extension.
+
+It is written without a dot (``--ext executable``, ``preferred_extensions: [executable]``) and
+exists on Linux and macOS only. See :func:`is_bare_name`.
+"""
+BARE_EXECUTABLE_OSES = (OS_LINUX, OS_MACOS)
+"""Target operating systems on which release assets may be bare executables."""
+BARE_TIE_REASON = "bare executable; another kind fits at the same priority"
+BARE_NO_OS_REASON = "bare file whose name identifies no OS; select it with a pattern"
+BARE_OFF_OS_REASON = "bare executables do not run on {os}"
+BARE_WINDOWS_HINT = (
+    "Bare executables do not run on Windows: standalone .exe files are selected by default, or with --ext .exe."
+)
 WINDOWS_INSTALLER_KINDS = (".exe", ".msi")
 """Asset kinds that may be Windows installers; :func:`is_windows_installer_name` decides by name."""
 INSTALLER_NAME_MARKERS = ("setup", "installer", "install")
@@ -690,6 +704,23 @@ def resolve_platform(os_name: str | None = None, arch: str | None = None, libc: 
     return Platform(os=target_os, arch=target_arch, libc=target_libc)
 
 
+def host_os() -> str | None:
+    """Return this machine's OS as one of :data:`OS_VALUES`, or ``None`` when it is none of them."""
+    try:
+        return _host_os()
+    except ValueError:
+        return None
+
+
+def runs_arch(target: Platform, arch: str) -> bool:
+    """Return whether ``target`` runs programs built for ``arch``, natively or through a fallback.
+
+    The fallbacks are those of selection: x86_64 under Rosetta on Apple silicon, x86_64 and
+    32-bit x86 emulation on Windows ARM64, and 32-bit x86 on x86_64 Linux and Windows.
+    """
+    return any(tier is not None and arch in tier for _label, tier in _arch_tiers(target))
+
+
 def is_host_platform(target: Platform) -> bool:
     """Return whether ``target`` is the machine gitnest runs on (OS and architecture)."""
     try:
@@ -746,6 +777,22 @@ def is_windows_installer_name(name: str) -> bool:
         return False
     stem = lower[: -len(".exe")]
     return any(marker in stem for marker in INSTALLER_NAME_MARKERS)
+
+
+def is_bare_name(name: str) -> bool:
+    """Return whether the file ``name`` has no extension, as bare executables are published.
+
+    A name is bare when it has no extension gitnest knows and either contains no dot or ends
+    in a version part: the text after its last dot is all digits or contains ``-`` or ``_``
+    (``tool-1.2.3-linux-amd64``). Any other last dot part, known or not (``.so``, ``.vsix``),
+    is an extension, so the name is not bare.
+    """
+    if asset_extension(name) is not None:
+        return False
+    _stem, dot, tail = name.rpartition(".")
+    if not dot:
+        return True
+    return tail.isdigit() or "-" in tail or "_" in tail
 
 
 def is_sidecar(name: str) -> bool:
@@ -856,10 +903,12 @@ def _asset_traits(name: str) -> _Traits:
 
 
 def normalize_ext(ext: str) -> str:
-    """Return a lowercase, dot-prefixed extension."""
+    """Return a lowercase, dot-prefixed extension, or :data:`EXECUTABLE_KIND` (any case) as is."""
     value = ext.strip().lower()
     if not value or value == ".":
         raise ValueError("Extension cannot be empty")
+    if value == EXECUTABLE_KIND:
+        return value
     return value if value.startswith(".") else f".{value}"
 
 
@@ -870,11 +919,17 @@ def _matches_ext(asset: _AssetLike, ext: str) -> bool:
     return bool(content_type) and content_type in EXTENSION_CONTENT_TYPES.get(ext, set())
 
 
-def _kind_reason(name: str, target_os: str) -> str:
+def _not_kind_reason(ext: str) -> str:
+    return "not a bare executable" if ext == EXECUTABLE_KIND else f"not a {ext} asset"
+
+
+def _kind_reason(name: str, target_os: str, traits: _Traits) -> str:
     kind = asset_extension(name)
     if kind in UNSUPPORTED_ARCHIVE_EXTENSIONS:
         return f"format {kind} is not supported for installation"
     if kind is None:
+        if target_os in BARE_EXECUTABLE_OSES and is_bare_name(name) and not traits.oses:
+            return BARE_NO_OS_REASON
         return "no installable file extension"
     return f"format {kind} is not installable on {target_os}"
 
@@ -1001,6 +1056,13 @@ def select_assets(
     them. ``filters`` alone do not. Excluded installers carry
     :data:`WINDOWS_INSTALLER_REASON`.
 
+    Bare executables (:data:`EXECUTABLE_KIND`, see :func:`is_bare_name`) are a kind on
+    Linux and macOS targets only. Without ``ext`` they are candidates when their name
+    identifies an OS (any name a ``pattern`` matches qualifies), rank by OS, architecture,
+    and libc like other kinds, and are dropped with :data:`BARE_TIE_REASON` when an asset of
+    another kind remains after the libc step. ``ext="executable"`` or a preference entry
+    keeps only bare executables whose name identifies an OS (or that ``pattern`` matched).
+
     :returns: a :class:`SelectionResult`; a single candidate is the selection.
     """
     asset_pattern = normalize_pattern(pattern)
@@ -1031,6 +1093,8 @@ def select_assets(
         selectable = INSTALLABLE_KINDS.get(target.os, ())
         if target.os == OS_LINUX:
             selectable = (*selectable, *SYSTEM_PACKAGE_KINDS)
+        if target.os in BARE_EXECUTABLE_OSES:
+            selectable = (*selectable, EXECUTABLE_KIND)
         ignored = tuple(entry for entry in preferences.extensions if entry not in selectable)
         for entry in preferences.extensions:
             if entry in ignored:
@@ -1041,7 +1105,7 @@ def select_assets(
             pool, reasons, kind_matched = run(entry)
             if pool:
                 for index, reason in reasons.items():
-                    if reason == f"not a {entry} asset":
+                    if reason == _not_kind_reason(entry):
                         reasons[index] = f"not the preferred {entry} kind"
                 preference = entry
                 outcome = (pool, reasons, kind_matched)
@@ -1108,18 +1172,32 @@ def _run_pipeline(
             _constant_reason(f"does not match pattern {pattern}"),
         )
 
-    if normalized_ext is not None:
+    bare_allowed = target.os in BARE_EXECUTABLE_OSES
+
+    def is_bare(i: int) -> bool:
+        # A pattern names its assets explicitly, so they need not name an OS.
+        return bare_allowed and is_bare_name(assets[i].name) and (pattern is not None or bool(traits[i].oses))
+
+    if normalized_ext == EXECUTABLE_KIND:
+
+        def bare_reason(i: int) -> str:
+            if not is_bare_name(assets[i].name):
+                return _not_kind_reason(EXECUTABLE_KIND)
+            return BARE_NO_OS_REASON if bare_allowed else BARE_OFF_OS_REASON.format(os=target.os)
+
+        pool = keep([i for i in pool if is_bare(i)], bare_reason)
+    elif normalized_ext is not None:
         matching = [i for i in pool if _matches_ext(assets[i], normalized_ext)]
         if blocked_kind_reason is not None and matching:
             blocked = set(matching)
-            keep([], lambda i: blocked_kind_reason if i in blocked else f"not a {normalized_ext} asset")
+            keep([], lambda i: blocked_kind_reason if i in blocked else _not_kind_reason(normalized_ext))
             return [], reasons, True
-        pool = keep(matching, lambda i: f"not a {normalized_ext} asset")
+        pool = keep(matching, lambda i: _not_kind_reason(normalized_ext))
     else:
         installable = INSTALLABLE_KINDS.get(target.os, ())
         pool = keep(
-            [i for i in pool if asset_extension(assets[i].name) in installable],
-            lambda i: _kind_reason(assets[i].name, target.os),
+            [i for i in pool if asset_extension(assets[i].name) in installable or is_bare(i)],
+            lambda i: _kind_reason(assets[i].name, target.os, traits[i]),
         )
         if target.os == OS_WINDOWS and pattern is None:
             # Installers are handed off, never run: only an explicit kind or a pattern requests them.
@@ -1194,6 +1272,12 @@ def _run_pipeline(
         else:
             pool = keep([], lambda i: f"built for {', '.join(sorted(traits[i].libcs))} libc")
 
+    if normalized_ext is None and bare_allowed:
+        # Bare executables rank by platform fit like any kind, but lose ties to the other kinds.
+        others = [i for i in pool if asset_extension(assets[i].name) is not None]
+        if others and len(others) < len(pool):
+            pool = keep(others, _constant_reason(BARE_TIE_REASON))
+
     return pool, reasons, kind_matched
 
 
@@ -1211,6 +1295,8 @@ def no_match_message(result: SelectionResult[Any]) -> str:
     """Describe why no asset fits, listing every release asset and the selection hint."""
     if result.pattern is not None:
         headline = f"No release asset matching pattern {result.pattern} fits {result.platform}"
+    elif result.ext == EXECUTABLE_KIND and not result.kind_matched:
+        headline = "No release asset is a bare executable"
     elif result.ext is not None and not result.kind_matched:
         headline = f"No release asset matches extension: {result.ext}"
     else:
@@ -1227,6 +1313,8 @@ def no_match_message(result: SelectionResult[Any]) -> str:
         parts.append(f"Formats gitnest cannot install yet: {', '.join(unsupported)}")
     if any(decision.reason == WINDOWS_INSTALLER_REASON for decision in result.decisions):
         parts.append(WINDOWS_INSTALLER_HINT)
+    if result.ext == EXECUTABLE_KIND and result.platform.os not in BARE_EXECUTABLE_OSES:
+        parts.append(BARE_WINDOWS_HINT)
     parts.append(SELECTION_HINT)
     return "\n".join(parts)
 

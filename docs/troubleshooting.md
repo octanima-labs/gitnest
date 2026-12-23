@@ -23,6 +23,13 @@ with `--asset-name`, `--ext`, or a pattern such as `'github/OWNER/REPO/*musl*.ta
 see [Choosing the asset for your machine](downloads.md#choosing-the-asset-for-your-machine).
 Without a terminal, ties fail instead of asking.
 
+**"... is not a Linux program" (or "not a macOS program").** The selected asset has no
+extension, so gitnest took it for a [bare executable](downloads.md#bare-executables), but
+the file is a script, a text file, or a program for another OS or architecture. The
+download is kept. Pick another asset with `--ext`, `--asset-name`, or a pattern; for a
+program built for another architecture that runs here through emulation, pass
+`--ignore-platform`.
+
 **"no matches found" from zsh.** Quote release targets that contain `*`, `?`, or `[`
 so the shell passes them to gitnest unchanged.
 

@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Bare executables: release assets that are a single native program file without an extension, such as `asciinema-x86_64-unknown-linux-gnu` and `asciinema-aarch64-apple-darwin` (Linux and macOS). A name counts when it has no extension (no dot, or a version-like last part such as `tool-1.2.3-linux-amd64`; `.so` or `.vsix` files never count) and names an OS. `gitnest install -D github/asciinema/asciinema --link asciinema` now works: the file stays in the tag directory, is made executable, and gets launchers, with updates beside the old version, `gitnest switch`, retention, and uninstall as for AppImages. Request the kind with `--ext executable`, `executable` in `assets.linux`/`assets.macos` `preferred_extensions`, or a pattern (which also reaches files whose names name no OS). Local installs accept such files too (`gitnest install --untrusted --from PROVIDER/OWNER/REPO/TAG ./tool`). Library: `gitnest.utils.install_executable()` and `gitnest.platforms.is_bare_name()`.
+- Before installing a bare executable, gitnest checks that it is an ELF (Linux) or Mach-O (macOS, single or universal) program for an architecture this machine runs; a script, text file, or foreign program fails with nothing recorded, keeping a `-D` download with a retry command. `--ignore-platform` skips only the architecture part.
+- Bare executables get launchers but no user-menu shortcuts; their launcher names are checked against the launcher directory only, and `--icon` is not used (with a note). A switch between a bare executable version and an archive or AppImage version removes or recreates the app's shortcuts to match the target.
+- `executable` is a new value of `kind` in install results and list items, also for downloaded ELF or Mach-O files without an extension (listed as `file` before). YAML schema unchanged.
+- `gitnest install --update -D` keeps selecting bare executables for apps installed from one.
+
+### Changed
+
+- Asset selection on Linux and macOS: when a release has a bare executable for this machine, a fresh `gitnest download` or `gitnest install -D` now picks it over an asset that names no OS (such as `completions.tar.gz`), over a 32-bit x86 build on x86_64, over an x86_64 build under Rosetta on Apple silicon, and over a musl build on a glibc host. A bare executable that ties with an archive or AppImage still loses, so releases without bare executables select the same asset as before, and installed apps keep their kind on update.
+- `gitnest switch` from an AppImage or standalone executable version to an archive version points each launcher at the archive executable its name matches (as `--link NAME` does) instead of failing.
+
 ## [0.7.0] - 2026-12-09
 
 ### Breaking Changes

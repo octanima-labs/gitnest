@@ -58,10 +58,11 @@ gitnest release --yaml get gitlab/gitlab-org/cli/v1.135.0
 For repository, release, and tag targets, `gitnest download` and `gitnest install -D` pick the release asset that fits this machine:
 
 1. Checksum, signature, certificate, SBOM, and attestation files are ignored, and a target's pattern selector keeps only matching names.
-2. Only kinds gitnest can install on the target OS are considered (Linux: AppImage, `.tar`, `.tar.gz`, `.tgz`, `.zip`, `.whl`; Windows: `.zip`, `.exe`, `.msi`, `.whl`; macOS: `.tar`, `.tar.gz`, `.tgz`, `.zip`, `.whl`). `--ext EXT`, an extension selector, or a pattern ending in an extension restricts this to one kind.
+2. Only kinds gitnest can install on the target OS are considered (Linux: AppImage, `.tar`, `.tar.gz`, `.tgz`, `.zip`, `.whl`, and [bare executables](#bare-executables); Windows: `.zip`, `.exe`, `.msi`, `.whl`; macOS: `.tar`, `.tar.gz`, `.tgz`, `.zip`, `.whl`, and bare executables). `--ext EXT`, an extension selector, or a pattern ending in an extension restricts this to one kind.
 3. `--asset-name SUBSTR` keeps assets whose name contains `SUBSTR`; `--asset-name ^SUBSTR` excludes them. The option is repeatable and case-insensitive.
 4. Assets are matched on whole name tokens for the OS (`linux`, `windows`/`win`/`msvc`, `macos`/`darwin`/`apple`), the architecture (`x86_64`/`amd64`/`x64`, `arm64`/`aarch64`, `x86`/`i686`, `armv7`/`armhf`), and, on Linux, the libc (`gnu`, `musl`). Wheels are matched by their Python compatibility tags.
 5. Fallbacks: Linux glibc accepts musl builds; macOS arm64 accepts universal, then x86_64 (Rosetta) builds; Windows arm64 accepts x64 builds; 64-bit x86 hosts accept 32-bit x86 builds only when no 64-bit build fits. Assets that name no OS are used only when no OS-specific asset fits.
+6. When a bare executable and an asset of another kind both remain, the other kind wins.
 
 The platform is detected from the machine, including Apple silicon under Rosetta and Windows ARM64 running x64 Python. Override it with `--os linux|windows|macos` and `--arch x86_64|arm64|x86|armv7` (aliases such as `darwin`, `amd64`, and `aarch64` are accepted).
 
@@ -70,6 +71,30 @@ Overrides are for downloading. `gitnest install` refuses a file whose name marks
 Configured preferences (see [Asset preferences](configuration.md#asset-preferences)) then decide among valid choices: `preferred_extensions` for the target OS are tried in order as if each were `--ext`, so the architecture and libc ranking happens within the preferred kind, and `preferred_variants` break any remaining tie. `--ext` or a selector that sets the kind replaces the extension preferences; patterns and `--asset-name` filters still apply first.
 
 If several assets still fit, gitnest asks you to choose on an interactive terminal and otherwise fails with the candidate list. If none fit, it lists every asset with the reason it was excluded, including formats gitnest cannot install yet such as `.tar.xz`, `.tar.zst`, `.deb`, or `.dmg`. When `--ext` or an extension selector is an archive format and the release has no asset of that kind, gitnest downloads the repository source archive instead (patterns never do). `--dry-run` prints the detected platform, every asset with its status, and the result without downloading; add `--yaml` for the same report as data.
+
+### Bare executables
+
+Many Rust and Go projects publish each build as a single program file without an extension, such as `asciinema-x86_64-unknown-linux-gnu` and `asciinema-aarch64-apple-darwin`. On Linux and macOS, gitnest treats such a release asset as a bare executable when:
+
+- its name has no extension: it contains no dot, or the text after its last dot is a version part (all digits, or containing `-` or `_`, as in `tool-1.2.3-linux-amd64`). Names with any other ending, known or not (`.so`, `.vsix`, `.img`), are not bare executables;
+- it is not a checksum or signature file;
+- its name identifies an OS (`linux`, `darwin`, `apple`, `macos`, ...). Names such as `LICENSE` or `install` are listed by `--dry-run` as naming no OS.
+
+Bare executables rank by OS, architecture, and libc like every other kind, and lose ties to the other kinds. So a release that ships `tool-linux-amd64.tar.gz` next to `tool-linux-amd64` keeps selecting the archive, while a native bare executable wins over:
+
+- an asset that names no OS, such as `completions.tar.gz` or `man.zip`;
+- a 32-bit x86 build on x86_64, an x86_64 build under Rosetta on Apple silicon, or a musl build on a glibc host.
+
+Request the kind explicitly with `--ext executable`, `executable` in [`preferred_extensions`](configuration.md#asset-preferences), or a pattern; a pattern also reaches bare files whose names name no OS:
+
+```sh
+gitnest install -D github/asciinema/asciinema --link asciinema
+gitnest download --ext executable github/OWNER/REPO
+gitnest install -D 'github/asciinema/asciinema/*-linux-musl'
+gitnest download 'github/OWNER/REPO/tool-*'           # tool-x86_64, which names no OS
+```
+
+`executable` has no selector form (a last segment `executable` is part of the tag) and never falls back to the source archive. Windows runs no file without an extension: there `--ext executable` matches nothing and points to standalone `.exe` files, and a preference entry is ignored. See [Bare executables](installing.md#bare-executables) for what the install does.
 
 ## Release channels
 

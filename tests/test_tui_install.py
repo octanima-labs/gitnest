@@ -251,6 +251,31 @@ async def test_install_a_new_app_names_its_launcher(app_dir, tmp_path, monkeypat
         assert app.selected_app() is not None and app.selected_app().repo_key == RIPGREP  # type: ignore[union-attr]
 
 
+async def test_install_a_bare_executable_without_shortcuts(app_dir, tmp_path, monkeypatch, http) -> None:
+    elf = b"\x7fELF" + bytes([2, 1, 1]) + bytes(11) + (62).to_bytes(2, "little") + bytes(44)
+    serve_release(FD, "v1", {"fd-x86_64-unknown-linux-gnu": elf})
+    shortcut = tmp_path / "home" / ".local" / "share" / "applications" / "gitnest-fd.desktop"
+    shortcut.parent.mkdir(parents=True)
+    shortcut.write_text("[Desktop Entry]\nName=someone else's\n")
+    app, notes = _app(monkeypatch)
+
+    async with app.run_test(size=SIZE) as pilot:
+        await _open(pilot, FD)
+        await _check(pilot)
+        await pilot.click("#do-install")
+        await _until(pilot, lambda: isinstance(app.screen, LaunchersDialog))
+        dialog = app.screen
+        assert isinstance(dialog, LaunchersDialog) and not dialog.shortcuts
+        dialog.query_one("#name-0", Input).focus()
+        await pilot.press("enter")
+        await _settle(pilot)
+
+        assert launcher(tmp_path, "fd").exists()
+        assert "as executable" in _summary(app)
+        assert shortcut.read_text() == "[Desktop Entry]\nName=someone else's\n"
+        assert notes.text("error") == ""
+
+
 async def test_choosing_no_launchers_installs_without_them(app_dir, tmp_path, monkeypatch, http) -> None:
     serve_release(RIPGREP, "14.1.0", {"ripgrep-14.1.0-x86_64-unknown-linux-gnu.zip": zip_bytes(tmp_path, "14.1.0", "rg")})
     app, _notes = _app(monkeypatch)
