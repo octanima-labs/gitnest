@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-23
+
 ### Added
 
 - Bare executables: release assets that are a single native program file without an extension, such as `asciinema-x86_64-unknown-linux-gnu` and `asciinema-aarch64-apple-darwin` (Linux and macOS). A name counts when it has no extension (no dot, or a version-like last part such as `tool-1.2.3-linux-amd64`; `.so` or `.vsix` files never count) and names an OS. `gitnest install -D github/asciinema/asciinema --link asciinema` now works: the file stays in the tag directory, is made executable, and gets launchers, with updates beside the old version, `gitnest switch`, retention, and uninstall as for AppImages. Request the kind with `--ext executable`, `executable` in `assets.linux`/`assets.macos` `preferred_extensions`, or a pattern (which also reaches files whose names name no OS). Local installs accept such files too (`gitnest install --untrusted --from PROVIDER/OWNER/REPO/TAG ./tool`). Library: `gitnest.utils.install_executable()` and `gitnest.platforms.is_bare_name()`.
