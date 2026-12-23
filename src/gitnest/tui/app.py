@@ -25,7 +25,7 @@ from textual.reactive import reactive
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Input, RichLog, Static, Tree
 
-from .. import ui
+from .. import ui, utils
 from ..utils import (
     CleanInfo,
     SwitchInfo,
@@ -616,13 +616,15 @@ class GitnestApp(App[None]):
         """``choose_links`` callback of :func:`gitnest.switch`: ask in a dialog; Escape chooses none."""
         app = self.selected_app()
         label = app.repo_key if app is not None else repo
-        return self.ask(LaunchersDialog(label, destination, candidates, repo)) or ()
+        shortcuts = utils._LINK_SHORTCUTS.get()
+        return self.ask(LaunchersDialog(label, destination, candidates, repo, shortcuts=shortcuts)) or ()
 
     def choose_install_launchers(
         self, destination: Path, candidates: Sequence[Path], repo: str
     ) -> tuple[tuple[str, Path], ...]:
         """``choose_links`` callback of installs: ask in a dialog; none (or Escape) installs without launchers."""
-        return self.ask(LaunchersDialog(repo, destination, candidates, repo, install=True)) or ()
+        shortcuts = utils._LINK_SHORTCUTS.get()
+        return self.ask(LaunchersDialog(repo, destination, candidates, repo, install=True, shortcuts=shortcuts)) or ()
 
     def prefer_app(self, repo_key: str) -> None:
         """Select ``repo_key`` in the app tree at the next reload (the app an install just changed)."""

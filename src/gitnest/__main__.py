@@ -906,8 +906,8 @@ def _add_lookup_target(parser: ArgumentParser, *, tagged: bool) -> None:
 def _add_selection_args(parser: ArgumentParser, *, scope: str) -> None:
     parser.add_argument(
         "--ext",
-        help=f"asset kind, e.g. .tar.gz, .zip, .AppImage, or .whl; replaces configured preferred_extensions; "
-        f"not with a target selector{scope}",
+        help=f"asset kind, e.g. .tar.gz, .zip, .AppImage, .whl, or executable (a bare executable without "
+        f"an extension, Linux and macOS); replaces configured preferred_extensions; not with a target selector{scope}",
     )
     parser.add_argument("--os", help=f"target OS instead of this machine: linux, windows, or macos{scope}")
     parser.add_argument(
@@ -1085,7 +1085,11 @@ def _parser() -> ArgumentParser:
             "--ext or a selector replaces the kind list. Remaining ties prompt on an\n"
             "interactive terminal and fail otherwise. Release asset URLs download that exact\n"
             "file; archive URLs download the source archive. Existing destinations cause an\n"
-            "error."
+            "error.\n\n"
+            "On Linux and macOS, assets without an extension whose name names an OS (such as\n"
+            "asciinema-x86_64-unknown-linux-gnu) are bare executables. They rank by OS,\n"
+            "architecture, and libc like other kinds but lose ties to them; --ext executable\n"
+            "or a pattern selects them explicitly."
         ),
         formatter_class=RawDescriptionHelpFormatter,
         epilog=(
@@ -1094,6 +1098,7 @@ def _parser() -> ArgumentParser:
             "  gitnest download github/OWNER/REPO/v1.0.0/.zip\n"
             "  gitnest download 'github/OWNER/REPO/v1.0.0/*musl*.tar.gz'\n"
             "  gitnest download --os macos --arch arm64 github/OWNER/REPO\n"
+            "  gitnest download --ext executable github/asciinema/asciinema\n"
             "  gitnest download --dry-run https://github.com/OWNER/REPO/releases/tag/v1.0.0\n\n"
             "Tags may contain '/': github/OWNER/REPO/cli/v1.2.0/.zip uses tag cli/v1.2.0.\n"
             "Without TAG, gitnest uses the newest stable release; --pre includes pre-releases\n"
@@ -1139,6 +1144,10 @@ def _parser() -> ArgumentParser:
             "Files whose names mark another OS, architecture, or libc (e.g. --os/--arch picks,\n"
             "or a foreign-arch .deb) are refused before download or install; use gitnest download\n"
             "for them, or --ignore-platform to install anyway (Wine, emulation).\n\n"
+            "Bare executables (one program file without an extension, Linux and macOS) stay in\n"
+            "the tag directory, are made executable, and get launchers but no user-menu\n"
+            "shortcuts. The file must be an ELF (Linux) or Mach-O (macOS) program for this\n"
+            "machine's architecture; --ignore-platform skips only the architecture part.\n\n"
             "System packages (.deb/.rpm) are never installed by gitnest, and gitnest never runs sudo.\n"
             "-D downloads them and prints 'sudo apt install PATH && gitnest install --confirm PATH'\n"
             "(apt, dnf, or zypper; exit 0, no record); the confirm part adds --origin with\n"
@@ -1160,6 +1169,7 @@ def _parser() -> ArgumentParser:
         epilog=(
             "Examples (replace paths and repository metadata):\n"
             "  gitnest install -D github/OWNER/REPO\n"
+            "  gitnest install -D github/asciinema/asciinema --link asciinema\n"
             "  gitnest install -D github/OWNER/REPO/v1.0.0 --asset-name musl\n"
             "  gitnest install -D 'github/OWNER/REPO/*musl*.tar.gz'\n"
             "  gitnest install -D https://github.com/OWNER/REPO\n"
@@ -1186,9 +1196,10 @@ def _parser() -> ArgumentParser:
             "get launchers, then each launcher name; Enter accepts the proposed name (the\n"
             "repository name, or REPO-STEM for several). Taken or invalid names are asked\n"
             "again. Non-interactive installs skip links. Every launcher also gets a user-menu\n"
-            "shortcut of the same name; the result lists both. Installing another version of\n"
-            "an app with an active version (one with launchers) adds it inactive, without\n"
-            "launchers or questions; gitnest switch NAME TAG activates it.\n"
+            "shortcut of the same name (bare executables get none, so --icon is not used\n"
+            "for them); the result lists both. Installing another version of an app with an\n"
+            "active version (one with launchers) adds it inactive, without launchers or\n"
+            "questions; gitnest switch NAME TAG activates it.\n"
             "Launchers go to the launcher directory (see gitnest ensurepath --help). If a launcher\n"
             "name is taken, the install fails before creating any launcher: pick another\n"
             "name with --link or use --no-links.\n"
@@ -1205,12 +1216,13 @@ def _parser() -> ArgumentParser:
             "(relative to the installed version, or an absolute path that is copied into it);\n"
             "updates keep an --icon image and detect other icons again. Windows and macOS\n"
             "shortcuts carry no icon.\n"
-            "Updates of archives, AppImages, and standalone .exe files install the new version\n"
-            "beside the old one and move the active version's launchers to it (gitnest switch);\n"
-            "the old version stays installed, inactive, for rollback. If the switch fails, the\n"
-            "new version is removed and the old one stays active. KEEP_VERSIONS (default 3,\n"
-            "gitnest config) then uninstalls the oldest inactive versions; the active one is never\n"
-            "removed. --no-links installs the new version inactive. pipx updates replace the\n"
+            "Updates of archives, AppImages, bare executables, and standalone .exe files install\n"
+            "the new version beside the old one and move the active version's launchers to it\n"
+            "(gitnest switch); the old version stays installed, inactive, for rollback. If the\n"
+            "switch fails, the new version is removed and the old one stays active.\n"
+            "KEEP_VERSIONS (default 3, gitnest config) then uninstalls the oldest inactive\n"
+            "versions; the active one is never removed. --no-links installs the new version\n"
+            "inactive. pipx updates replace the\n"
             "old version. --venv wheels, Windows installers, and system packages cannot be\n"
             "updated with --update PATH; install the new release with -D and confirm it.\n"
             "APP_DIR defaults to ~/.gitnest and install records live in APP_DIR/installs.yaml."
@@ -1338,10 +1350,12 @@ def _parser() -> ArgumentParser:
         "switch", help="Make another installed version of an app active",
         description="Move the launchers and user-menu shortcuts of an app's active version to the installed version\n"
         "TAG, keeping their names. Each launcher runs the same executable inside TAG: the same\n"
-        "relative path for archives, and TAG's own file for AppImages and standalone .exe files.\n"
-        "The previous version stays installed, inactive. Only archives, AppImages, and standalone\n"
-        ".exe files can switch. Nothing changes when an executable is missing in TAG or a launcher\n"
-        "name is held by a file that is not a launcher of this app.\n\n"
+        "relative path for archives, and TAG's own file for AppImages, bare executables, and\n"
+        "standalone .exe files. The previous version stays installed, inactive. Only archives,\n"
+        "AppImages, bare executables, and standalone .exe files can switch. Nothing changes when\n"
+        "an executable is missing in TAG or a launcher name is held by a file that is not a\n"
+        "launcher of this app. Bare executable versions have no user-menu shortcuts: switching\n"
+        "to one removes the app's shortcuts, and switching back creates them again.\n\n"
         "-l NAME:PATH gives TAG exactly those launchers (PATH inside TAG); other launchers of the\n"
         "previous version are removed. -l NAME picks the executable of TAG named NAME (ignoring\n"
         "case, .AppImage, and suffixes such as .exe), else TAG's only executable, as install does.\n"

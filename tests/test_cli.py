@@ -2812,3 +2812,26 @@ def test_console_script_runs_main() -> None:
     scripts = {ep.name: ep.value for ep in distribution("gitnest").entry_points if ep.group == "console_scripts"}
 
     assert scripts == {"gitnest": "gitnest.__main__:main"}
+
+
+@pytest.mark.parametrize("command", ["install", "download"])
+def test_help_describes_bare_executables(command, capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main([command, "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "or executable (a bare executable without an extension, Linux and macOS)" in out
+    if command == "install":
+        assert "gitnest install -D github/asciinema/asciinema --link asciinema" in out
+        assert "get launchers but no user-menu shortcuts" in out
+        assert "--ignore-platform skips only the architecture part" in out
+    else:
+        assert "gitnest download --ext executable github/asciinema/asciinema" in out
+        assert "lose ties to them" in out
+
+
+def test_switch_help_describes_bare_executables(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["switch", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "AppImages, bare executables, and standalone .exe files can switch" in out
+    assert "switching to one removes the app's shortcuts" in out

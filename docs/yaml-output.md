@@ -205,7 +205,7 @@ and exactly one of `install`, `update`, or `handoff`.
 | `source_path` | path | The installed file |
 | `destination` | path | The `APP_DIR/PROVIDER/OWNER/REPO/TAG` directory |
 | `extracted_paths` | list of paths | Top-level extracted files and directories |
-| `kind` | string | `archive`, `appimage`, `windows_executable`, `windows_installer`, `app_bundle`, `python_wheel`, `pipx`, or `system_package` |
+| `kind` | string | `archive`, `appimage`, `executable` (a bare executable), `windows_executable`, `windows_installer`, `app_bundle`, `python_wheel`, `pipx`, or `system_package` |
 | `executable_paths` | list of paths | Executables that got launchers |
 | `link_paths` | list of paths | Launchers created in the launcher directory |
 | `shortcut_paths` | list of paths | User-menu shortcuts |
@@ -328,7 +328,7 @@ A downloaded tag directory, or an installed record.
 | Key | Type | Description |
 |---|---|---|
 | `name` | string | Tag directory name or installed tag |
-| `kind` | string | Install kind for records; for downloads the content kind, `mixed`, or `directory` |
+| `kind` | string | Install kind for records; for downloads the content kind (`archive`, `appimage`, `executable` for a bare ELF or Mach-O program, `windows_executable`, `windows_installer`, `app_bundle`, `python_wheel`, or `file`), `mixed`, or `directory` |
 | `path` | path or null | Tag directory or install destination |
 | `installed` | boolean | `true` for installed records |
 | `missing` | boolean | `true` when an installed record's destination is gone |
