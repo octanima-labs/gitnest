@@ -183,8 +183,8 @@ class InstalledProgram:
 class InstallInfo:
     """Result of :func:`install` and :func:`confirm_system_package`: what one install did.
 
-    ``kind`` is ``archive``, ``appimage``, ``windows_executable``, ``windows_installer``,
-    ``app_bundle``, ``python_wheel``, ``pipx``, or ``system_package``. ``destination`` is the
+    ``kind`` is ``archive``, ``appimage``, ``executable`` (a bare executable), ``windows_executable``,
+    ``windows_installer``, ``app_bundle``, ``python_wheel``, ``pipx``, or ``system_package``. ``destination`` is the
     ``APP_DIR/PROVIDER/OWNER/REPO/TAG`` directory; ``link_paths`` and ``shortcut_paths`` are the
     launchers and user-menu shortcuts created for ``executable_paths``. Fields listed in the
     "Install result" table of the YAML reference belong to the CLI ``--yaml`` contract; the
@@ -3140,6 +3140,8 @@ def _switch_to(
     for record in (*others, target):
         record.data["link_paths"] = []
         record.data["shortcut_paths"] = []
+        # Archive executables follow the launchers; single-file kinds keep their installed file
+        # there, since _installed_file() finds it (a standalone .exe records it nowhere else).
         if record.data.get("kind") == INSTALL_ARCHIVE:
             record.data["executable_paths"] = []
     target.data["link_paths"] = [str(path) for path in link_paths]
@@ -3449,6 +3451,7 @@ def update(
     old_pipx_name = old_record.data.get("pipx_name")
     update_pipx = pipx or isinstance(old_pipx_name, str) and bool(old_pipx_name)
     old_pipx_suffix = old_record.data.get("pipx_suffix")
+    # pipx_name already ends with the suffix; passing it as --suffix would install a different app name.
     update_pipx_suffix = pipx_suffix or (old_pipx_suffix if isinstance(old_pipx_suffix, str) else None)
     _check_update_kind(old_kind)
     _safe_update_source(path, pipx=update_pipx)
@@ -3912,6 +3915,8 @@ def _install_local_with(
     keep = config_keep_versions(CONF)
     _check_icon_option(icon, no_links=no_links)
     _check_platform(path.name, ignore_platform=ignore_platform)
+    # Handoffs come before the install context, so files outside the layout still get a command,
+    # with --untrusted --from placeholders.
     if syspkg.package_kind(path) is not None:
         raise _local_package_error(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
     if platforms.is_windows_installer_name(path.name):

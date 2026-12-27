@@ -410,6 +410,7 @@ class InstallScreen(Screen[None]):
 
     def _switch_to_file_mode(self, text: str, tag: str | None) -> None:
         release = text if tag is not None else f"{text.rstrip('/')}/TAG"
+        # Kept in _notice because the field and tab changes below fire edit events that clear the summary.
         self._notice = (
             "Direct apps are downloaded manually and have no forge to check. Choose the downloaded file "
             f"(release {release}), then check it."

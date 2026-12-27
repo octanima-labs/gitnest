@@ -27,7 +27,11 @@ METADATA_FILENAME = "installs.yaml"
 
 
 def make_repo_key(provider: str, owner: str, repo: str) -> str:
-    """Return the ``provider/owner/repo`` key that groups install records."""
+    """Return the ``provider/owner/repo`` key that groups install records.
+
+    A nested owner (``group/subgroup``) adds segments, so a key cannot be split back reliably:
+    the ``owner`` and ``repo`` fields stored with each repository entry are authoritative.
+    """
     return f"{provider}/{owner}/{repo}"
 
 

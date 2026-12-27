@@ -70,7 +70,8 @@ ARCH_ALIASES = {
 LIBC_ALIASES = {"gnu": LIBC_GNU, "glibc": LIBC_GNU, "musl": LIBC_MUSL}
 
 # Tokens found in release asset names. Values outside OS_VALUES/ARCH_VALUES name
-# platforms gitnest does not target; they only serve to exclude assets.
+# platforms gitnest does not target; they only serve to exclude assets. These alias and
+# token tables are the only place to extend platform recognition.
 _NAME_OS_TOKENS = {
     "linux": OS_LINUX,
     "linux64": OS_LINUX,
@@ -510,6 +511,7 @@ def normalize_libc(value: str) -> str:
     return normalized
 
 
+# Host probes are module functions so tests can monkeypatch them; nothing is probed at import time.
 def _system() -> str:
     return _platform.system()
 

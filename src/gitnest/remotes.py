@@ -103,6 +103,7 @@ PARTIAL_SUFFIX = ".part"
 ARCHIVE_EXTENSIONS = {".zip", ".tar.gz", ".tgz"}
 COMPOUND_EXTENSIONS = COMPOUND_ASSET_EXTENSIONS
 RESERVED_CONFIG_KEYS = {"APP_DIR", "BIN_DIR", "KEEP_VERSIONS", "assets", GITHUB, GITLAB, GITEA, DIRECT}
+"""Top-level configuration keys that never define a custom provider, even with ``url`` and ``provider``."""
 
 
 @dataclass(frozen=True)
@@ -352,6 +353,11 @@ class NoReleaseError(ValueError):
 
 
 def _conf_roots() -> set[str]:
+    """Return the top-level configuration keys.
+
+    The ``get`` call loads the files first (``CONF`` defers loading). Confease has no public
+    listing of keys, so this reads ``_entries``; test fakes of ``CONF`` provide it too.
+    """
     CONF.get("APP_DIR")
     return {entry.key.split(".", maxsplit=1)[0] for entry in getattr(CONF, "_entries", ())}
 
@@ -660,9 +666,9 @@ class Remote:
     """A repository on a provider instance, and the parsers for URLs and release targets.
 
     Plain ``Remote`` objects name repositories on providers whose release operations gitnest
-    does not implement (``direct``, ``gitlab``, ``gitea``); :class:`ReleaseRemote`
-    subclasses add them. Build remotes with :func:`remote_for`, :meth:`parse_url`,
-    :meth:`parse_url_target`, or :meth:`parse_target`.
+    does not implement (``direct``, ``gitea``); their query methods raise
+    ``NotImplementedError``. :class:`ReleaseRemote` subclasses implement them. Build remotes
+    with :func:`remote_for`, :meth:`parse_url`, :meth:`parse_url_target`, or :meth:`parse_target`.
     """
 
     def __init__(
@@ -1162,7 +1168,11 @@ class ReleaseRemote(Remote):
         log.debug("Wrote %s", path)
 
     def _release_for(self, tag: str | None, prerelease: bool = False) -> ReleaseInfo:
-        """Return release ``tag``, else the latest release of the channel (see :meth:`get_latest_release`)."""
+        """Return release ``tag``, else the latest release of the channel (see :meth:`get_latest_release`).
+
+        GitHub's ``/releases/latest`` answers 404 both without releases and when every release is
+        a pre-release, so a 404 costs one release listing to tell the two apart in the message.
+        """
         if tag is not None:
             return self.get_release(tag)
         try:
@@ -1225,6 +1235,7 @@ class ReleaseRemote(Remote):
             target,
             ext=normalized_ext,
             filters=filters,
+            # The running Python can only judge wheels for this machine.
             check_interpreter=is_host,
             preferences=preferences if preferences is not None else load_preferences(target.os, CONF),
             package_kinds=host_package_kinds() if is_host or install_packages else None,
@@ -1490,6 +1501,10 @@ class Github(ReleaseRemote):
         return f"{self._repo_api()}/{kind}/refs/tags/{tag}", {"Accept": self.API_ACCEPT or "*/*"}
 
     def _asset_request(self, asset: AssetInfo) -> tuple[str, Mapping[str, str]]:
+        """Fetch through the API asset URL (raw ``url``), which takes the token, unlike ``browser_download_url``.
+
+        ``Accept: application/octet-stream`` makes the API serve the file instead of its metadata.
+        """
         return str(asset.raw["url"]), {"Accept": "application/octet-stream"}
 
     def track_commit(self, *commit_ids: str) -> list[CommitInfo]:

@@ -613,7 +613,11 @@ class GitnestApp(App[None]):
         return answers[0] if answers else None
 
     def _choose_launchers(self, destination: Path, candidates: Sequence[Path], repo: str) -> tuple[tuple[str, Path], ...]:
-        """``choose_links`` callback of :func:`gitnest.switch`: ask in a dialog; Escape chooses none."""
+        """``choose_links`` callback of :func:`gitnest.switch`: ask in a dialog; Escape chooses none.
+
+        Choosing none makes :func:`gitnest.switch` raise "No launchers were chosen; … stays inactive.",
+        which the UI shows as the switch's error, with nothing changed.
+        """
         app = self.selected_app()
         label = app.repo_key if app is not None else repo
         shortcuts = utils._LINK_SHORTCUTS.get()

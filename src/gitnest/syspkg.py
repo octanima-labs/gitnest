@@ -4,6 +4,9 @@ gitnest never installs or removes system packages itself. It builds copy-paste
 commands that pair the privileged package manager step with a gitnest
 confirmation, and it reads package state through the distribution's own
 read-only tools (``dpkg-deb``/``dpkg-query`` or ``rpm``).
+
+Handoffs exist only on Linux, so commands are POSIX shell lines quoted with
+:func:`shlex.quote` (Windows installer handoffs in :mod:`gitnest.installers` are PowerShell).
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ MANAGER_ZYPPER = "zypper"
 FAMILY_MANAGERS = {FAMILY_DEBIAN: MANAGER_APT, FAMILY_FEDORA: MANAGER_DNF, FAMILY_SUSE: MANAGER_ZYPPER}
 MANAGER_KINDS = {MANAGER_APT: ".deb", MANAGER_DNF: ".rpm", MANAGER_ZYPPER: ".rpm"}
 _RPM_VERSION_FORMAT = "%{EPOCHNUM}:%{VERSION}-%{RELEASE}"
+"""Includes the epoch so file and database versions compare as exact strings, as ``dpkg`` ``Version`` fields do."""
 
 
 @dataclass(frozen=True)
@@ -42,6 +46,10 @@ class PackageInfo:
 
 
 def _run(command: list[str]) -> tuple[int, str, str]:
+    """Run a read-only package query; every subprocess of this module goes through here.
+
+    :raises ValueError: when the tool cannot start (for example ``dpkg-deb`` is not installed).
+    """
     try:
         result = subprocess.run(command, capture_output=True, text=True, check=False)
     except OSError as exc:

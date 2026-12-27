@@ -79,7 +79,10 @@ log = ui.cli_logger()
 
 @dataclass(frozen=True)
 class ConfigEditInfo:
-    """Result of ``gitnest config``: the user file that was opened and the system files below it."""
+    """Result of ``gitnest config``: the user file that was opened and the system files below it.
+
+    It reports paths only: ``CONF.edit_file()`` does not tell whether the edit was saved or cancelled.
+    """
 
     path: Path | None
     system_paths: tuple[Path, ...] = ()
@@ -1490,6 +1493,7 @@ def _set_command_parsers(parser: ArgumentParser) -> None:
     """Record each command's own parser so unknown arguments are reported with its usage.
 
     Every command parser also accepts -q/--quiet and -v/--verbose, so they work after the command name.
+    Their default is ``SUPPRESS`` so that a command parser leaves a root-level ``-q``/``-v`` in place.
     """
     for action in parser._subparsers._group_actions if parser._subparsers else ():
         for command_parser in getattr(action, "choices", {}).values():
@@ -1527,7 +1531,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     the terminal UI (:func:`gitnest.tui.run`) and returns when the user quits it.
     """
     parser = _parser()
-    ui.configure(ui.NORMAL)
+    ui.configure(ui.NORMAL)  # errors raised before the verbosity is known are still reported
     try:
         args, extras = parser.parse_known_args(argv)
         if extras:
@@ -1538,6 +1542,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             return
         if args.command is None:
             if not args.yaml and _interactive_terminal():
+                # Lazy: commands never import Textual (a test checks that gitnest.__main__ does not).
                 from . import tui
 
                 tui.run()

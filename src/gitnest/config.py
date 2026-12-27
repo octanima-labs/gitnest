@@ -20,6 +20,7 @@ DEFAULT_APP_DIR = "~/.gitnest"
 DEFAULT_KEEP_VERSIONS = 3
 
 # Confease resolves the platform user file (e.g. ~/.config/gitnest/conf.yaml) and read-only system files.
+# `items` are the defaults and also the commented template `gitnest config` shows for a missing file.
 CONF = Confease.for_app(
     APP_NAME,
     filename="conf.yaml",
