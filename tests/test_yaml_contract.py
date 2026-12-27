@@ -24,11 +24,13 @@ import yaml
 
 from gitnest import YAML_SCHEMA, syspkg, utils
 from gitnest import __main__ as cli
+from gitnest.digests import ExpectedDigest, Verification
 from gitnest.platforms import Platform, SelectionInputs, select_assets
 from gitnest.remotes import (
     AssetInfo,
     AssetResolution,
     CommitInfo,
+    DigestPlan,
     DownloadInfo,
     Github,
     ReleaseInfo,
@@ -73,7 +75,8 @@ SECTIONS: dict[str, list[Entry]] = {
         "assets",
         ("assets[].", "Asset"),
     ],
-    "Asset": ["name", "size", "download_url", "content_type", "label"],
+    "Asset": ["name", "size", "download_url", "content_type", "label", "digest"],
+    "Verification": ["status", "source", "checksum_file", "sha256"],
     "Selection inputs": ["os", "arch", "libc", "ext", "filters", "pattern", "source_url", "channel"],
     "Download": [
         "path",
@@ -89,6 +92,8 @@ SECTIONS: dict[str, list[Entry]] = {
         ("release.", "Release"),
         "asset",
         ("asset.", "Asset"),
+        "verification",
+        ("verification.", "Verification"),
     ],
     "Dry-run report": [
         "release",
@@ -113,6 +118,12 @@ SECTIONS: dict[str, list[Entry]] = {
         "assets[].label",
         "assets[].status",
         "assets[].reason",
+        "digest",
+        "digest.source",
+        "digest.checksum_file",
+        "digest.expected",
+        "digest.required",
+        "digest.blocked",
     ],
     "Download and install": [
         "download",
@@ -125,6 +136,8 @@ SECTIONS: dict[str, list[Entry]] = {
         "download.reused",
         "download.selection",
         ("download.selection.", "Selection inputs"),
+        "download.verification",
+        ("download.verification.", "Verification"),
         "install",
         ("install.", "Install result"),
         "update",
@@ -155,6 +168,8 @@ SECTIONS: dict[str, list[Entry]] = {
         "venv",
         "icon_path",
         "icon_source",
+        "verification",
+        ("verification.", "Verification"),
     ],
     "Update result": [
         "provider",
@@ -241,6 +256,8 @@ SECTIONS: dict[str, list[Entry]] = {
         "active",
         "verified",
         "programs",
+        "verification",
+        ("verification.", "Verification"),
     ],
     "Clean result": ["dry_run", "paths", "paths[].path", "paths[].size", "freed"],
     "PATH setup": ["target_path", "changed", "already_configured", "method", "modified_path", "registry_key", "notes"],
@@ -296,6 +313,9 @@ class _Conf:
         return self._values.get(key)
 
 
+DIGEST = "ab" * 32
+VERIFIED = Verification("verified", "forge", None, DIGEST)
+
 SELECTION = SelectionInputs(
     os="linux", arch="x86_64", libc="gnu", ext=".tar.gz", filters=("musl",), pattern="tool-*",
     source_url="github/o/r", channel="stable",
@@ -305,7 +325,7 @@ SELECTION = SelectionInputs(
 def _asset(name: str = "tool.tar.gz") -> AssetInfo:
     return AssetInfo(
         id=7, name=name, size=12, download_url=f"https://example.test/{name}", content_type="application/gzip",
-        created_at=None, updated_at=None, raw={}, label="Tool",
+        created_at=None, updated_at=None, raw={}, label="Tool", digest=DIGEST,
     )
 
 
@@ -322,7 +342,7 @@ def _download(tmp_path: Path) -> DownloadInfo:
     release = _release()
     return DownloadInfo(
         path=path, source_url="https://example.test/tool.tar.gz", filename=path.name, tag_name="v1.0.0",
-        source="asset", size=12, release=release, asset=release.assets[0], selection=SELECTION,
+        source="asset", size=12, release=release, asset=release.assets[0], selection=SELECTION, verification=VERIFIED,
     )
 
 
@@ -332,7 +352,7 @@ def _install(tmp_path: Path) -> InstallInfo:
         source_path=destination.joinpath("tool.tar.gz"), destination=destination,
         extracted_paths=(destination.joinpath("tool"),), kind="archive",
         executable_paths=(destination.joinpath("tool"),), link_paths=(tmp_path.joinpath("bin", "tool"),),
-        notes=("note",), source_removed=True,
+        notes=("note",), source_removed=True, verification=VERIFIED,
     )
 
 
@@ -376,7 +396,8 @@ def _update(tmp_path: Path) -> UpdateInfo:
 def _resolution() -> AssetResolution:
     release = _release()
     selection = select_assets(release.assets, Platform("linux", "x86_64", "gnu"))
-    return AssetResolution(release=release, inputs=SELECTION, selection=selection)
+    plan = DigestPlan(ExpectedDigest(DIGEST, "forge"), required=False)
+    return AssetResolution(release=release, inputs=SELECTION, selection=selection, digest=plan)
 
 
 def _app_list(tmp_path: Path) -> AppListInfo:
@@ -384,7 +405,7 @@ def _app_list(tmp_path: Path) -> AppListInfo:
     item = ListItemInfo(
         name="tool.tar.gz", kind="archive", path=destination, installed=True, install_id="x",
         source_path=destination.joinpath("tool.tar.gz"), destination=destination, content_counts={"file": 1},
-        selection=SELECTION.as_record(), origin="https://example.test/tool.tar.gz", active=True,
+        selection=SELECTION.as_record(), origin="https://example.test/tool.tar.gz", active=True, verification=VERIFIED,
     )
     tag = TagListInfo(name="v1.0.0", path=destination, items=(item,))
     repo = RepoListInfo(owner="o", name="r", tags=(tag,))

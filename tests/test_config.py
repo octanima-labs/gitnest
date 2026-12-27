@@ -13,6 +13,7 @@ DEFAULTS = {
     "APP_DIR": "~/.gitnest",
     "BIN_DIR": None,
     "KEEP_VERSIONS": 3,
+    "REQUIRE_DIGEST": False,
     "github": {"token": None},
     "gitlab": {"token": None},
     "gitea": {"token": None},

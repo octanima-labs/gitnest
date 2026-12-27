@@ -35,10 +35,10 @@ gitnest release list PROVIDER/OWNER/REPO|URL
 gitnest release latest PROVIDER/OWNER/REPO|URL
 gitnest release get PROVIDER/OWNER/REPO/TAG|URL
 
-gitnest download [SELECTION] TARGET
-gitnest install -D|--download [SELECTION] [-k|--keep-source] [-l|--link NAME[:PATH] ... | --no-links] TARGET
+gitnest download [SELECTION] [DIGEST] TARGET
+gitnest install -D|--download [SELECTION] [DIGEST] [-k|--keep-source] [-l|--link NAME[:PATH] ... | --no-links] TARGET
 gitnest install --update -D|--download [SELECTION] [--tag TAG] [--id ID] TARGET
-gitnest install [-k|--keep-source] [-l|--link NAME[:PATH] ... | --no-links] PATH
+gitnest install [DIGEST] [-k|--keep-source] [-l|--link NAME[:PATH] ... | --no-links] PATH
 gitnest install -u|--untrusted --from PROVIDER/OWNER/REPO/TAG [--origin TEXT] \
   [-l|--link NAME[:PATH] ... | --no-links] PATH
 gitnest install --venv PATH PATH_TO_WHEEL.whl
@@ -46,7 +46,7 @@ gitnest install --pipx [--suffix SUFFIX] PATH
 gitnest install --update [-k|--keep-source] [--tag TAG] [--id ID] PATH
 gitnest install --update --untrusted --from PROVIDER/OWNER/REPO/NEW_TAG \
   [--origin TEXT] [--tag TAG] [--id ID] PATH
-gitnest install --confirm [-k|--keep-source] [--untrusted --from PROVIDER/OWNER/REPO/TAG] PACKAGE.deb|PACKAGE.rpm
+gitnest install --confirm [DIGEST] [-k|--keep-source] [--untrusted --from PROVIDER/OWNER/REPO/TAG] PACKAGE.deb|PACKAGE.rpm
 gitnest install --confirm [--program NAME] [-k|--keep-source] [--untrusted --from PROVIDER/OWNER/REPO/TAG] \
   INSTALLER.msi|INSTALLER-setup.exe       (Windows only)
 gitnest uninstall [-k|--keep-source] [-y|--yes] [--tag TAG] [--id ID] [--confirm] NAME
@@ -60,7 +60,15 @@ gitnest [--yaml] --version
 gitnest                     (interactive interface; terminal only)
 
 SELECTION: [--ext EXT] [--os OS] [--arch ARCH] [--asset-name SUBSTR ...] [--dry-run]
+DIGEST: [--sha256 HEX] [--require-digest]      (every install form, including --update and --confirm)
 ```
+
+`--sha256 HEX` is the SHA-256 digest the file must have: 64 hexadecimal characters in any
+case, optionally prefixed with `sha256:`. Another value is a usage error (exit status 2)
+before any request. It replaces the forge digest and checksum files, and it is the only
+digest of a local file. `--require-digest` refuses a file without an expected digest
+instead of installing it unverified; the `REQUIRE_DIGEST` setting makes it the default. It
+works without `-D`. See [Verifying downloads](installing.md#verifying-downloads).
 
 Use `--yaml` for structured output. For nested `tag` and `release` commands,
 place it before the action, not after it:

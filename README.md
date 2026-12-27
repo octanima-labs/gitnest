@@ -26,6 +26,9 @@ package manager.
   launchers to it; `gitnest switch` rolls back instantly.
 - **Respects your system**: launchers never overwrite existing files, and uninstall
   removes only what gitnest recorded.
+- **Verifies what it installs**: every file is checked against a SHA-256 digest from
+  `--sha256`, the forge, or the release's checksum files before it is installed;
+  `--require-digest` refuses files without one.
 - **Works for humans and scripts**: an interactive terminal interface, a stable
   `--yaml` output schema, and a Python library.
 

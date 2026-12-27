@@ -570,3 +570,22 @@ def test_cli_failed_pip_or_pipx_exits_1_with_empty_stdout(monkeypatch, cli_env, 
     assert "exited with code 1" in captured.err
     assert path.exists()
     assert _records(cli_env) == []
+
+
+# --- SHA-256 verification -------------------------------------------------------------
+
+@responses.activate
+def test_verified_installer_handoff_confirms_with_the_digest(monkeypatch, app_dir, no_processes) -> None:
+    import hashlib
+
+    digest = hashlib.sha256(b"MZ-setup").hexdigest()
+    _serve("v3.7.24", JOPLIN)
+
+    result = install_from_url("github/apple/swift-protobuf/*Setup*.exe", sha256=digest)
+
+    assert result.handoff is not None
+    assert result.handoff.confirm_command.endswith(f"--sha256 {digest}")
+    _windows(monkeypatch)
+    info = confirm_windows_installer(result.download.path, sha256=digest)
+    assert (info.verification.status, info.verification.source) == ("verified", "user")  # type: ignore[union-attr]
+    assert _records(app_dir)[0]["sha256"] == digest

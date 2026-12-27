@@ -31,6 +31,12 @@ The command-line `--yaml` output is a separate, versioned contract: see
 .. automodule:: gitnest.remotes
 ```
 
+## gitnest.digests: SHA-256 verification
+
+```{eval-rst}
+.. automodule:: gitnest.digests
+```
+
 ## gitnest.platforms: platform detection and asset selection
 
 ```{eval-rst}

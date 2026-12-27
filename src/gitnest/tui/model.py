@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+from ..digests import Verification
 from ..metadata import InstallRecord, make_repo_key
 from ..remotes import Remote, explain_http_error, tag_dir_name
 from ..utils import (
@@ -70,6 +71,8 @@ class VersionView:
     installed_at: str | None = None
     package_name: str | None = None
     """Package name of a system package version."""
+    verification: Verification | None = None
+    """SHA-256 outcome of an installed version (``unknown`` for older records); ``None`` for downloads."""
 
     @property
     def installed(self) -> bool:
@@ -155,6 +158,7 @@ def _installed_view(record: InstallRecord) -> VersionView:
         path=record.destination,
         installed_at=_text(record, "installed_at"),
         package_name=_text(record, "package_name"),
+        verification=Verification.from_record(record.data),
     )
 
 
@@ -373,7 +377,34 @@ def offered_actions(report: Mapping[str, Any], app: AppView | None, asset: str |
 
     ``asset`` is the file the actions would download: the selected asset, the one picked among tied
     candidates, or the source archive; ``None`` while nothing fits or a tie is not picked yet.
+    When the report's ``digest`` says required verification blocks the file, Download, Install,
+    Update, and Install side by side are withheld with the reason; Switch stays available.
     """
+    offer = _offered_actions(report, app, asset)
+    digest = report.get("digest")
+    if asset is None or not isinstance(digest, Mapping) or not digest.get("blocked"):
+        return offer
+    reason = (
+        f"No SHA-256 digest is available for {asset} and verification is required: enter the SHA-256 "
+        "you trust, or turn off Require digest."
+    )
+    actions = tuple(action for action in offer.actions if action == SWITCH)
+    return Offer(actions=actions, notice=f"{offer.notice} {reason}" if offer.notice else reason)
+
+
+def digest_line(digest: Mapping[str, Any] | None) -> str | None:
+    """Return the summary line naming the digest a check found (see :meth:`gitnest.DigestPlan.report`)."""
+    if digest is None:
+        return None
+    if digest.get("expected"):
+        source = f"{digest['source']} {digest['checksum_file']}" if digest.get("checksum_file") else digest["source"]
+        return f"Digest: {source} ({digest['expected']})"
+    if digest.get("blocked"):
+        return "Digest: none available; required verification blocks this file"
+    return "Digest: none available; the file would be unverified"
+
+
+def _offered_actions(report: Mapping[str, Any], app: AppView | None, asset: str | None) -> Offer:
     if asset is None:
         if report.get("result") == "ambiguous":
             return Offer(notice="Several assets fit equally: pick one in the list.")

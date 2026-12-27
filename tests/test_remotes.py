@@ -1,3 +1,4 @@
+import hashlib
 import logging
 from contextlib import contextmanager
 
@@ -7,6 +8,9 @@ import responses
 
 from gitnest import AssetInfo, CommitInfo, DownloadInfo, Github, ReleaseInfo, Remote, RemoteURLTarget, TagInfo
 from gitnest import platforms, remotes
+import yaml
+
+from gitnest.digests import ChecksumFileError, DigestConflictError, DigestMismatchError, DigestRequiredError, Verification
 from gitnest.platforms import AssetSelectionError, Platform, SelectionInputs
 from gitnest.sessions import clear_provider_sessions, get_provider_session
 
@@ -989,12 +993,23 @@ def _multi_platform_payload() -> dict[str, object]:
 
 
 LATEST_URL = "https://api.github.com/repos/apple/swift-protobuf/releases/latest"
+LINUX_TOOL = "tool-x86_64-unknown-linux-gnu.tar.gz"
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _linux_sidecar(data: bytes = b"data") -> None:
+    """Serve the per-asset checksum file of the multi-platform release's Linux asset."""
+    responses.get(f"{ASSET_API}/{LINUX_TOOL}.sha256", body=f"{_sha(data)}  {LINUX_TOOL}\n")
 
 
 @responses.activate
 def test_download_asset_selects_host_platform_without_ext(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     responses.get(LATEST_URL, json=_multi_platform_payload(), status=200)
+    _linux_sidecar()
     responses.get(f"{ASSET_API}/tool-x86_64-unknown-linux-gnu.tar.gz", body=b"data", status=200)
 
     result = Github(owner="apple", repo="swift-protobuf").download_asset()
@@ -1075,6 +1090,7 @@ def test_download_tie_raises_without_chooser_and_uses_chooser(monkeypatch, tmp_p
 def test_download_reuses_existing_file_with_matching_size(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     responses.get(LATEST_URL, json=_multi_platform_payload(), status=200)
+    _linux_sidecar(b"four")
     destination = tmp_path / "github" / "apple" / "swift-protobuf" / "v1.0.0"
     destination.mkdir(parents=True)
     (destination / "tool-x86_64-unknown-linux-gnu.tar.gz").write_bytes(b"four")
@@ -1083,13 +1099,15 @@ def test_download_reuses_existing_file_with_matching_size(monkeypatch, tmp_path)
 
     assert result.reused is True
     assert result.path.read_bytes() == b"four"
-    assert len(responses.calls) == 1
+    assert [call.request.url for call in responses.calls] == [LATEST_URL, f"{ASSET_API}/{LINUX_TOOL}.sha256"]
+    assert result.verification == Verification("verified", "checksum-file", f"{LINUX_TOOL}.sha256", _sha(b"four"))
 
 
 @responses.activate
 def test_download_reuse_rejects_size_mismatch(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     responses.get(LATEST_URL, json=_multi_platform_payload(), status=200)
+    _linux_sidecar()
     destination = tmp_path / "github" / "apple" / "swift-protobuf" / "v1.0.0"
     destination.mkdir(parents=True)
     partial = destination / "tool-x86_64-unknown-linux-gnu.tar.gz"
@@ -1334,24 +1352,26 @@ def test_rerun_after_interrupted_download_downloads_again(monkeypatch, tmp_path)
 
 
 @responses.activate
-def test_download_overwrites_stale_partial_file(monkeypatch, tmp_path) -> None:
+def test_download_leaves_other_partial_files_alone(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     _archive_release()
     responses.get(ZIPBALL_URL, body=b"archive-data", status=200)
-    stale = _archive_path(tmp_path).with_name("v1.0.0.zip.part")
-    stale.parent.mkdir(parents=True)
-    stale.write_bytes(b"stale-and-longer-than-the-archive")
+    other = _archive_path(tmp_path).with_name("v1.0.0.zip.part")
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"another-download-in-progress")
 
     result = Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", ".zip")
 
     assert result.path.read_bytes() == b"archive-data"
-    assert not stale.exists()
+    assert other.read_bytes() == b"another-download-in-progress"
+    assert sorted(path.name for path in other.parent.iterdir()) == ["v1.0.0.zip", "v1.0.0.zip.part"]
 
 
 @responses.activate
 def test_download_logs_selection_and_result(monkeypatch, tmp_path, caplog) -> None:
     monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
     responses.get(LATEST_URL, json=_multi_platform_payload(), status=200)
+    _linux_sidecar()
     responses.get(f"{ASSET_API}/tool-x86_64-unknown-linux-gnu.tar.gz", body=b"data", status=200)
     caplog.set_level(logging.DEBUG, logger="gitnest")
 
@@ -2013,6 +2033,7 @@ def test_gitlab_latest_download_goes_through_the_api_with_the_token(monkeypatch,
     responses.get(f"{GL_API}/releases/permalink/latest", status=302, headers={"Location": f"{GL_API}/releases/{GL_TAG}"})
     responses.get(f"{GL_API}/releases/{GL_TAG}", json=_gl_release())
     responses.get(f"{GL_API}/releases/{GL_TAG}/downloads/glab_1.135.0_linux_amd64.tar.gz", body=b"glab")
+    responses.get(f"{GL_API}/releases/{GL_TAG}/downloads/checksums.txt", body=f"{_sha(b'glab')}  glab_1.135.0_linux_amd64.tar.gz\n")
 
     result = Remote.parse_target("gitlab/gitlab-org/cli").remote.download_asset(prerelease=True)  # type: ignore[attr-defined]
 
@@ -2020,6 +2041,7 @@ def test_gitlab_latest_download_goes_through_the_api_with_the_token(monkeypatch,
     assert result.path.read_bytes() == b"glab"
     assert result.source_url == f"{GL_WEB}/-/releases/{GL_TAG}/downloads/glab_1.135.0_linux_amd64.tar.gz"
     assert all(call.request.headers["Authorization"] == "Bearer glpat" for call in responses.calls)
+    assert result.verification == Verification("verified", "checksum-file", "checksums.txt", _sha(b"glab"))
 
 
 @responses.activate
@@ -2255,3 +2277,380 @@ def test_gitlab_only_prereleases(monkeypatch) -> None:
     with pytest.raises(ValueError, match="only pre-releases. Pass --pre") as excinfo:
         remotes.remote_for("gitlab", "gitlab-org", "cli").resolve_asset()  # type: ignore[attr-defined]
     assert "gitlab/gitlab-org/cli/TAG" in str(excinfo.value)
+
+
+# --- SHA-256 verification ------------------------------------------------------------
+
+TOOL = "tool.tar.gz"
+DATA = b"tool-bytes"
+TAG_URL = "https://api.github.com/repos/apple/swift-protobuf/releases/tags/v1.0.0"
+
+
+def _digest_release(*names: str, digest: str | None = None, data: bytes = DATA) -> None:
+    """Serve release v1.0.0 with TOOL (optionally with a forge digest) and the named checksum files."""
+    payload = _release_payload()
+    tool = _asset_payload(1, TOOL, size=len(data))
+    if digest is not None:
+        tool["digest"] = digest
+    payload["assets"] = [tool, *(_asset_payload(index + 2, name) for index, name in enumerate(names))]
+    responses.get(TAG_URL, json=payload)
+
+
+def _tool_dir(tmp_path):
+    return tmp_path / "github" / "apple" / "swift-protobuf" / "v1.0.0"
+
+
+def _download(**kwargs):
+    return Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", filename=TOOL, **kwargs)
+
+
+def _urls() -> list[str]:
+    return [str(call.request.url) for call in responses.calls]
+
+
+def test_github_reads_sha256_forge_digests_only() -> None:
+    def info(value):
+        return Github._asset_info({**_asset_payload(1, TOOL), "digest": value}).digest
+
+    assert info(f"sha256:{_sha(DATA).upper()}") == _sha(DATA)
+    assert info(f"sha512:{'a' * 128}") is None
+    assert info(None) is None
+    assert info("sha256:short") is None
+
+
+@responses.activate
+def test_forge_digest_verifies_without_reading_checksum_files(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release("checksums.txt", digest=f"sha256:{_sha(DATA)}")
+    responses.get(f"{ASSET_API}/{TOOL}", body=DATA)
+
+    result = _download()
+
+    assert result.verification == Verification("verified", "forge", None, _sha(DATA))
+    assert _urls() == [TAG_URL, f"{ASSET_API}/{TOOL}"]
+
+
+@responses.activate
+def test_per_asset_hash_only_file_supplies_the_digest(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release(f"{TOOL}.sha256", "checksums.txt")
+    responses.get(f"{ASSET_API}/{TOOL}.sha256", body=f"{_sha(DATA)}\n")
+    responses.get(f"{ASSET_API}/{TOOL}", body=DATA)
+
+    result = _download()
+
+    assert result.verification == Verification("verified", "checksum-file", f"{TOOL}.sha256", _sha(DATA))
+    assert f"{ASSET_API}/checksums.txt" not in _urls()
+
+
+@responses.activate
+def test_release_wide_files_are_the_fallback_when_per_asset_files_list_other_names(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release(f"{TOOL}.sha256sum", "tool_1.0_checksums.txt", "SHA256SUMS.asc")
+    responses.get(f"{ASSET_API}/{TOOL}.sha256sum", body=f"{_sha(b'x')}  other.tar.gz\n")
+    responses.get(f"{ASSET_API}/tool_1.0_checksums.txt", body=f"{_sha(DATA)}  ./{TOOL}\n")
+    responses.get(f"{ASSET_API}/{TOOL}", body=DATA)
+
+    result = _download()
+
+    assert result.verification == Verification("verified", "checksum-file", "tool_1.0_checksums.txt", _sha(DATA))
+    assert f"{ASSET_API}/SHA256SUMS.asc" not in _urls()
+
+
+@responses.activate
+def test_disagreeing_release_wide_files_fail_before_the_download(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release("SHA256SUMS", "checksums.txt")
+    responses.get(f"{ASSET_API}/SHA256SUMS", body=f"{_sha(DATA)}  {TOOL}\n")
+    responses.get(f"{ASSET_API}/checksums.txt", body=f"{_sha(b'other')}  {TOOL}\n")
+
+    with pytest.raises(DigestConflictError, match=r"SHA256SUMS: .*checksums.txt: .*--sha256"):
+        _download()
+    assert f"{ASSET_API}/{TOOL}" not in _urls()
+    assert not tmp_path.joinpath("github").exists()
+
+
+@responses.activate
+def test_disagreeing_per_asset_files_fail_without_reading_release_wide_files(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release(f"{TOOL}.sha256", f"{TOOL}.sha256sum", "checksums.txt")
+    responses.get(f"{ASSET_API}/{TOOL}.sha256", body=f"{_sha(DATA)}\n")
+    responses.get(f"{ASSET_API}/{TOOL}.sha256sum", body=f"{_sha(b'other')}  {TOOL}\n")
+
+    with pytest.raises(DigestConflictError) as exc:
+        _download()
+    assert f"{TOOL}.sha256: {_sha(DATA)}" in str(exc.value)
+    assert f"{TOOL}.sha256sum: {_sha(b'other')}" in str(exc.value)
+    assert _urls() == [TAG_URL, f"{ASSET_API}/{TOOL}.sha256", f"{ASSET_API}/{TOOL}.sha256sum"]
+
+
+@responses.activate
+def test_user_digest_wins_over_a_different_forge_digest_with_a_warning(monkeypatch, tmp_path, caplog) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release(digest=f"sha256:{_sha(b'forge')}")
+    responses.get(f"{ASSET_API}/{TOOL}", body=DATA)
+
+    result = _download(sha256=f"sha256:{_sha(DATA).upper()}")
+
+    assert result.verification == Verification("verified", "user", None, _sha(DATA))
+    assert any("forge publishes another digest" in record.getMessage() for record in caplog.records)
+
+
+@responses.activate
+def test_malformed_user_digest_fails_before_any_request(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+
+    with pytest.raises(ValueError, match="64 hexadecimal characters"):
+        _download(sha256="1234")
+    assert len(responses.calls) == 0
+
+
+@responses.activate
+def test_checksum_files_carry_the_token_only_on_instance_hosts(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path, **{"github.token": "secret"}))
+    _digest_release("checksums.txt")
+    responses.get(f"{ASSET_API}/checksums.txt", status=302, headers={"Location": "https://objects.example.test/sums"})
+    responses.get("https://objects.example.test/sums", body=f"{_sha(DATA)}  {TOOL}\n")
+    responses.get(f"{ASSET_API}/{TOOL}", body=DATA)
+
+    assert _download().verification.verified
+
+    _release, api_sums, blob_sums, _asset = (call.request for call in responses.calls)
+    assert api_sums.headers["Authorization"] == "Bearer secret"
+    assert api_sums.headers["Accept"] == "application/octet-stream"
+    assert "Authorization" not in blob_sums.headers
+
+
+@responses.activate
+def test_source_archives_ignore_checksum_files(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    payload = _release_payload()
+    payload["assets"] = [_asset_payload(2, "checksums.txt")]
+    responses.get(TAG_URL, json=payload)
+    responses.get(ZIPBALL_URL, body=b"archive")
+
+    result = Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", ".zip", source_archive=True)
+
+    assert result.verification == Verification("unverified", sha256=_sha(b"archive"))
+    assert _urls() == [TAG_URL, ZIPBALL_URL]
+
+
+@responses.activate
+def test_source_archive_with_required_verification_needs_sha256(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _archive_release()
+
+    with pytest.raises(DigestRequiredError, match="source archives have no published digest"):
+        Github(owner="apple", repo="swift-protobuf").download_asset("v1.0.0", ".zip", require_digest=True)
+    assert ZIPBALL_URL not in _urls()
+
+
+@responses.activate
+def test_too_many_checksum_files_fail_before_reading_the_next_group(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    wide = [f"part{index}_checksums.txt" for index in range(7)]
+    _digest_release(f"{TOOL}.sha256", f"{TOOL}.sha256sum", *wide)
+    responses.get(f"{ASSET_API}/{TOOL}.sha256", body="no entries\n")
+    responses.get(f"{ASSET_API}/{TOOL}.sha256sum", body="no entries\n")
+
+    with pytest.raises(ChecksumFileError, match=r"would read 9 checksum files .* more than the 8"):
+        _download()
+    assert _urls() == [TAG_URL, f"{ASSET_API}/{TOOL}.sha256", f"{ASSET_API}/{TOOL}.sha256sum"]
+
+
+@responses.activate
+def test_oversized_checksum_file_stops_reading_without_content_length(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release("checksums.txt")
+    responses.get(f"{ASSET_API}/checksums.txt", body=b"")
+    served: list[int] = []
+    original = requests.Response.iter_content
+
+    def endless(self, chunk_size=1, decode_unicode=False):
+        if not str(self.url).endswith("/checksums.txt"):
+            yield from original(self, chunk_size, decode_unicode)
+            return
+        while sum(served) < 4 * remotes.CHECKSUM_FILE_MAX_BYTES:  # bounded, in case the limit is broken
+            served.append(chunk_size)
+            yield b"x" * chunk_size
+
+    monkeypatch.setattr(requests.Response, "iter_content", endless)
+
+    with pytest.raises(ChecksumFileError, match="larger than 1 MiB"):
+        _download()
+    assert sum(served) == remotes.CHECKSUM_FILE_MAX_BYTES + remotes.CHECKSUM_READ_CHUNK
+    assert f"{ASSET_API}/{TOOL}" not in _urls()
+
+
+@responses.activate
+def test_unavailable_checksum_file_fails_even_without_required_verification(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release("checksums.txt")
+    responses.get(f"{ASSET_API}/checksums.txt", status=503)
+
+    with pytest.raises(requests.HTTPError) as exc:
+        _download()
+    assert any("checksums.txt" in note and "--sha256" in note for note in exc.value.__notes__)
+    assert f"{ASSET_API}/{TOOL}" not in _urls()
+
+
+@responses.activate
+def test_checksum_timeout_fails_naming_the_file(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release("checksums.txt")
+    responses.get(f"{ASSET_API}/checksums.txt", body=requests.Timeout("read timed out"))
+
+    with pytest.raises(requests.Timeout) as exc:
+        _download()
+    assert any("checksums.txt" in note for note in exc.value.__notes__)
+
+
+@responses.activate
+def test_checksum_file_that_is_not_utf8_fails(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release("checksums.txt")
+    responses.get(f"{ASSET_API}/checksums.txt", body=b"\xff\xfe\x00bad")
+
+    with pytest.raises(ChecksumFileError, match="checksums.txt is not UTF-8"):
+        _download()
+
+
+@responses.activate
+def test_required_digest_without_source_makes_no_payload_request(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path, REQUIRE_DIGEST=True))
+    _digest_release()
+
+    with pytest.raises(DigestRequiredError, match=f"No SHA-256 digest is available for {TOOL}.*--sha256"):
+        _download()
+    assert _urls() == [TAG_URL]
+
+
+@responses.activate
+def test_fresh_mismatch_leaves_no_file_and_no_partial(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release(digest=f"sha256:{_sha(b'expected')}")
+    responses.get(f"{ASSET_API}/{TOOL}", body=DATA)
+
+    with pytest.raises(DigestMismatchError) as exc:
+        _download()
+    assert f"expected {_sha(b'expected')} (forge), got {_sha(DATA)}" in str(exc.value)
+    assert list(_tool_dir(tmp_path).iterdir()) == []
+
+
+@responses.activate
+def test_unused_cached_file_that_fails_is_removed_and_downloaded_again(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release(digest=f"sha256:{_sha(DATA)}")
+    responses.get(f"{ASSET_API}/{TOOL}", body=DATA)
+    cached = _tool_dir(tmp_path) / TOOL
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(b"x" * len(DATA))  # right size, wrong bytes
+
+    with pytest.raises(DigestMismatchError) as exc:
+        _download(reuse=True)
+    assert not cached.exists()
+    assert any("Removed the cached download" in note for note in exc.value.__notes__)
+
+    result = _download(reuse=True)
+    assert (result.reused, cached.read_bytes()) == (False, DATA)
+
+
+@responses.activate
+def test_reused_file_of_an_installed_version_is_kept_on_mismatch(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release()
+    cached = _tool_dir(tmp_path) / TOOL
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(DATA)
+    (tmp_path / "installs.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "version": 2,
+                "repos": {
+                    "github/apple/swift-protobuf": {
+                        "provider": "github", "owner": "apple", "repo": "swift-protobuf",
+                        "installs": [{"id": "v1.0.0:x", "status": "installed", "tag": "v1.0.0", "destination": str(cached.parent)}],
+                    }
+                },
+            }
+        )
+    )
+
+    with pytest.raises(DigestMismatchError) as exc:
+        _download(reuse=True, sha256=_sha(b"wrong"))
+    assert cached.read_bytes() == DATA
+    assert any("part of the installed version github/apple/swift-protobuf v1.0.0" in note for note in exc.value.__notes__)
+
+
+@responses.activate
+def test_competing_download_keeps_the_winner_and_removes_only_its_own_partial(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release()
+    responses.get(f"{ASSET_API}/{TOOL}", body=DATA)
+    winner = _tool_dir(tmp_path) / TOOL
+    other_partial = winner.with_name(f"{TOOL}.other.part")
+    original = requests.Response.iter_content
+
+    def racing(self, chunk_size=1, decode_unicode=False):
+        yield from original(self, chunk_size, decode_unicode)
+        if not str(self.url).endswith(f"/{TOOL}"):
+            return
+        winner.write_bytes(b"winner")  # another gitnest finished first
+        other_partial.write_bytes(b"in progress")
+
+    monkeypatch.setattr(requests.Response, "iter_content", racing)
+
+    with pytest.raises(FileExistsError, match="Another download saved"):
+        _download()
+    assert winner.read_bytes() == b"winner"
+    assert sorted(path.name for path in winner.parent.iterdir()) == [TOOL, f"{TOOL}.other.part"]
+
+
+@responses.activate
+def test_gitlab_reuse_is_verified_with_a_checksum_file(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    responses.get(f"{GL_API}/releases/{GL_TAG}", json=_gl_release())
+    responses.get(f"{GL_API}/releases/{GL_TAG}/downloads/checksums.txt", body=f"{_sha(b'glab')}  glab_1.135.0_linux_amd64.tar.gz\n")
+    responses.get(f"{GL_API}/releases/{GL_TAG}/downloads/glab_1.135.0_linux_amd64.tar.gz", body=b"glab")
+    cached = tmp_path.joinpath("gitlab", "gitlab-org", "cli", GL_TAG, "glab_1.135.0_linux_amd64.tar.gz")
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(b"truncated")  # GitLab reports no size, so only the digest catches it
+    remote = remotes.remote_for("gitlab", "gitlab-org", "cli")
+
+    with pytest.raises(DigestMismatchError, match="checksum-file checksums.txt"):
+        remote.download_asset(GL_TAG, reuse=True)  # type: ignore[attr-defined]
+    assert not cached.exists()
+
+    result = remote.download_asset(GL_TAG, reuse=True)  # type: ignore[attr-defined]
+    assert result.verification == Verification("verified", "checksum-file", "checksums.txt", _sha(b"glab"))
+
+
+@responses.activate
+def test_digest_plan_reads_checksums_only_and_writes_nothing(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release("SHA256SUMS")
+    responses.get(f"{ASSET_API}/SHA256SUMS", body=f"{_sha(DATA)}  {TOOL}\n")
+    remote = Github(owner="apple", repo="swift-protobuf")
+
+    planned = remote.plan_digest(remote.resolve_asset("v1.0.0", filename=TOOL), require_digest=True)
+
+    assert planned.report()["digest"] == {
+        "source": "checksum-file", "checksum_file": "SHA256SUMS", "expected": _sha(DATA), "required": True, "blocked": False,
+    }
+    assert f"{ASSET_API}/{TOOL}" not in _urls()
+    assert list(tmp_path.iterdir()) == []
+
+
+@responses.activate
+def test_digest_plan_reports_a_block_and_skips_ties(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(remotes, "CONF", _conf(APP_DIR=tmp_path))
+    _digest_release()
+    remote = Github(owner="apple", repo="swift-protobuf")
+    resolution = remote.resolve_asset("v1.0.0", filename=TOOL)
+
+    assert remote.plan_digest(resolution, require_digest=True).report()["digest"]["blocked"] is True
+    assert remote.plan_digest(resolution, require_digest=False).report()["digest"] == {
+        "source": None, "checksum_file": None, "expected": None, "required": False, "blocked": False,
+    }
+    tie = remotes.AssetResolution(release=resolution.release, inputs=resolution.inputs, selection=None)
+    assert remote.plan_digest(tie).digest is None

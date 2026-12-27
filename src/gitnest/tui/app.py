@@ -425,6 +425,9 @@ class GitnestApp(App[None]):
             lines.append(f"Launchers: {launchers or 'none'}")
             if version.package_name:
                 lines.append(f"Package: {version.package_name}")
+            if version.verification is not None:
+                digest = f"  SHA-256 {version.verification.sha256}" if version.verification.sha256 else ""
+                lines.append(f"Verification: {version.verification.label()}{digest}")
             if version.origin:
                 lines.append(f"Origin: {version.origin}")
             if version.path is not None:

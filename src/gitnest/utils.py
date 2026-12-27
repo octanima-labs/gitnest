@@ -42,6 +42,18 @@ from typing import IO, Any, Literal
 from packaging.utils import InvalidWheelFilename, parse_wheel_filename
 
 from .config import CONF, app_dir as config_app_dir, bin_dir as config_bin_dir, keep_versions as config_keep_versions
+from .config import require_digest as config_require_digest
+from .digests import (
+    SOURCE_USER,
+    ChecksumFileError as ChecksumFileError,  # noqa: PLC0414 - re-exported for library callers
+    DigestConflictError as DigestConflictError,  # noqa: PLC0414 - re-exported for library callers
+    DigestMismatchError,
+    DigestRequiredError,
+    ExpectedDigest,
+    Verification,
+    file_sha256,
+    parse_sha256,
+)
 from .metadata import (
     METADATA_FILENAME,
     InstallMetadata,
@@ -75,6 +87,7 @@ from .remotes import (
     RemoteURLTarget,
     check_owner,
     format_target,
+    log_verification,
     owner_from_dir,
     path_segment,
     providers,
@@ -228,6 +241,8 @@ class InstallInfo:
     """``StartupWMClass`` written into the shortcuts; informational."""
     categories: str | None = None
     """``Categories`` from the app's desktop entry, or ``None`` for the default ``Utility;``; informational."""
+    verification: Verification | None = None
+    """SHA-256 outcome of the installed file, as recorded (``unknown`` for ``.app`` directories)."""
 
     @property
     def shortcut_metadata(self) -> ShortcutMetadata:
@@ -364,6 +379,9 @@ class ListItemInfo:
     recorded on acknowledgment; ``None`` for other kinds and for records of earlier gitnest versions."""
     programs: tuple[InstalledProgram, ...] = ()
     """For a verified ``windows_installer`` record: the matched installed programs; empty otherwise."""
+    verification: Verification | None = None
+    """For an installed record: its SHA-256 outcome (``unknown`` for records of earlier gitnest
+    versions); ``None`` for downloaded-only items."""
 
 
 @dataclass(frozen=True)
@@ -504,6 +522,8 @@ class InstallSource:
     """``APP_DIR/PROVIDER/OWNER/REPO/TAG``, where the install goes."""
     kind: str
     """The install kind it would get: ``archive``, ``appimage``, ``pipx``, ``system_package``, ..."""
+    verification: Verification | None = None
+    """The file's SHA-256 outcome: ``verified`` against ``sha256``, ``unverified``, or ``unknown`` for directories."""
 
     @property
     def repo_key(self) -> str:
@@ -747,6 +767,59 @@ def _install_succeeded(info: InstallInfo) -> bool:
     return True
 
 
+def _download_verification(source: DownloadInfo | str | Path) -> Verification | None:
+    """Return the verification a :class:`DownloadInfo` source carries from its download, else ``None``."""
+    return source.verification if isinstance(source, DownloadInfo) else None
+
+
+def _local_verification(
+    path: Path,
+    *,
+    sha256: str | None,
+    require_digest: bool | None,
+    preset: Verification | None = None,
+) -> Verification:
+    """Verify a local install source before anything changes; return its outcome.
+
+    ``sha256`` (``--sha256``) is the only expected digest of a local file and no request is
+    made. Without it, ``preset`` (the verification of a file gitnest just downloaded) is used,
+    else the file is ``unverified``. Directories (``.app`` bundles) are not hashed: they are
+    ``unknown`` and refuse ``sha256`` and required verification. ``require_digest`` ``None``
+    reads ``REQUIRE_DIGEST``. The file is never removed.
+
+    :raises DigestMismatchError: when the file does not match ``sha256``; the file is kept.
+    :raises DigestRequiredError: when verification is required and there is no digest.
+    :raises ValueError: for a malformed ``sha256`` or a directory with a requested verification.
+    """
+    expected = ExpectedDigest(parse_sha256(sha256), SOURCE_USER) if sha256 is not None else None
+    required = config_require_digest(CONF) if require_digest is None else require_digest
+    if path.is_dir():
+        if expected is not None or required:
+            raise ValueError(
+                f"{path.name} is a directory: SHA-256 verification needs a regular file, so --sha256 and "
+                "required verification (--require-digest, REQUIRE_DIGEST) cannot apply to it. Install it "
+                "without them, or set REQUIRE_DIGEST to false for this install."
+            )
+        return Verification.unknown()
+    if not path.exists():
+        return Verification.unknown()  # the install step reports the missing file
+    if expected is None and preset is not None and preset.sha256 is not None:
+        if required and not preset.verified:
+            raise DigestRequiredError(path.name)
+        return preset
+    if expected is None and required:
+        raise DigestRequiredError(path.name, "local files are verified only with --sha256")
+    with ui.spinner(f"Verifying {path.name}"):
+        actual = file_sha256(path)
+    if expected is not None and actual != expected.sha256:
+        error = DigestMismatchError(path.name, expected, actual)
+        error.add_note(f"Nothing was installed; the file was kept: {path}")
+        raise error
+    verification = Verification.checked(actual, expected)
+    log_verification(path.name, verification)
+    return verification
+
+
 def _record_successful_install(
     context: _InstallContext,
     info: InstallInfo,
@@ -796,6 +869,7 @@ def _record_successful_install(
             icon_source=info.icon_source,
             startup_wm_class=info.startup_wm_class,
             categories=info.categories,
+            **(info.verification or Verification.unknown()).as_record(),
         ),
         path=metadata_file,
     )
@@ -1355,6 +1429,7 @@ def _scan_installs(groups: _ListGroups, data: dict[str, Any]) -> None:
                 active=_is_active(record),
                 verified=_record_verified(record),
                 programs=_record_programs(record),
+                verification=Verification.from_record(record.data),
             ),
         )
 
@@ -2739,6 +2814,7 @@ def _local_package_error(
     owner: str | None,
     repo: str | None,
     tag: str | None,
+    sha256: str | None = None,
 ) -> ValueError:
     kind = syspkg.package_kind(path) or ""
     try:
@@ -2753,20 +2829,25 @@ def _local_package_error(
             _install_context(path)
         except ValueError:
             context = "PROVIDER/OWNER/REPO/TAG"
-    command = syspkg.install_handoff_command(manager, path, context)
+    command = syspkg.install_handoff_command(manager, path, context, sha256=sha256)
     return ValueError(f"gitnest does not install system packages. Run:\n  {command}")
 
 
 INSTALLER_HANDOFF_MESSAGE = "gitnest does not run installers"
 
 
-def _installer_handoff(path: Path, context: str | None = None, *, origin: str | None = None) -> HandoffInfo:
-    """Return the handoff of the Windows installer ``path``: run it in PowerShell, wait, then confirm."""
+def _installer_handoff(
+    path: Path, context: str | None = None, *, origin: str | None = None, sha256: str | None = None
+) -> HandoffInfo:
+    """Return the handoff of the Windows installer ``path``: run it in PowerShell, wait, then confirm.
+
+    ``sha256`` is the verified digest the confirm command passes with ``--sha256``.
+    """
     return HandoffInfo(
         kind=INSTALL_WINDOWS_INSTALLER,
-        command=installers.handoff_command(path, context, origin=origin),
+        command=installers.handoff_command(path, context, origin=origin, sha256=sha256),
         installer_command=installers.installer_command(path),
-        confirm_command=installers.confirm_command(path, context, origin=origin),
+        confirm_command=installers.confirm_command(path, context, origin=origin, sha256=sha256),
     )
 
 
@@ -2778,6 +2859,7 @@ def _local_installer_error(
     owner: str | None,
     repo: str | None,
     tag: str | None,
+    sha256: str | None = None,
 ) -> ValueError:
     """Return the error for installing a local Windows installer, carrying its handoff command."""
     context: str | None = None
@@ -2788,7 +2870,7 @@ def _local_installer_error(
             _install_context(path)
         except ValueError:
             context = "PROVIDER/OWNER/REPO/TAG"
-    command = _installer_handoff(path, context).command
+    command = _installer_handoff(path, context, sha256=sha256).command
     return ValueError(f"{INSTALLER_HANDOFF_MESSAGE}. Run in PowerShell:\n  {command}")
 
 
@@ -3387,6 +3469,8 @@ def update(
     ignore_platform: bool = False,
     choose_links: LaunchersChooser | None = None,
     icon: str | Path | None = None,
+    sha256: str | None = None,
+    require_digest: bool | None = None,
 ) -> UpdateInfo:
     """Install ``source`` as the new version of an installed app.
 
@@ -3422,6 +3506,9 @@ def update(
         icon the carried-over version got from ``icon``/``--icon`` is copied into the new version;
         otherwise the new version's own icon is detected (its AppImage, or its archive), so the
         shortcuts show the new release's icon.
+    :param sha256: digest the new file must have, checked before anything changes (see
+        :func:`install`). The old record's digest is never reused.
+    :param require_digest: fail when the new file has no expected digest, as in :func:`install`.
     """
     path = _install_path(source)
     _check_origin(origin)
@@ -3456,6 +3543,9 @@ def update(
     _check_update_kind(old_kind)
     _safe_update_source(path, pipx=update_pipx)
     _check_platform(path.name, ignore_platform=ignore_platform)
+    verification = _local_verification(
+        path, sha256=sha256, require_digest=require_digest, preset=_download_verification(source)
+    )
     notes: list[str] = []
     if icon is None and not no_links:
         icon, icon_note = _carried_icon(old_record)
@@ -3471,6 +3561,7 @@ def update(
         "origin": origin,
         "ignore_platform": ignore_platform,
         "choose_links": choose_links,
+        "verification": verification,
     }
     if update_pipx or old_kind not in SWITCHABLE_KINDS:
         return _replace_version(
@@ -3640,6 +3731,8 @@ def install(
     ignore_platform: bool = False,
     choose_links: LaunchersChooser | None = None,
     icon: str | Path | None = None,
+    sha256: str | None = None,
+    require_digest: bool | None = None,
 ) -> InstallInfo | UpdateInfo:
     """Install a local release file and record it in ``APP_DIR/installs.yaml``.
 
@@ -3712,6 +3805,17 @@ def install(
         icon); when none is found the shortcut has no icon. On Windows and macOS shortcuts carry
         no icon: ``icon`` is ignored with a note. ``InstallInfo.icon_path`` and ``icon_source``
         report the result.
+    :param sha256: digest the file must have (``--sha256``). The file is hashed before anything
+        changes, and no request is made: for a local file this is the only expected digest. A
+        mismatch raises :class:`DigestMismatchError` and keeps the file. Without it the record is
+        ``unverified``, except for a :class:`DownloadInfo` source, which carries the verification
+        of its download (forge digest or checksum file).
+    :param require_digest: fail with :class:`DigestRequiredError` before anything changes when
+        there is no expected digest; ``None`` reads ``REQUIRE_DIGEST``. ``.app`` directories are
+        recorded with an ``unknown`` verification and refuse ``sha256`` and required verification.
+
+    Every record keeps the file's SHA-256 digest and the verification outcome
+    (``InstallInfo.verification``).
     """
     path = _install_path(source)
     _check_origin(origin)
@@ -3719,7 +3823,7 @@ def install(
         if venv is not None:
             raise ValueError("--venv is not supported for updates")
         return globals()["update"](
-            path,
+            source,
             keep_source=keep_source,
             untrusted=untrusted,
             provider=provider,
@@ -3737,6 +3841,8 @@ def install(
             ignore_platform=ignore_platform,
             choose_links=choose_links,
             icon=icon,
+            sha256=sha256,
+            require_digest=require_digest,
         )
     if new_tag is not None or install_id is not None:
         raise ValueError("new_tag and install_id can only be used with update=True")
@@ -3758,6 +3864,9 @@ def install(
         ignore_platform=ignore_platform,
         choose_links=choose_links,
         icon=icon,
+        sha256=sha256,
+        require_digest=require_digest,
+        preset=_download_verification(source),
     )
     return info
 
@@ -3800,6 +3909,8 @@ def check_install_source(
     tag: str | None = None,
     pipx: bool = False,
     ignore_platform: bool = False,
+    sha256: str | None = None,
+    require_digest: bool | None = None,
 ) -> InstallSource:
     """Check a local file as :func:`install` would, without changing anything.
 
@@ -3811,13 +3922,19 @@ def check_install_source(
     installed them. Windows installers report ``windows_installer``: they are recorded with
     :func:`confirm_windows_installer` after the user or a front end ran them.
 
-    :raises ValueError: with the message :func:`install` would raise.
+    The file is hashed and compared with ``sha256`` when given, without network access;
+    ``InstallSource.verification`` reports the outcome, and ``require_digest`` refuses a file
+    without ``sha256`` as :func:`install` would.
+
+    :raises ValueError: with the message :func:`install` would raise, including
+        :class:`DigestMismatchError` and :class:`DigestRequiredError`.
     """
     source = _install_path(path)
     if not source.exists():
         raise ValueError(f"File not found: {source}")
     _check_platform(source.name, ignore_platform=ignore_platform)
     context = _install_context(source, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
+    kind = _source_kind(source, pipx=pipx, ignore_platform=ignore_platform)
     return InstallSource(
         path=source,
         provider=context.provider,
@@ -3825,7 +3942,8 @@ def check_install_source(
         repo=context.repo,
         tag=context.tag,
         destination=context.destination,
-        kind=_source_kind(source, pipx=pipx, ignore_platform=ignore_platform),
+        kind=kind,
+        verification=_local_verification(source, sha256=sha256, require_digest=require_digest),
     )
 
 
@@ -3856,6 +3974,10 @@ def _install_local(
     retain: bool = True,
     choose_links: LaunchersChooser | None = None,
     icon: str | Path | None = None,
+    sha256: str | None = None,
+    require_digest: bool | None = None,
+    preset: Verification | None = None,
+    verification: Verification | None = None,
 ) -> tuple[InstallInfo, str]:
     """Install ``path`` (see :func:`install`) and return the result and the new record ID.
 
@@ -3864,6 +3986,9 @@ def _install_local(
     ``side_by_side`` installs another version of an app with an active version without launchers;
     ``retain`` applies version retention afterwards. Updates turn both off and handle them.
     ``choose_links`` answers the launcher question of this install instead of the terminal.
+    ``verification`` is an outcome already checked (updates verify before removing anything);
+    otherwise the file is verified with ``sha256``, ``require_digest``, and ``preset`` (see
+    :func:`_local_verification`) before anything changes.
     """
     token = _LINK_CHOOSER.set(choose_links)
     try:
@@ -3886,6 +4011,10 @@ def _install_local(
             side_by_side=side_by_side,
             retain=retain,
             icon=icon,
+            sha256=sha256,
+            require_digest=require_digest,
+            preset=preset,
+            verification=verification,
         )
     finally:
         _LINK_CHOOSER.reset(token)
@@ -3911,17 +4040,32 @@ def _install_local_with(
     side_by_side: bool,
     retain: bool,
     icon: str | Path | None,
+    sha256: str | None,
+    require_digest: bool | None,
+    preset: Verification | None,
+    verification: Verification | None,
 ) -> tuple[InstallInfo, str]:
     keep = config_keep_versions(CONF)
     _check_icon_option(icon, no_links=no_links)
     _check_platform(path.name, ignore_platform=ignore_platform)
+    handoff = syspkg.package_kind(path) is not None or platforms.is_windows_installer_name(path.name)
+    if verification is None and handoff:
+        # A handoff command carries the digest the file was just verified against.
+        verification = _local_verification(path, sha256=sha256, require_digest=require_digest, preset=preset)
+    pinned = verification.sha256 if verification is not None and verification.verified else None
     # Handoffs come before the install context, so files outside the layout still get a command,
     # with --untrusted --from placeholders.
     if syspkg.package_kind(path) is not None:
-        raise _local_package_error(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
+        raise _local_package_error(
+            path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag, sha256=pinned
+        )
     if platforms.is_windows_installer_name(path.name):
-        raise _local_installer_error(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
+        raise _local_installer_error(
+            path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag, sha256=pinned
+        )
     context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
+    if verification is None:
+        verification = _local_verification(path, sha256=sha256, require_digest=require_digest, preset=preset)
     repo_key = make_repo_key(context.provider, context.owner, context.repo)
     extra_notes: list[str] = []
     if side_by_side and not pipx and links is None and not no_links and _switchable_source(path):
@@ -4026,6 +4170,7 @@ def _install_local_with(
     else:
         raise ValueError(f"Unsupported install archive: {path.name}")
 
+    info = replace(info, verification=verification)
     if extra_notes:
         info = replace(info, notes=(*info.notes, *extra_notes))
     install_id = _record_successful_install(context, info, selection, origin)
@@ -4171,6 +4316,8 @@ def resolve_install_url(
     install_id: str | None = None,
     tag: str | None = None,
     prerelease: bool = False,
+    sha256: str | None = None,
+    require_digest: bool | None = None,
 ) -> AssetResolution:
     """Resolve what :func:`install_from_url` would download, without side effects.
 
@@ -4179,7 +4326,17 @@ def resolve_install_url(
     channel of the installed version whose settings carry over are applied as they
     would be for a real update; ``tag`` and ``install_id`` select that version
     (default: the active one, else the most recently installed).
+
+    For a single selected file, :attr:`AssetResolution.digest` reports the digest it would be
+    verified against (``sha256``, the forge digest, or a checksum file, which is read into
+    memory) and whether ``require_digest`` (``None`` reads ``REQUIRE_DIGEST``) would block it.
+    The file itself is not fetched and nothing is written.
+
+    :raises DigestConflictError: when checksum files disagree.
+    :raises ChecksumFileError: when a checksum file cannot be used.
     """
+    if sha256 is not None:
+        parse_sha256(sha256)
     plan = _plan_url_install(
         url,
         target_os=target_os,
@@ -4191,7 +4348,7 @@ def resolve_install_url(
         tag=tag,
         prerelease=prerelease,
     )
-    return _resolve_plan(plan)
+    return plan.remote.plan_digest(_resolve_plan(plan), sha256=sha256, require_digest=require_digest)
 
 
 def resolution_names(resolution: AssetResolution) -> tuple[str, ...]:
@@ -4244,6 +4401,8 @@ def install_from_url(
     choose_links: LaunchersChooser | None = None,
     expect_asset: str | None = None,
     icon: str | Path | None = None,
+    sha256: str | None = None,
+    require_digest: bool | None = None,
 ) -> DownloadInstallInfo:
     """Download a release asset into the trusted layout, then install or update it.
 
@@ -4283,14 +4442,23 @@ def install_from_url(
     :param icon: icon of the Linux shortcuts, as in :func:`install`; updates without it keep an
         icon set with ``icon`` before (see :func:`update`). A wrong type, a missing absolute file,
         or ``no_links`` raises before anything is downloaded.
+    :param sha256: digest the file must have; it replaces the forge digest and checksum files
+        (see :meth:`ReleaseRemote.download_asset`). Updates never reuse a recorded digest.
+    :param require_digest: fail before downloading when no expected digest exists; ``None``
+        reads ``REQUIRE_DIGEST``.
 
     The install record's ``origin`` is the URL of the downloaded (or reused) asset or
-    source archive, not ``url``.
+    source archive, not ``url``, and its verification is the download's.
 
-    An existing downloaded file with the expected size is reused. When the install
-    fails after the download (including a failed pip or pipx run, which raises
-    :class:`InstallFailedError`), the file is kept and the exception notes name it and a
-    ``gitnest install`` retry command that repeats ``pipx``, ``pipx_suffix``, and ``venv``.
+    An existing downloaded file with the expected size is reused after it is hashed again.
+    When the download does not match its expected digest, :class:`DigestMismatchError` is
+    raised, nothing is installed, and the notes say whether the file was removed (an unused
+    download) or kept (a file of an installed version) and give a ``gitnest install -D``
+    retry command with the same options. When the install fails after the download
+    (including a failed pip or pipx run, which raises :class:`InstallFailedError`), the file
+    is kept and the exception notes name it and a ``gitnest install`` retry command that
+    repeats ``pipx``, ``pipx_suffix``, and ``venv``, and ``--sha256`` with the verified digest
+    when the file was verified.
 
     A selected ``.deb``/``.rpm`` package or Windows installer is downloaded but not
     installed: the result carries a :class:`HandoffInfo` (``kind`` ``system_package`` or
@@ -4305,6 +4473,8 @@ def install_from_url(
     if update and venv is not None:
         raise ValueError("--venv is not supported for updates")
     _check_icon_option(icon, no_links=no_links)
+    if sha256 is not None:
+        sha256 = parse_sha256(sha256)
     plan = _plan_url_install(
         url,
         target_os=target_os,
@@ -4357,13 +4527,41 @@ def install_from_url(
             install_packages=True,
             pattern=plan.pattern,
             prerelease=plan.prerelease,
+            sha256=sha256,
+            require_digest=require_digest,
         )
     except AssetSelectionError as exc:
         if plan.locked_kind is not None:
             exc.add_note(f"Kept installed kind {plan.locked_kind}; pass --ext to choose another kind.")
         raise
+    except DigestMismatchError as exc:
+        retry = _download_retry_command(
+            url,
+            target_os=target_os,
+            arch=arch,
+            ext=ext,
+            filters=filters,
+            keep_source=keep_source,
+            links=links,
+            no_links=no_links,
+            venv=venv,
+            pipx=pipx,
+            pipx_suffix=pipx_suffix,
+            update=update,
+            install_id=install_id,
+            tag=tag,
+            ignore_platform=ignore_platform,
+            prerelease=prerelease,
+            icon=icon,
+            sha256=sha256,
+            require_digest=require_digest,
+        )
+        exc.add_note(f"Retry with: {_command_line(retry)}")
+        raise
     inputs = replace(download.selection or SelectionInputs(), source_url=url)
     download = replace(download, selection=inputs)
+    verification = download.verification
+    pinned = verification.sha256 if verification is not None and verification.verified else None
 
     package_kind = syspkg.package_kind(download.path)
     if package_kind is not None:
@@ -4373,18 +4571,19 @@ def install_from_url(
         handoff = HandoffInfo(
             kind=INSTALL_SYSTEM_PACKAGE,
             package_manager=manager,
-            command=syspkg.install_handoff_command(manager, download.path, origin=download.source_url),
-            confirm_command=syspkg.confirm_install_command(download.path, origin=download.source_url),
+            command=syspkg.install_handoff_command(manager, download.path, origin=download.source_url, sha256=pinned),
+            confirm_command=syspkg.confirm_install_command(download.path, origin=download.source_url, sha256=pinned),
         )
         return DownloadInstallInfo(download=download, handoff=handoff)
     if platforms.is_windows_installer_name(download.path.name):
         if pipx or venv is not None:
             raise ValueError("--pipx and --venv cannot install Windows installers")
-        return DownloadInstallInfo(download=download, handoff=_installer_handoff(download.path, origin=download.source_url))
+        handoff = _installer_handoff(download.path, origin=download.source_url, sha256=pinned)
+        return DownloadInstallInfo(download=download, handoff=handoff)
 
     try:
         result = install(
-            download.path,
+            download,
             keep_source=keep_source,
             links=links,
             no_links=no_links,
@@ -4408,12 +4607,71 @@ def install_from_url(
                     retry += ["--suffix", pipx_suffix]
             if venv is not None:
                 retry += ["--venv", str(venv)]
+            if pinned is not None:
+                retry += ["--sha256", pinned]
             exc.add_note(f"Downloaded file kept at {download.path}")
             exc.add_note(f"Retry with: {_command_line([*retry, str(download.path)])}")
         raise
     if isinstance(result, UpdateInfo):
         return DownloadInstallInfo(download=download, update=result)
     return DownloadInstallInfo(download=download, install=result)
+
+
+def _download_retry_command(
+    url: str,
+    *,
+    target_os: str | None,
+    arch: str | None,
+    ext: str | None,
+    filters: Sequence[str],
+    keep_source: bool,
+    links: Sequence[LinkSpec] | None,
+    no_links: bool,
+    venv: str | Path | None,
+    pipx: bool,
+    pipx_suffix: str | None,
+    update: bool,
+    install_id: str | None,
+    tag: str | None,
+    ignore_platform: bool,
+    prerelease: bool,
+    icon: str | Path | None,
+    sha256: str | None,
+    require_digest: bool | None,
+) -> list[str]:
+    """Return the ``gitnest install -D`` command that repeats an :func:`install_from_url` call."""
+    command = ["gitnest", "install", "-D"]
+    if update:
+        command.append("--update")
+    for option, value in (("--os", target_os), ("--arch", arch), ("--ext", ext), ("--tag", tag), ("--id", install_id)):
+        if value is not None:
+            command += [option, value]
+    for name in filters:
+        command += ["--asset-name", name]
+    if prerelease:
+        command.append("--pre")
+    if pipx:
+        command.append("--pipx")
+        if pipx_suffix is not None:
+            command += ["--suffix", pipx_suffix]
+    if venv is not None:
+        command += ["--venv", str(venv)]
+    if keep_source:
+        command.append("--keep-source")
+    if no_links:
+        command.append("--no-links")
+    for link in links or ():
+        name, executable = link
+        command += ["--link", name if executable is None else f"{name}:{executable}"]
+    if icon is not None:
+        command += ["--icon", str(icon)]
+    if ignore_platform:
+        command.append("--ignore-platform")
+    if sha256 is not None:
+        command += ["--sha256", sha256]
+    if require_digest:
+        command.append("--require-digest")
+    return [*command, url]
 
 
 def _rollback_extracted(destination: Path, extracted: Sequence[Path], *, destination_existed: bool) -> None:
@@ -4997,6 +5255,8 @@ def confirm_system_package(
     repo: str | None = None,
     tag: str | None = None,
     origin: str | None = None,
+    sha256: str | None = None,
+    require_digest: bool | None = None,
 ) -> InstallInfo:
     """Record a ``.deb``/``.rpm`` package that the system package manager installed.
 
@@ -5009,8 +5269,14 @@ def confirm_system_package(
     package file is removed unless ``keep_source``. The system package itself is
     never touched. ``origin`` is stored on the record as in :func:`install`.
 
+    The package file is hashed before anything changes: with ``sha256`` (the confirm command of
+    a handoff carries the digest the download was verified against) the record is ``verified``
+    with source ``user``, else ``unverified``; ``require_digest`` refuses a file without
+    ``sha256`` (see :func:`install`).
+
     :raises ValueError: when ``source`` is not a package, the version is not installed,
         or ``origin`` is empty.
+    :raises DigestMismatchError: when the file does not match ``sha256``; nothing is recorded.
     """
     path = _install_path(source)
     _check_origin(origin)
@@ -5020,6 +5286,9 @@ def confirm_system_package(
     if not path.is_file():
         raise FileNotFoundError(path)
     context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
+    verification = _local_verification(
+        path, sha256=sha256, require_digest=require_digest, preset=_download_verification(source)
+    )
     manager = syspkg.manager_for(kind)
     package = syspkg.read_package(path)
     installed = syspkg.installed_versions(package.name, kind)
@@ -5049,6 +5318,7 @@ def confirm_system_package(
         package_name=package.name,
         package_version=package.version,
         package_manager=manager,
+        verification=verification,
     )
     _record_successful_install(context, info, SelectionInputs(ext=kind), origin)
     return info
@@ -5105,6 +5375,8 @@ def confirm_windows_installer(
     repo: str | None = None,
     tag: str | None = None,
     origin: str | None = None,
+    sha256: str | None = None,
+    require_digest: bool | None = None,
 ) -> InstallInfo:
     """Record a Windows installer that the user or a front end ran.
 
@@ -5127,9 +5399,13 @@ def confirm_windows_installer(
     in :func:`install`. The installed program itself is never touched; uninstalling the record
     notes that the program must be removed from Windows Settings.
 
+    ``sha256`` and ``require_digest`` verify the installer file before anything changes, as in
+    :func:`confirm_system_package`.
+
     :raises ValueError: when ``source`` is not a Windows installer, gitnest does not run on
         Windows, no installed program matches ``program``, or ``program`` or ``origin`` is empty.
     :raises FileNotFoundError: when ``source`` does not exist.
+    :raises DigestMismatchError: when the file does not match ``sha256``; nothing is recorded.
     """
     path = _install_path(source)
     _check_origin(origin)
@@ -5142,6 +5418,9 @@ def confirm_windows_installer(
     if not path.is_file():
         raise FileNotFoundError(path)
     context = _install_context(path, untrusted=untrusted, provider=provider, owner=owner, repo=repo, tag=tag)
+    verification = _local_verification(
+        path, sha256=sha256, require_digest=require_digest, preset=_download_verification(source)
+    )
 
     matches: tuple[InstalledProgram, ...] = ()
     if program is not None:
@@ -5171,6 +5450,7 @@ def confirm_windows_installer(
         success_verified=bool(matches),
         verified=bool(matches),
         programs=matches,
+        verification=verification,
     )
     _record_successful_install(context, info, SelectionInputs(ext=asset_extension(path.name)), origin)
     return info

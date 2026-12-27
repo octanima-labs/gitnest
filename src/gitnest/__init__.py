@@ -13,6 +13,9 @@ This package re-exports the library API:
   :func:`switch`, :func:`uninstall`, :func:`list_apps`, :func:`plan_clean`,
   :func:`clean_downloads`, :func:`ensure_path`, and their result dataclasses.
 - Platform detection: :class:`Platform`, :func:`detect_platform`.
+- Verification: :class:`Verification`, :class:`ExpectedDigest`, :class:`DigestPlan`, and the
+  errors :class:`DigestMismatchError`, :class:`DigestConflictError`,
+  :class:`DigestRequiredError`, :class:`ChecksumFileError` (see :mod:`gitnest.digests`).
 
 Library calls never prompt; gitnest logs through :mod:`logging` (``gitnest`` logger),
 silent until the caller configures logging.
@@ -29,12 +32,21 @@ Example::
 import logging
 
 from .config import CONF
+from .digests import (
+    ChecksumFileError,
+    DigestConflictError,
+    DigestMismatchError,
+    DigestRequiredError,
+    ExpectedDigest,
+    Verification,
+)
 from .platforms import Platform, SelectionInputs, detect_platform
 from .remotes import (
     AssetInfo,
     AssetResolution,
     CommitInfo,
     CommitTarget,
+    DigestPlan,
     DownloadInfo,
     Github,
     Gitlab,
@@ -102,13 +114,19 @@ __all__ = [
     "AssetResolution",
     "AppListInfo",
     "CONF",
+    "ChecksumFileError",
     "CleanInfo",
     "CleanPath",
     "CommitInfo",
     "CommitTarget",
+    "DigestConflictError",
+    "DigestMismatchError",
+    "DigestPlan",
+    "DigestRequiredError",
     "DownloadInfo",
     "DownloadInstallInfo",
     "EnsurePathInfo",
+    "ExpectedDigest",
     "Github",
     "Gitlab",
     "ProviderInfo",
@@ -135,6 +153,7 @@ __all__ = [
     "TagListInfo",
     "UninstallInfo",
     "UpdateInfo",
+    "Verification",
     "YAML_SCHEMA",
     "ask_launchers",
     "check_install_options",

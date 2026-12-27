@@ -27,6 +27,7 @@ not configuration values or an assertion that changes were saved.
 APP_DIR: ~/.gitnest
 BIN_DIR: null      # launcher directory; null means $XDG_BIN_HOME, else ~/.local/bin
 KEEP_VERSIONS: 3   # installed versions kept per app; null keeps every version
+REQUIRE_DIGEST: false  # true refuses files without an expected SHA-256 digest
 github:
   token: null
 gitlab:
@@ -44,6 +45,13 @@ assets:
     preferred_extensions: []
     preferred_variants: []
 ```
+
+`REQUIRE_DIGEST: true` makes `--require-digest` the default of `gitnest download` and
+`gitnest install`: a file without an expected SHA-256 digest (`--sha256`, the forge digest,
+or a checksum file of the release) fails before it is downloaded or installed, and local
+files need `--sha256`. It also starts the interactive install panel's Require digest toggle
+on. Values other than `true`, `false`, or null fail naming the setting. See
+[Verifying downloads](installing.md#verifying-downloads).
 
 ## Asset preferences
 

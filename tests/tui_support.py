@@ -45,6 +45,8 @@ def isolate(monkeypatch: Any, tmp_path: Path) -> Path:
     app_dir = tmp_path / "apps"
     monkeypatch.setattr(remotes, "CONF", Conf(app_dir))
     monkeypatch.setattr(utils, "CONF", Conf(app_dir))
+    # The install panel reads REQUIRE_DIGEST for its toggle; keep the real user configuration out.
+    monkeypatch.setattr("gitnest.tui.install.CONF", Conf(app_dir))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_BIN_HOME", str(tmp_path / "bin"))
     monkeypatch.setattr(utils.sys, "platform", "linux")

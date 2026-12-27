@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- SHA-256 verification of every file gitnest downloads, reuses, or installs, before anything is extracted, linked, run, or handed off. The expected digest is the first available of `--sha256`, the digest the forge publishes (GitHub, for assets uploaded since June 2025), a per-asset checksum file (`ASSET.sha256`, `ASSET.sha256sum`), and the release-wide checksum files (`SHA256SUMS`, `checksums.txt`, `*_checksums.txt`, in GNU or BSD format). A mismatch fails and installs nothing; disagreeing checksum files fail before the download. Checksum files are read into memory only, at most 8 files of 1 MiB per file verified; one that cannot be read fails rather than installing unverified. Without any digest the file is installed and reported as unverified.
+- `--sha256 HEX` for `gitnest download` and `gitnest install` (one-step, local, `--update`, `--confirm`): 64 hexadecimal characters, optionally prefixed with `sha256:`; another value is a usage error (exit 2). For local files, including `direct` apps installed with `--untrusted --from`, it is the only digest, checked without network access; a mismatch keeps the file.
+- `--require-digest` and the `REQUIRE_DIGEST` setting (default `false`): a file without an expected digest fails before it is downloaded or installed.
+- Install records keep the file's digest and the verification outcome (`sha256`, `digest_source`, `checksum_file`; the metadata format is unchanged). `gitnest list` shows `digest=verified(SOURCE)`, `digest=unverified`, or `digest=unknown` for records of earlier versions. `.app` directories are recorded as unknown and refuse `--sha256`.
+- YAML: a `verification` mapping (`status`, `source`, `checksum_file`, `sha256`) in Download, `download` of one-step installs, Install result, and List item; a `digest` mapping in the Dry-run report; `digest` in Asset. YAML schema unchanged.
+- Handoff confirm commands of `.deb`/`.rpm` packages and Windows installers carry `--sha256` with the verified digest, so confirmed records are verified. A mismatch of `install -D` suggests the same `gitnest install -D` command; a retry after a failed install of a verified download adds `--sha256`.
+- Dry runs report the digest source that would be used and whether required verification would block the file.
+- The terminal UI's install panel has a SHA-256 field and a Require digest toggle, shows the digest source after a check (also for a picked tied asset), withholds downloads and installs that required verification blocks, and reports the verification of results. Version details show the verification and the recorded digest.
+- Library: `gitnest.digests`, `gitnest.Verification`, `gitnest.DigestPlan`, `ReleaseRemote.expected_digest()` and `plan_digest()`, `sha256=`/`require_digest=` on the download, install, update, check, and confirm functions, `AssetInfo.digest`, and the errors `DigestMismatchError`, `DigestConflictError`, `DigestRequiredError`, and `ChecksumFileError` (all `ValueError`).
+
+### Changed
+
+- Reused downloads are hashed again before use. A reused file that fails is removed when no installed version uses its directory (so a rerun downloads it again) and kept otherwise; GitLab downloads, which have no size to check, now get a real reuse check when a digest exists.
+- Downloads are written to a temporary file of their own (`FILENAME.RANDOM.part`) and published with a hard link that never replaces an existing file, so concurrent downloads of the same file no longer overwrite each other. `APP_DIR` must be on a file system with hard links.
+
 ## [0.8.0] - 2026-12-23
 
 ### Added

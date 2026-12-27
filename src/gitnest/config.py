@@ -31,6 +31,8 @@ CONF = Confease.for_app(
         "BIN_DIR": None,
         # Installed versions kept per app (switchable kinds); null keeps every version.
         "KEEP_VERSIONS": DEFAULT_KEEP_VERSIONS,
+        # Fail instead of installing files without an expected SHA-256 digest (like --require-digest).
+        "REQUIRE_DIGEST": False,
         "github": {"token": None},
         "gitlab": {"token": None},
         "gitea": {"token": None},
@@ -44,7 +46,7 @@ CONF = Confease.for_app(
 )
 """The gitnest configuration (a Confease instance); read values with ``CONF.get("KEY")``.
 
-Keys: ``APP_DIR``, ``BIN_DIR``, ``KEEP_VERSIONS``, ``github.token``, ``gitlab.token``,
+Keys: ``APP_DIR``, ``BIN_DIR``, ``KEEP_VERSIONS``, ``REQUIRE_DIGEST``, ``github.token``, ``gitlab.token``,
 ``gitea.token``, ``assets.<os>.preferred_extensions``/``preferred_variants``, and custom
 provider entries ``NAME.url``/``provider``/``api_url``/``token``.
 
@@ -80,6 +82,19 @@ def keep_versions(conf: _ConfigReader) -> int | None:
             "every installed version (gitnest config)."
         )
     return value
+
+
+def require_digest(conf: _ConfigReader) -> bool:
+    """Return ``REQUIRE_DIGEST`` from ``conf``: whether files without an expected digest fail; default ``False``.
+
+    :raises ValueError: naming the setting when it is neither ``true``, ``false``, nor null.
+    """
+    value = conf.get("REQUIRE_DIGEST")
+    if value is None or value is False:
+        return False
+    if value is True:
+        return True
+    raise ValueError(f"Invalid REQUIRE_DIGEST setting: {value!r}. Use true or false (gitnest config).")
 
 
 def bin_dir(conf: _ConfigReader) -> Path:
