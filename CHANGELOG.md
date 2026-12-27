@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-27
+
+### Breaking Changes
+
+- `APP_DIR` must be on a file system with hard links: downloads are published with a hard link (see Changed), so file systems without them, such as FAT or exFAT and some network shares, now fail to download.
+
 ### Added
 
 - SHA-256 verification of every file gitnest downloads, reuses, or installs, before anything is extracted, linked, run, or handed off. The expected digest is the first available of `--sha256`, the digest the forge publishes (GitHub, for assets uploaded since June 2025), a per-asset checksum file (`ASSET.sha256`, `ASSET.sha256sum`), and the release-wide checksum files (`SHA256SUMS`, `checksums.txt`, `*_checksums.txt`, in GNU or BSD format). A mismatch fails and installs nothing; disagreeing checksum files fail before the download. Checksum files are read into memory only, at most 8 files of 1 MiB per file verified; one that cannot be read fails rather than installing unverified. Without any digest the file is installed and reported as unverified.
@@ -21,7 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - Reused downloads are hashed again before use. A reused file that fails is removed when no installed version uses its directory (so a rerun downloads it again) and kept otherwise; GitLab downloads, which have no size to check, now get a real reuse check when a digest exists.
-- Downloads are written to a temporary file of their own (`FILENAME.RANDOM.part`) and published with a hard link that never replaces an existing file, so concurrent downloads of the same file no longer overwrite each other. `APP_DIR` must be on a file system with hard links.
+- Downloads are written to a temporary file of their own (`FILENAME.RANDOM.part`) and published with a hard link that never replaces an existing file, so concurrent downloads of the same file no longer overwrite each other.
 
 ## [0.8.0] - 2026-12-23
 
