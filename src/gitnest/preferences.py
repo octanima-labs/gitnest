@@ -31,6 +31,8 @@ def load_preferences(os_name: str, conf: Any = None) -> AssetPreferences:
 
     :raises ValueError: naming the offending ``assets.<key>`` when the section is invalid.
     """
+    # Confease merges the user mapping over the defaults key by key, but a user list replaces the
+    # default list, and unknown user keys stay in the result, so they are validated here.
     section = (conf if conf is not None else CONF).get("assets")
     if section is None:
         return AssetPreferences()

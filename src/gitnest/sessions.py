@@ -1,4 +1,8 @@
-"""HTTP sessions shared per provider instance; they carry no credentials (see :class:`gitnest.remotes.InstanceToken`)."""
+"""HTTP sessions shared per provider instance; they carry no credentials (see :class:`gitnest.remotes.InstanceToken`).
+
+Sessions also carry no ``Accept`` header: API queries and file downloads of one instance need
+different ones, so each request passes its own.
+"""
 
 from __future__ import annotations
 

@@ -1,4 +1,9 @@
-"""Shared setup of the terminal UI tests: an isolated APP_DIR, archives, and install records."""
+"""Shared setup of the terminal UI tests: an isolated APP_DIR, archives, and install records.
+
+Pilot tests must not wait for workers (``workers.wait_for_complete()``) while a ``LaunchersDialog`` is
+open: the worker is blocked on that dialog, so poll for the dialog first. Textual captures ``print()``
+while an app runs, so debugging output inside a pilot test does not reach the terminal.
+"""
 
 from __future__ import annotations
 
@@ -33,10 +38,15 @@ class Conf:
 
 
 def isolate(monkeypatch: Any, tmp_path: Path) -> Path:
-    """Point gitnest at ``tmp_path/apps`` with launchers in ``tmp_path/bin``, as a Linux x86_64 host."""
+    """Point gitnest at ``tmp_path/apps`` with launchers in ``tmp_path/bin``, as a Linux x86_64 host.
+
+    stdin is empty (no terminal questions) and no system package kind is supported on the host.
+    """
     app_dir = tmp_path / "apps"
     monkeypatch.setattr(remotes, "CONF", Conf(app_dir))
     monkeypatch.setattr(utils, "CONF", Conf(app_dir))
+    # The install panel reads REQUIRE_DIGEST for its toggle; keep the real user configuration out.
+    monkeypatch.setattr("gitnest.tui.install.CONF", Conf(app_dir))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_BIN_HOME", str(tmp_path / "bin"))
     monkeypatch.setattr(utils.sys, "platform", "linux")

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from textual.widgets import Footer, RichLog, Static, Tree
 from tui_support import (
     FD,
@@ -559,3 +560,23 @@ def test_run_routes_log_records_to_the_pane_and_restores_stderr_afterwards(monke
     logging.getLogger("gitnest.test").warning("after the UI")
     assert "after the UI" in capsys.readouterr().err
 
+
+
+async def test_details_show_the_verification_of_a_version(app_dir, tmp_path, monkeypatch) -> None:
+    fd_versions(app_dir)  # recorded unverified, with their digests
+    data = yaml.safe_load((app_dir / "installs.yaml").read_text())
+    for record in data["repos"][FD]["installs"]:
+        if record["tag"] == "v9.0.0":  # as written by an earlier gitnest
+            for key in ("sha256", "digest_source", "checksum_file"):
+                record.pop(key)
+        else:
+            record.update(digest_source="forge")
+    (app_dir / "installs.yaml").write_text(yaml.safe_dump(data))
+    app, _notes = _app(monkeypatch)
+
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause()
+        await pilot.press("down", "down", "down", "enter")
+        assert "Verification: verified (forge)  SHA-256 " in _static(app, "#details")
+        await pilot.press("down")
+        assert "Verification: unknown" in _static(app, "#details")

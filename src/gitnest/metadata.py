@@ -3,8 +3,8 @@
 The file (format :data:`METADATA_VERSION`) groups records by ``provider/owner/repo`` key
 and keeps every installed version of an app as its own record, with everything needed
 to switch, update, or uninstall it later: paths, kind, launchers, pipx and package
-details, selection inputs, and origin. :mod:`gitnest.utils` writes it; nothing else
-should. Files with another format version are refused, never migrated.
+details, selection inputs, origin, and the SHA-256 verification outcome.
+:mod:`gitnest.utils` writes it; nothing else should. Files with another format version are refused, never migrated.
 """
 
 from __future__ import annotations
@@ -27,7 +27,11 @@ METADATA_FILENAME = "installs.yaml"
 
 
 def make_repo_key(provider: str, owner: str, repo: str) -> str:
-    """Return the ``provider/owner/repo`` key that groups install records."""
+    """Return the ``provider/owner/repo`` key that groups install records.
+
+    A nested owner (``group/subgroup``) adds segments, so a key cannot be split back reliably:
+    the ``owner`` and ``repo`` fields stored with each repository entry are authoritative.
+    """
     return f"{provider}/{owner}/{repo}"
 
 
@@ -93,6 +97,13 @@ class InstallMetadata:
 
     Records without the four shortcut keys load with ``None``: their shortcuts get no icon.
     """
+    sha256: str | None = None
+    """SHA-256 digest of the installed file; ``None`` for directory installs (``.app``) and older records."""
+    digest_source: str | None = None
+    """Source of the expected digest the file matched: ``user``, ``forge``, or ``checksum-file``;
+    ``None`` when it was unverified (see :class:`gitnest.digests.Verification`)."""
+    checksum_file: str | None = None
+    """Name of the checksum file that supplied the digest, for ``checksum-file``; else ``None``."""
 
 
 @dataclass(frozen=True)
@@ -332,4 +343,7 @@ def _install_metadata_model(metadata: InstallMetadata) -> dict[str, Any]:
         "icon_source": metadata.icon_source,
         "startup_wm_class": metadata.startup_wm_class,
         "categories": metadata.categories,
+        "sha256": metadata.sha256,
+        "digest_source": metadata.digest_source,
+        "checksum_file": metadata.checksum_file,
     }

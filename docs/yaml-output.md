@@ -114,6 +114,19 @@ A release file.
 | `download_url` | string | Browser download URL |
 | `content_type` | string or null | MIME type reported by the provider |
 | `label` | string or null | Provider display label when it differs from `name` |
+| `digest` | string or null | Lower-case SHA-256 hex digest the forge publishes for the file (GitHub, assets uploaded since June 2025); `null` otherwise |
+
+## Verification
+
+The SHA-256 outcome of a downloaded or installed file (see
+[Verifying downloads](installing.md#verifying-downloads)): a mapping.
+
+| Key | Type | Description |
+|---|---|---|
+| `status` | string | `verified` (the file matched an expected digest), `unverified` (no expected digest existed), or `unknown` (records written before gitnest verified files, and `.app` directories) |
+| `source` | string or null | Where the expected digest came from: `user` (`--sha256`), `forge`, or `checksum-file`; `null` unless `verified` |
+| `checksum_file` | string or null | Name of the checksum file for `checksum-file`; `null` otherwise |
+| `sha256` | string or null | The file's computed SHA-256 digest; `null` when `unknown` |
 
 ## Selection inputs
 
@@ -146,6 +159,7 @@ The inputs used to choose an asset, as stored in install records.
 | `selection` | mapping or null | [Selection inputs](#selection-inputs) |
 | `release` | mapping | The [Release](#release) |
 | `asset` | mapping or null | The [Asset](#asset); `null` for a source archive |
+| `verification` | mapping | The file's [Verification](#verification): `verified` or `unverified` |
 
 ## Dry-run report
 
@@ -175,6 +189,12 @@ The inputs used to choose an asset, as stored in install records.
 | `assets[].label` | string or null | Provider display label |
 | `assets[].status` | string | `selected`, `candidate`, or `excluded` |
 | `assets[].reason` | string or null | Why the asset was excluded |
+| `digest` | mapping or null | The digest the selected file would be verified against; `null` when no single file is selected (`ambiguous`, `no_match`). Checksum files are read into memory for it; the file itself is not downloaded |
+| `digest.source` | string or null | `user`, `forge`, or `checksum-file`; `null` when the file would be unverified |
+| `digest.checksum_file` | string or null | Checksum file name for `checksum-file` |
+| `digest.expected` | string or null | Expected SHA-256 digest |
+| `digest.required` | boolean | Whether verification is required (`--require-digest` or `REQUIRE_DIGEST`) |
+| `digest.blocked` | boolean | `true` when verification is required and no digest exists, so the download or install would fail |
 
 ## Download and install
 
@@ -192,6 +212,7 @@ and exactly one of `install`, `update`, or `handoff`.
 | `download.size` | integer | Size in bytes |
 | `download.reused` | boolean | `true` when an existing file was kept |
 | `download.selection` | mapping or null | [Selection inputs](#selection-inputs) |
+| `download.verification` | mapping | The downloaded file's [Verification](#verification); the install records the same outcome |
 | `install` | mapping | Present for a new install: the [Install result](#install-result) |
 | `update` | mapping | Present for an update: the [Update result](#update-result) |
 | `handoff` | mapping | Present when a `.deb`/`.rpm` or a Windows installer was selected: the [Handoff](#handoff); nothing is recorded |
@@ -224,6 +245,7 @@ and exactly one of `install`, `update`, or `handoff`.
 | `venv` | path or null | Virtual environment of a `python_wheel` install |
 | `icon_path` | path or null | Icon of the Linux user-menu shortcuts this install created; `null` without one (see [Shortcut icons](installing.md#shortcut-icons)) |
 | `icon_source` | string or null | `appimage`, `archive`, or `option` (`--icon`); `null` without an icon |
+| `verification` | mapping or null | The installed file's [Verification](#verification), as recorded; `unknown` for `.app` directories |
 
 ## Update result
 
@@ -344,6 +366,7 @@ A downloaded tag directory, or an installed record.
 | `active` | boolean | `true` for an installed version that owns launchers or shortcuts; `false` for downloads |
 | `verified` | boolean or null | For a `windows_installer` record: `true` when `--program` verified it, `false` when recorded on acknowledgment; `null` for other kinds and for records of gitnest 0.6.0 and earlier |
 | `programs` | list | For a verified `windows_installer` record: the matched installed programs, each with `name` and `version`; empty otherwise |
+| `verification` | mapping or null | For an installed record: its [Verification](#verification) (`unknown` for records written before gitnest verified files); `null` for downloads |
 
 ## Clean result
 

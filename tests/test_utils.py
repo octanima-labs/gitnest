@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import hashlib
 import io
-from contextlib import contextmanager
 import os
 import shlex
 import sys
 import tarfile
 import types
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from shutil import rmtree
 
@@ -15,8 +16,26 @@ import pytest
 import responses
 import yaml
 
-from gitnest import DownloadInfo, HandoffInfo, InstallInfo, ReleaseInfo, install, install_from_url, list_apps, resolve_install_url
-from gitnest import confirm_system_package, platforms, remotes, syspkg, uninstall, update, utils
+from gitnest import (
+    DigestMismatchError,
+    DigestRequiredError,
+    DownloadInfo,
+    HandoffInfo,
+    InstallInfo,
+    ReleaseInfo,
+    confirm_system_package,
+    install,
+    install_from_url,
+    list_apps,
+    platforms,
+    remotes,
+    resolve_install_url,
+    syspkg,
+    uninstall,
+    update,
+    utils,
+)
+from gitnest.digests import Verification, file_sha256
 from gitnest.platforms import Platform
 from gitnest.syspkg import PackageInfo
 
@@ -188,6 +207,8 @@ def test_install_tar_strips_single_root_and_cleans_up(monkeypatch, tmp_path) -> 
     _tar_archive(archive_path, {"tool/bin/run": b"run", "tool/README.md": b"docs"})
     monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
 
+    digest = file_sha256(archive_path)
+
     result = install(archive_path)
 
     assert result == InstallInfo(
@@ -196,6 +217,7 @@ def test_install_tar_strips_single_root_and_cleans_up(monkeypatch, tmp_path) -> 
         extracted_paths=(destination / "bin", destination / "bin" / "run", destination / "README.md"),
         kind="archive",
         source_removed=True,
+        verification=Verification("unverified", sha256=digest),
     )
     assert not archive_path.exists()
     assert (destination / "bin" / "run").read_bytes() == b"run"
@@ -1789,7 +1811,7 @@ def test_install_pipx_runs_inside_a_spinner(monkeypatch, tmp_path) -> None:
 
     install(path, pipx=True)
 
-    assert events == [f"start Running pipx install {path.name}", "pipx", "stop"]
+    assert events == [f"start Verifying {path.name}", "stop", f"start Running pipx install {path.name}", "pipx", "stop"]
 
 
 def test_install_pipx_archive_keep_source_extracts_and_installs_directory(
@@ -3311,3 +3333,270 @@ def test_install_from_url_resolves_name_only_links(monkeypatch, tmp_path) -> Non
     assert result.install.link_paths == (_launcher(tmp_path, "rg"),)
     assert _launcher(tmp_path, "rg").resolve() == executable
     assert _records(app_dir)[0]["executable_paths"] == [str(executable)]
+
+
+# --- SHA-256 verification of installs ---------------------------------------------------
+
+
+LINUX_TAR = "tool-x86_64-unknown-linux-gnu.tar.gz"
+APPIMAGE = "tool-x86_64.AppImage"
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _serve_digests(endpoint: str, tag: str, assets: dict[str, bytes], digests: dict[str, bytes]) -> None:
+    """Serve a release whose assets in ``digests`` carry a forge digest of the given bytes."""
+    payload = _release_json(tag, assets)
+    for asset in payload["assets"]:  # type: ignore[union-attr]
+        if asset["name"] in digests:
+            asset["digest"] = f"sha256:{_sha(digests[asset['name']])}"
+    responses.get(f"{GITHUB_API}/{endpoint}", json=payload, status=200)
+    for name, content in assets.items():
+        responses.get(f"{GITHUB_API}/releases/assets/{tag}/{name}", body=content, status=200)
+
+
+@responses.activate
+def test_one_step_install_records_the_forge_verification(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    assets = _platform_assets(tmp_path)
+    _serve_digests("releases/latest", "v1.0.0", assets, {LINUX_TAR: assets[LINUX_TAR]})
+
+    result = install_from_url("github/apple/swift-protobuf", no_links=True)
+
+    expected = Verification("verified", "forge", None, _sha(assets[LINUX_TAR]))
+    assert result.download.verification == expected
+    assert result.install is not None and result.install.verification == expected
+    [record] = _records(app_dir)
+    assert (record["sha256"], record["digest_source"], record["checksum_file"]) == (expected.sha256, "forge", None)
+    [item] = list_apps(installed=True).providers[0].owners[0].repos[0].tags[0].items
+    assert item.verification == expected
+
+
+@responses.activate
+def test_one_step_install_without_a_digest_is_recorded_unverified(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    assets = _platform_assets(tmp_path)
+    _serve_release("releases/latest", "v1.0.0", assets)
+
+    install_from_url("github/apple/swift-protobuf", no_links=True)
+
+    [record] = _records(app_dir)
+    assert (record["sha256"], record["digest_source"]) == (_sha(assets[LINUX_TAR]), None)
+
+
+@responses.activate
+def test_remote_mismatch_installs_nothing_and_retries_from_the_target(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _serve_digests("releases/latest", "v1.0.0", _platform_assets(tmp_path), {LINUX_TAR: b"other"})
+
+    with pytest.raises(DigestMismatchError) as exc:
+        install_from_url("github/apple/swift-protobuf/*gnu*", links=(("tool", None),), require_digest=True)
+
+    destination = app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0"
+    assert list(destination.iterdir()) == []
+    assert not (app_dir / "installs.yaml").exists()
+    assert not (tmp_path / "bin").exists()
+    notes = "\n".join(exc.value.__notes__)
+    assert "Downloaded file kept" not in notes
+    assert "Retry with: gitnest install -D --link tool --require-digest 'github/apple/swift-protobuf/*gnu*'" in notes
+
+
+@responses.activate
+def test_wheel_is_never_run_after_a_mismatch(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _serve_release("releases/latest", "v1.0.0", {"tool-1.0-py3-none-any.whl": b"wheel"})
+    monkeypatch.setattr(utils, "_run_process_output", lambda command: pytest.fail("pipx ran"))
+
+    with pytest.raises(DigestMismatchError):
+        install_from_url("github/apple/swift-protobuf", ext=".whl", pipx=True, sha256=_sha(b"other"))
+    assert not (app_dir / "installs.yaml").exists()
+
+
+@responses.activate
+def test_failed_pipx_after_a_verified_download_retries_with_the_digest(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    wheel = {"tool-1.0-py3-none-any.whl": b"wheel"}
+    _serve_digests("releases/latest", "v1.0.0", wheel, wheel)
+    monkeypatch.setattr(utils, "_run_process_output", lambda command: (1, 2, "boom"))
+
+    with pytest.raises(utils.InstallFailedError) as exc:
+        install_from_url("github/apple/swift-protobuf", ext=".whl", pipx=True)
+
+    path = app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0" / "tool-1.0-py3-none-any.whl"
+    assert f"Retry with: gitnest install --pipx --sha256 {_sha(b'wheel')} {path}" in exc.value.__notes__
+
+
+@pytest.mark.parametrize("no_links", [False, True])
+@responses.activate
+def test_installed_appimage_survives_a_wrong_pin(monkeypatch, tmp_path, no_links) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    monkeypatch.setattr(utils.sys, "platform", "linux")
+    _serve_release("releases/latest", "v1.0.0", {APPIMAGE: b"appimage"})
+    links = None if no_links else (("tool", None),)
+    install_from_url("github/apple/swift-protobuf", links=links, no_links=no_links)
+    records = _records(app_dir)
+    installed = app_dir / "github" / "apple" / "swift-protobuf" / "v1.0.0" / APPIMAGE
+
+    with pytest.raises(DigestMismatchError) as exc:
+        install_from_url("github/apple/swift-protobuf", no_links=True, sha256=_sha(b"wrong"))
+
+    assert installed.read_bytes() == b"appimage"
+    assert _records(app_dir) == records
+    assert no_links or (tmp_path / "bin" / "tool").resolve() == installed
+    assert any(f"Kept {installed}" in note for note in exc.value.__notes__)
+
+
+def test_local_mismatch_keeps_the_file_and_records_nothing(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool.tar.gz")
+    _tar_archive(path, {"tool/bin/run": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+
+    with pytest.raises(DigestMismatchError, match=rf"expected {_sha(b'x')} \(user\), got {file_sha256(path)}"):
+        install(path, sha256=_sha(b"x"))
+    assert path.exists()
+    assert sorted(item.name for item in path.parent.iterdir()) == ["tool.tar.gz"]
+    assert not (app_dir / "installs.yaml").exists()
+
+
+def test_direct_app_with_a_digest_is_recorded_verified_by_the_user(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    path = tmp_path / "downloads" / "tool.tar.gz"
+    path.parent.mkdir()
+    _tar_archive(path, {"tool/bin/run": b"run"})
+    digest = file_sha256(path)
+
+    info = install(
+        path, untrusted=True, provider="direct", owner="acme", repo="tool", tag="1.0", sha256=f"sha256:{digest.upper()}"
+    )
+
+    assert info.verification == Verification("verified", "user", None, digest)
+    record = yaml.safe_load((app_dir / "installs.yaml").read_text())["repos"]["direct/acme/tool"]["installs"][0]
+    assert (record["sha256"], record["digest_source"]) == (digest, "user")
+
+
+def test_required_verification_refuses_a_local_file_without_sha256(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    path = _downloaded_path(app_dir, "tool.tar.gz")
+    _tar_archive(path, {"tool/bin/run": b"run"})
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir, REQUIRE_DIGEST=True))
+
+    with pytest.raises(DigestRequiredError, match="--sha256"):
+        install(path)
+    assert path.exists() and not (app_dir / "installs.yaml").exists()
+
+    assert install(path, sha256=file_sha256(path)).verification.verified  # type: ignore[union-attr]
+
+
+@responses.activate
+def test_required_verification_refuses_a_remote_file_before_downloading(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    _serve_release("releases/latest", "v1.0.0", _platform_assets(tmp_path))
+
+    with pytest.raises(DigestRequiredError):
+        install_from_url("github/apple/swift-protobuf", no_links=True, require_digest=True)
+    assert _download_calls() == []
+
+
+def test_update_records_the_new_files_own_verification(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    old = _downloaded_tag_path(app_dir, "v1.0.0", "tool.tar.gz")
+    _tar_archive(old, {"tool/bin/run": b"v1"})
+    install(old, no_links=True, sha256=file_sha256(old))
+    new = _downloaded_tag_path(app_dir, "v2.0.0", "tool.tar.gz")
+    _tar_archive(new, {"tool/bin/run": b"v2"})
+    digest = file_sha256(new)
+
+    result = update(new, no_links=True)
+
+    assert result.install.verification == Verification("unverified", sha256=digest)
+    by_tag = {record["tag"]: record for record in _records(app_dir)}
+    assert by_tag["v1.0.0"]["digest_source"] == "user"
+    assert (by_tag["v2.0.0"]["sha256"], by_tag["v2.0.0"]["digest_source"]) == (digest, None)
+
+
+@responses.activate
+def test_package_handoff_confirm_command_carries_the_verified_digest(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    _url_env(monkeypatch, app_dir)
+    state = _debian_host(monkeypatch)
+    _serve_digests("releases/latest", "v1.2.0", PKG_ASSETS, {"app_1.2.0_amd64.deb": b"deb-bytes"})
+
+    result = install_from_url("github/apple/swift-protobuf", ext=".deb")
+
+    assert result.handoff is not None
+    assert f"--sha256 {_sha(b'deb-bytes')} " in result.handoff.confirm_command
+    assert result.handoff.command.endswith(result.handoff.confirm_command)
+
+    state["app"] = ("1.2.0",)
+    info = confirm_system_package(result.download.path, keep_source=True, sha256=_sha(b"deb-bytes"))
+    assert info.verification == Verification("verified", "user", None, _sha(b"deb-bytes"))
+    assert _records(app_dir)[0]["digest_source"] == "user"
+
+
+def test_confirm_without_sha256_records_unverified_and_checks_a_given_digest(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    _debian_host(monkeypatch, {"app": ("1.2.0",)})
+    path = _package_file(app_dir, "v1.2.0", "1.2.0")
+
+    with pytest.raises(DigestMismatchError):
+        confirm_system_package(path, sha256=_sha(b"other"))
+    assert path.exists() and not (app_dir / "installs.yaml").exists()
+
+    info = confirm_system_package(path)
+    assert info.verification == Verification("unverified", sha256=_sha(b"deb"))
+
+
+def test_local_package_handoff_command_carries_a_matching_user_digest(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    _debian_host(monkeypatch)
+    path = _package_file(app_dir, "v1.2.0", "1.2.0")
+
+    with pytest.raises(ValueError, match=rf"--confirm --sha256 {_sha(b'deb')} "):
+        install(path, sha256=_sha(b"deb"))
+
+
+def test_records_of_earlier_versions_load_as_unknown(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir))
+    path = _downloaded_path(app_dir, "tool.tar.gz")
+    _tar_archive(path, {"tool/bin/run": b"run"})
+    install(path, no_links=True)
+    data = yaml.safe_load((app_dir / "installs.yaml").read_text())
+    for key in ("sha256", "digest_source", "checksum_file"):
+        del data["repos"]["github/apple/swift-protobuf"]["installs"][0][key]
+    (app_dir / "installs.yaml").write_text(yaml.safe_dump(data))
+
+    [item] = list_apps(installed=True).providers[0].owners[0].repos[0].tags[0].items
+    assert item.verification == Verification("unknown")
+
+
+def test_app_bundles_are_unknown_and_refuse_verification(monkeypatch, tmp_path) -> None:
+    app_dir = tmp_path / "apps"
+    bundle = _downloaded_path(app_dir, "Tool.app")
+    bundle.mkdir()
+    monkeypatch.setattr(utils, "CONF", _Conf(app_dir, REQUIRE_DIGEST=True))
+
+    with pytest.raises(ValueError, match="Tool.app is a directory: SHA-256 verification needs a regular file"):
+        install(bundle)
+    with pytest.raises(ValueError, match="is a directory"):
+        install(bundle, sha256=_sha(b"x"), require_digest=False)
+    assert not (app_dir / "installs.yaml").exists()
+
+    info = install(bundle, require_digest=False)
+    assert info.verification == Verification("unknown")
+    [record] = _records(app_dir)
+    assert (record["kind"], record["sha256"], record["digest_source"]) == ("app_bundle", None, None)

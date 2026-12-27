@@ -37,6 +37,9 @@ from textual.widgets import (
 )
 
 from .. import installers, syspkg, ui
+from ..config import CONF
+from ..config import require_digest as config_require_digest
+from ..digests import Verification, parse_sha256
 from ..metadata import make_repo_key
 from ..remotes import (
     DIRECT,
@@ -77,6 +80,7 @@ from .model import (
     Offer,
     PanelState,
     checks_as_update,
+    digest_line,
     display_path,
     error_text,
     offered_actions,
@@ -104,6 +108,8 @@ class _Handoff:
     untrusted: tuple[str, str, str, str] | None = None
     kind: str = "system_package"
     """``system_package`` or ``windows_installer`` (see :class:`gitnest.HandoffInfo`)."""
+    sha256: str | None = None
+    """The digest the file was verified against; the confirmation checks it again."""
 
     @property
     def installer(self) -> bool:
@@ -211,6 +217,8 @@ class InstallScreen(Screen[None]):
         self.handoff: _Handoff | None = None
         self.repo_key: str | None = None
         self._checked_target: str | None = None
+        self._checked_digest: dict[str, Any] = {}
+        """``sha256`` and ``require_digest`` of the last check, which the actions use."""
         self._return_focus: Widget | None = None
         self._notice: str | None = None
         """An explanation that stays shown while the user edits, until the next check."""
@@ -257,6 +265,10 @@ class InstallScreen(Screen[None]):
                 yield Input(placeholder="suffix", id="suffix", compact=True)
                 yield Toggle("Keep source", id="keep", compact=True)
                 yield Toggle("Ignore platform", id="ignore", compact=True)
+            with Horizontal(classes="row", id="digest-row"):
+                yield Label("SHA-256", classes="label")
+                yield Input(placeholder="digest you trust (optional; the only one for local files)", id="sha256", compact=True)
+                yield Toggle("Require digest", _require_digest_default(), id="require-digest", compact=True)
             yield Static(Text(CHECK_HINT), id="summary")
             table: DataTable[str | Text] = DataTable(id="assets", cursor_type="row")
             yield table
@@ -338,6 +350,14 @@ class InstallScreen(Screen[None]):
             "ignore_platform": self._checked_box("#ignore"),
         }
 
+    def _digest_options(self) -> dict[str, Any]:
+        """Return ``sha256`` and ``require_digest`` from the fields.
+
+        :raises ValueError: for a malformed SHA-256 value, explaining the format.
+        """
+        text = self._value("#sha256")
+        return {"sha256": parse_sha256(text) if text else None, "require_digest": self._checked_box("#require-digest")}
+
     def _release_options(self) -> dict[str, Any]:
         return {
             "ext": self._value("#ext") or None,
@@ -387,6 +407,7 @@ class InstallScreen(Screen[None]):
                 text, ext=options["ext"], filters=options["filters"], pipx=common["pipx"], pipx_suffix=common["pipx_suffix"]
             )
             target = Remote.parse_target(text)
+            digest = self._digest_options()
         except ValueError as error:
             self._summary(error_text(error), error=True)
             return
@@ -402,14 +423,20 @@ class InstallScreen(Screen[None]):
             "check",
             f"Checking {text}",
             lambda: resolve_install_url(
-                text, ext=options["ext"], filters=options["filters"], update=as_update, prerelease=options["prerelease"]
+                text,
+                ext=options["ext"],
+                filters=options["filters"],
+                update=as_update,
+                prerelease=options["prerelease"],
+                **digest,
             ),
-            lambda resolution: self._checked(text, repo_key, resolution),
+            lambda resolution: self._checked(text, repo_key, resolution, digest),
             self._check_failed,
         )
 
     def _switch_to_file_mode(self, text: str, tag: str | None) -> None:
         release = text if tag is not None else f"{text.rstrip('/')}/TAG"
+        # Kept in _notice because the field and tab changes below fire edit events that clear the summary.
         self._notice = (
             "Direct apps are downloaded manually and have no forge to check. Choose the downloaded file "
             f"(release {release}), then check it."
@@ -419,11 +446,12 @@ class InstallScreen(Screen[None]):
         self.query_one("#path", Input).focus()
         self._summary(self._notice)
 
-    def _checked(self, text: str, repo_key: str, resolution: AssetResolution) -> None:
+    def _checked(self, text: str, repo_key: str, resolution: AssetResolution, digest: dict[str, Any]) -> None:
         self.state = panel_transition(self.state, "checked")
         self.resolution = resolution
         self.repo_key = repo_key
         self._checked_target = text
+        self._checked_digest = digest
         self._render_resolution()
         self._restore_focus()
 
@@ -468,6 +496,9 @@ class InstallScreen(Screen[None]):
             lines.append(f"Several assets fit: {', '.join(report['candidates'])}. Pick one with Enter in the list.")
         else:
             lines.append("Nothing fits this machine. Narrow or widen the selection with Kind, Asset name, or a selector.")
+        line = digest_line(report.get("digest")) if asset is not None else None
+        if line is not None:
+            lines.append(line)
         if self.offer.notice is not None and asset is not None:
             lines.append(self.offer.notice)
         self._summary("\n".join(lines))
@@ -475,12 +506,25 @@ class InstallScreen(Screen[None]):
 
     @on(DataTable.RowSelected, "#assets")
     def _row_selected(self, event: DataTable.RowSelected) -> None:
-        if self.state != PanelState.CHECKED or self.resolution is None:
+        resolution = self.resolution
+        if self.state != PanelState.CHECKED or resolution is None or resolution.selection is None:
             return
         name = str(event.row_key.value)
-        if self.resolution.outcome == "ambiguous" and name in resolution_names(self.resolution):
-            self.picked = name
-            self._render_resolution()
+        if resolution.outcome != "ambiguous" or name not in resolution_names(resolution):
+            return
+        self.picked = name
+        text, repo_key, digest = self._checked_target, self.repo_key, self._checked_digest
+        assert text is not None and repo_key is not None
+        asset = next(candidate for candidate in resolution.selection.candidates if candidate.name == name)
+        remote = require_release_support(Remote.parse_target(text).remote, "Check")
+        # The picked asset's digest may come from a checksum file: look it up before offering actions.
+        self._start(
+            "check",
+            f"Checking the digest of {name}",
+            lambda: remote.plan_digest(resolution, asset, **digest),
+            lambda planned: self._checked(text, repo_key, planned, digest),
+            self._check_failed,
+        )
 
     def _check_file(self) -> None:
         path_text = self._value("#path")
@@ -492,6 +536,7 @@ class InstallScreen(Screen[None]):
         try:
             check_install_options(pipx=common["pipx"], pipx_suffix=common["pipx_suffix"])
             context = parse_from_target(release) if release else None
+            digest = self._digest_options()
         except ValueError as error:
             self._summary(error_text(error), error=True)
             return
@@ -509,37 +554,47 @@ class InstallScreen(Screen[None]):
                 tag=context[3] if context else None,
                 pipx=common["pipx"],
                 ignore_platform=common["ignore_platform"],
+                **digest,
             ),
-            lambda source: self._checked_file(source, context),
+            lambda source: self._checked_file(source, context, digest),
             self._check_failed,
         )
 
-    def _checked_file(self, source: InstallSource, context: tuple[str, str, str, str] | None) -> None:
+    def _checked_file(
+        self, source: InstallSource, context: tuple[str, str, str, str] | None, digest: dict[str, Any]
+    ) -> None:
         self.state = panel_transition(self.state, "checked")
         self.local = source
         self.repo_key = source.repo_key
+        self._checked_digest = digest
+        verification = source.verification
+        pinned = verification.sha256 if verification is not None and verification.verified else None
         table = self.query_one("#assets", DataTable)
         table.clear()
         table.add_row("selected", Text(source.path.name), Text(f"{source.kind} file"), key=source.path.name)
         lines = [f"{source.repo_key} {source.tag} → {display_path(source.destination)}"]
+        if verification is not None:
+            lines.append(f"Digest: {verification.label()}")
         if source.system_package:
             origin = self._value("#origin") or None
             try:
-                command = _install_command(source, context, origin)
+                command = _install_command(source, context, origin, pinned)
             except ValueError as error:  # no supported package manager on this machine
                 self.state = panel_transition(self.state, "edit")
                 self._clear_result()
                 self._summary(f"gitnest does not install system packages, and {error}.", error=True)
                 return
-            self.handoff = _Handoff(source.path, origin, command, context)
+            self.handoff = _Handoff(source.path, origin, command, context, sha256=pinned)
             lines.append(self.handoff.instructions)
             lines.append(f"  {self.handoff.command}")
             self.offer = Offer()
         elif source.windows_installer:
             origin = self._value("#origin") or None
             release = format_target(*context) if context is not None else None
-            command = installers.handoff_command(source.path, release, origin=origin)
-            self.handoff = _Handoff(source.path, origin, command, context, kind=INSTALL_WINDOWS_INSTALLER)
+            command = installers.handoff_command(source.path, release, origin=origin, sha256=pinned)
+            self.handoff = _Handoff(
+                source.path, origin, command, context, kind=INSTALL_WINDOWS_INSTALLER, sha256=pinned
+            )
             lines.append(self.handoff.instructions)
             lines.append(f"  {self.handoff.command}")
             self.offer = Offer()
@@ -585,8 +640,9 @@ class InstallScreen(Screen[None]):
         resolution = self.resolution
         asset = self._asset()
         assert text is not None and resolution is not None and asset is not None
+        digest = self._checked_digest
         if action == DOWNLOAD:
-            return lambda: _download(text, resolution, asset)
+            return lambda: _download(text, resolution, asset, **digest)
         if action == SWITCH:
             tag = tag_dir_name(resolution.release.tag_name)
             repo_key = self.repo_key
@@ -607,6 +663,7 @@ class InstallScreen(Screen[None]):
             no_links=action == SIDE_BY_SIDE,
             choose_links=self.gitnest.choose_install_launchers,
             expect_asset=asset,
+            **digest,
         )
 
     def _local_job(self, action: str) -> Any:
@@ -631,6 +688,7 @@ class InstallScreen(Screen[None]):
             choose_links=self.gitnest.choose_install_launchers,
             **common,
             **untrusted,
+            **self._checked_digest,
         )
 
     def _done(self, result: Any) -> None:
@@ -639,8 +697,13 @@ class InstallScreen(Screen[None]):
         handoff = result.handoff if isinstance(result, DownloadInstallInfo) else None
         if handoff is not None:
             download = result.download
-            self.handoff = _Handoff(download.path, download.source_url, handoff.command, kind=handoff.kind)
+            verification = download.verification
+            pinned = verification.sha256 if verification is not None and verification.verified else None
+            self.handoff = _Handoff(download.path, download.source_url, handoff.command, kind=handoff.kind, sha256=pinned)
             lines = [f"Downloaded {download.filename}. {self.handoff.instructions}", f"  {handoff.command}"]
+            line = _verification_line(download.filename, verification)
+            if line is not None:
+                lines.insert(1, line)
             if self.handoff.installer:
                 log.warning("%s. Run in PowerShell:\n  %s", INSTALLER_HANDOFF_MESSAGE, handoff.command)
             else:
@@ -673,11 +736,12 @@ class InstallScreen(Screen[None]):
         if context is not None:
             untrusted = dict(zip(("provider", "owner", "repo", "tag"), context, strict=True), untrusted=True)
         keep = self._checked_box("#keep")
+        digest: dict[str, Any] = {"sha256": handoff.sha256, "require_digest": self._checked_digest.get("require_digest")}
 
         def confirm() -> InstallInfo:
             if handoff.installer:
-                return confirm_windows_installer(handoff.path, keep_source=keep, origin=handoff.origin, **untrusted)
-            return confirm_system_package(handoff.path, keep_source=keep, origin=handoff.origin, **untrusted)
+                return confirm_windows_installer(handoff.path, keep_source=keep, origin=handoff.origin, **digest, **untrusted)
+            return confirm_system_package(handoff.path, keep_source=keep, origin=handoff.origin, **digest, **untrusted)
 
         def confirmed(info: InstallInfo) -> None:
             self.handoff = None
@@ -743,20 +807,45 @@ class InstallScreen(Screen[None]):
         self.dismiss(None)
 
 
-def _download(text: str, resolution: AssetResolution, asset: str) -> DownloadInfo:
+def _require_digest_default() -> bool:
+    """The Require digest toggle starts as ``REQUIRE_DIGEST``; an invalid setting starts it off."""
+    try:
+        return config_require_digest(CONF)
+    except ValueError:
+        return False
+
+
+def _download(
+    text: str, resolution: AssetResolution, asset: str, *, sha256: str | None = None, require_digest: bool | None = None
+) -> DownloadInfo:
     """Download the checked file into ``APP_DIR`` as ``gitnest download`` does; record nothing."""
     remote = require_release_support(Remote.parse_target(text).remote, "Download")
     tag = resolution.release.tag_name
+    digest: dict[str, Any] = {"sha256": sha256, "require_digest": require_digest}
     if resolution.asset is None and resolution.source_url is not None:
-        return remote.download_asset(tag, resolution.inputs.ext, source_archive=True, release=resolution.release)
-    return remote.download_asset(tag, filename=asset, release=resolution.release)
+        return remote.download_asset(
+            tag, resolution.inputs.ext, source_archive=True, release=resolution.release, **digest
+        )
+    return remote.download_asset(tag, filename=asset, release=resolution.release, **digest)
 
 
-def _install_command(source: InstallSource, context: tuple[str, str, str, str] | None, origin: str | None) -> str:
+def _install_command(
+    source: InstallSource, context: tuple[str, str, str, str] | None, origin: str | None, sha256: str | None = None
+) -> str:
     """Return the install-and-confirm command of a local package, as ``gitnest install PACKAGE`` prints it."""
     manager = syspkg.manager_for(str(syspkg.package_kind(source.path)))
     release = format_target(*context) if context is not None else None
-    return syspkg.install_handoff_command(manager, source.path, release, origin=origin)
+    return syspkg.install_handoff_command(manager, source.path, release, origin=origin, sha256=sha256)
+
+
+def _verification_line(name: str, verification: Verification | None) -> str | None:
+    """Return the result line of a file's verification, as the CLI reports it; ``None`` when unknown."""
+    if verification is None or verification.sha256 is None:
+        return None
+    if verification.verified:
+        source = verification.label().removeprefix("verified (").removesuffix(")")
+        return f"Verified {name} ({source})"
+    return f"{name} is unverified: no expected SHA-256 digest was available"
 
 
 def _release_line(report: dict[str, Any]) -> str:
@@ -796,7 +885,9 @@ def _switch_line(info: SwitchInfo) -> str:
 def _result_lines(result: Any, repo_key: str) -> list[str]:
     """Return the result of an action as the CLI reports it, first line first."""
     if isinstance(result, DownloadInfo):
-        return [f"Downloaded {result.filename} ({ui.format_size(result.size or 0)}) to {display_path(result.path)}"]
+        line = _verification_line(result.filename, result.verification)
+        downloaded = f"Downloaded {result.filename} ({ui.format_size(result.size or 0)}) to {display_path(result.path)}"
+        return [downloaded, *([line] if line else [])]
     if isinstance(result, SwitchInfo):
         return [_switch_line(result), *(f"Launcher {display_path(path)}" for path in result.link_paths), *result.notes]
     if isinstance(result, DownloadInstallInfo):
@@ -806,10 +897,17 @@ def _result_lines(result: Any, repo_key: str) -> list[str]:
         if result.switch is not None:
             lines.append(_switch_line(result.switch))
         lines.extend(_install_lines(result.install))
+        verified = _verification_line(result.install.source_path.name, result.install.verification)
+        lines.extend([verified] if verified else [])
         lines.extend(f"Removed {repo_key} {removed.tag} (id {removed.install_id})" for removed in result.removed)
         lines.extend(result.notes)
         return lines
     if isinstance(result, InstallInfo):
         active = " and made it active" if result.link_paths else ""
-        return [f"Installed {result.source_path.name} as {result.kind} into {display_path(result.destination)}{active}", *_install_lines(result)]
+        verified = _verification_line(result.source_path.name, result.verification)
+        return [
+            f"Installed {result.source_path.name} as {result.kind} into {display_path(result.destination)}{active}",
+            *([verified] if verified else []),
+            *_install_lines(result),
+        ]
     return [str(result)]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 from pathlib import Path
 from typing import Any
@@ -680,3 +681,122 @@ async def test_help_and_footer_list_the_install_key(app_dir, monkeypatch) -> Non
         assert "Open the install panel" in str(app.screen.query_one("#keys", Static).render())
         await pilot.press("escape")
         assert any(binding.key == "i" and binding.show for binding in app.BINDINGS)  # type: ignore[union-attr]
+
+
+# --- verification ---------------------------------------------------------------------
+
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _serve_with_digest(tmp_path: Path) -> bytes:
+    """Serve fd v10.4.0 whose gnu asset has a forge digest; return that asset's bytes."""
+    gnu = zip_bytes(tmp_path, "v10.4.0")
+    assets = {GNU: gnu, "fd-v10.4.0-aarch64-apple-darwin.zip": b"mac"}
+    payload = release_json(FD, "v10.4.0", assets)
+    payload["assets"][0]["digest"] = f"sha256:{_sha(gnu)}"
+    responses.get(f"{api(FD)}/releases/latest", json=payload)
+    for name, content in assets.items():
+        responses.get(f"{api(FD)}/releases/assets/v10.4.0/{name}", body=content)
+    return gnu
+
+
+async def test_check_shows_the_forge_digest_and_install_records_it(app_dir, tmp_path, monkeypatch, http) -> None:
+    gnu = _serve_with_digest(tmp_path)
+    app, _notes = _app(monkeypatch)
+
+    async with app.run_test(size=SIZE) as pilot:
+        await _open(pilot, FD)
+        await _check(pilot)
+        assert f"Digest: forge ({_sha(gnu)})" in _summary(app)
+
+        await _act(pilot, "download")
+        assert f"Verified {GNU} (forge)" in _summary(app)
+
+
+async def test_tied_assets_read_the_picked_ones_checksum_without_downloading(app_dir, tmp_path, monkeypatch, http) -> None:
+    a, b = zip_bytes(tmp_path, "a"), zip_bytes(tmp_path, "b")
+    sums = f"{_sha(a)}  tool-a-x86_64-linux.zip\n{_sha(b)}  tool-b-x86_64-linux.zip\n".encode()
+    serve_release(FD, "v1", {"tool-a-x86_64-linux.zip": a, "tool-b-x86_64-linux.zip": b, "SHA256SUMS": sums})
+    app, _notes = _app(monkeypatch)
+
+    async with app.run_test(size=SIZE) as pilot:
+        await _open(pilot, FD)
+        await _check(pilot)
+        assert download_calls(FD) == []  # a tie reads no checksum file yet
+
+        table = _panel(app).query_one("#assets", DataTable)
+        table.focus()
+        table.move_cursor(row=table.get_row_index("tool-b-x86_64-linux.zip"))
+        await pilot.press("enter")
+        await _settle(pilot)
+
+        assert f"Digest: checksum-file SHA256SUMS ({_sha(b)})" in _summary(app)
+        assert _offered(app) == ["download", "install"]
+        assert download_calls(FD) == [f"{api(FD)}/releases/assets/v1/SHA256SUMS"]
+        assert not app_dir.exists() or not any(app_dir.rglob("*.zip"))
+
+
+async def test_required_digest_blocks_the_actions(app_dir, tmp_path, monkeypatch, http) -> None:
+    _fd_release(tmp_path)
+    app, _notes = _app(monkeypatch)
+
+    async with app.run_test(size=SIZE) as pilot:
+        panel = await _open(pilot, FD)
+        panel.query_one("#require-digest").value = True  # type: ignore[attr-defined]
+        await pilot.pause()
+        await _check(pilot)
+
+        assert _offered(app) == []
+        assert "verification is required" in _summary(app)
+        assert download_calls(FD) == []
+
+
+async def test_require_digest_toggle_defaults_to_the_setting(app_dir, monkeypatch) -> None:
+    from gitnest.tui import install as tui_install
+
+    monkeypatch.setattr(tui_install, "CONF", Conf(app_dir, REQUIRE_DIGEST=True))
+    app, _notes = _app(monkeypatch)
+
+    async with app.run_test(size=SIZE) as pilot:
+        panel = await _open(pilot)
+        assert panel.query_one("#require-digest").value is True  # type: ignore[attr-defined]
+
+
+async def test_malformed_digest_is_reported_before_checking(app_dir, monkeypatch, http) -> None:
+    app, _notes = _app(monkeypatch)
+
+    async with app.run_test(size=SIZE) as pilot:
+        panel = await _open(pilot, FD)
+        panel.query_one("#sha256", Input).value = "1234"
+        await pilot.pause()
+        await _check(pilot)
+
+        assert "64 hexadecimal characters" in _summary(app)
+        assert len(http.calls) == 0
+
+
+async def test_local_file_with_a_wrong_digest_is_kept(app_dir, tmp_path, monkeypatch) -> None:
+    image = tmp_path / "downloads" / "tool-1.2-x86_64.AppImage"
+    image.parent.mkdir()
+    image.write_bytes(b"#!/bin/sh\necho tool\n")
+    app, _notes = _app(monkeypatch)
+
+    async with app.run_test(size=SIZE) as pilot:
+        panel = await _open(pilot)
+        panel.query_one(TabbedContent).active = FILE_MODE
+        await pilot.pause()
+        panel.query_one("#path", Input).value = str(image)
+        panel.query_one("#from", Input).value = "direct/acme/tool/1.2"
+        panel.query_one("#sha256", Input).value = _sha(b"other")
+        panel.query_one("#path", Input).focus()
+        await pilot.press("enter")
+        await _settle(pilot)
+
+        summary = _summary(app)
+        assert f"expected {_sha(b'other')} (user), got {_sha(image.read_bytes())}" in summary
+        assert _offered(app) == []
+        assert image.exists()
+        assert records(app_dir, "direct/acme/tool") == []

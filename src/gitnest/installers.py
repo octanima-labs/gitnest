@@ -60,21 +60,28 @@ def installer_command(path: str | Path) -> str:
     return f"Start-Process -Wait -FilePath {quote(target)}"
 
 
-def confirm_command(path: str | Path, context: str | None = None, *, origin: str | None = None) -> str:
+def confirm_command(
+    path: str | Path, context: str | None = None, *, origin: str | None = None, sha256: str | None = None
+) -> str:
     """Return the ``gitnest install --confirm`` command for the installer ``path``, quoted for PowerShell.
 
     ``context`` is the ``PROVIDER/OWNER/REPO/TAG`` release target for sources outside the
     downloaded layout, passed with ``--untrusted --from``. ``origin`` (the download URL) is
-    passed with ``--origin`` so the confirmed record keeps it.
+    passed with ``--origin`` so the confirmed record keeps it. ``sha256`` (the verified digest)
+    is passed with ``--sha256``, so the confirmation hashes the file again and records it as verified.
     """
     parts = ["gitnest", "install", "--confirm", quote(_absolute(path))]
     if context is not None:
         parts += ["--untrusted", "--from", quote(context)]
     if origin is not None:
         parts += ["--origin", quote(origin)]
+    if sha256 is not None:
+        parts += ["--sha256", sha256]
     return " ".join(parts)
 
 
-def handoff_command(path: str | Path, context: str | None = None, *, origin: str | None = None) -> str:
+def handoff_command(
+    path: str | Path, context: str | None = None, *, origin: str | None = None, sha256: str | None = None
+) -> str:
     """Return ``<installer>; <confirm>``: run the installer, wait for it, then record it."""
-    return f"{installer_command(path)}; {confirm_command(path, context, origin=origin)}"
+    return f"{installer_command(path)}; {confirm_command(path, context, origin=origin, sha256=sha256)}"

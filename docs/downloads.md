@@ -72,6 +72,8 @@ Configured preferences (see [Asset preferences](configuration.md#asset-preferenc
 
 If several assets still fit, gitnest asks you to choose on an interactive terminal and otherwise fails with the candidate list. If none fit, it lists every asset with the reason it was excluded, including formats gitnest cannot install yet such as `.tar.xz`, `.tar.zst`, `.deb`, or `.dmg`. When `--ext` or an extension selector is an archive format and the release has no asset of that kind, gitnest downloads the repository source archive instead (patterns never do). `--dry-run` prints the detected platform, every asset with its status, and the result without downloading; add `--yaml` for the same report as data.
 
+For a single selected file, the dry run also reports the digest it would be verified against (see [Verifying downloads](installing.md#verifying-downloads)): a `Digest:` line with the expected SHA-256 and its source (`user`, `forge`, or `checksum-file NAME`), or that none is available and the file would be unverified, or refused with `--require-digest`. To find it, the dry run reads the release's checksum files into memory; it never downloads the file and writes nothing. A conflict or an unreadable checksum file fails the dry run as it would fail the download. With `--yaml` this is the `digest` mapping of the [Dry-run report](yaml-output.md#dry-run-report); ties and no-match results report `digest: null`.
+
 ### Bare executables
 
 Many Rust and Go projects publish each build as a single program file without an extension, such as `asciinema-x86_64-unknown-linux-gnu` and `asciinema-aarch64-apple-darwin`. On Linux and macOS, gitnest treats such a release asset as a bare executable when:

@@ -11,7 +11,9 @@ and owner as `gitnest list` groups them. For the selected app it shows every ver
 newest installed first and then downloaded-only versions, with its state
 (`● active`, `○ installed`, `↓ downloaded`, or `✗ missing` when the install
 directory is gone), kind, release channel, and origin; the details below the
-table add the launchers, path, and install ID. Warnings such as an interrupted
+table add the launchers, the verification (`verified (SOURCE)` with the recorded
+SHA-256, `unverified` with it, or `unknown` for versions recorded before gitnest verified
+files), path, and install ID. Warnings such as an interrupted
 switch appear on top with the `gitnest switch` command that completes it.
 
 | Key | Action |
@@ -52,10 +54,20 @@ notes and leave the interface open.
   as `--untrusted --from`; empty for files inside `APP_DIR`), and an optional
   origin (`--origin`).
 
+Both modes have a SHA-256 field (`--sha256`) and a Require digest toggle
+(`--require-digest`), which starts as the `REQUIRE_DIGEST` setting. A malformed digest is
+reported before the check.
+
 Enter in a field (or Check) checks without downloading or changing anything, like
 `--dry-run`: the release, channel, platform, every asset with its status and
 reason, and the preference that decided. When several assets fit equally, pick one
-with Enter in the list. Editing anything clears the result until the next check.
+with Enter in the list. The summary names the digest the file would be verified against
+(`forge`, `checksum-file NAME`, or your SHA-256), or says it would be unverified; to find it
+the check reads the release's checksum files into memory, also after you pick one of tied
+assets, but never downloads the file or writes anything. When Require digest is on and no
+digest exists, Download, Install, and Update are not offered and the panel says why
+(Switch still is). A local file is hashed during the check; a wrong SHA-256 fails the check
+with both digests and keeps the file. Editing anything clears the result until the next check.
 The check then offers only what fits:
 
 | Situation | Actions |
@@ -76,8 +88,10 @@ goes to the Messages pane. A `.deb`, an `.rpm`, or a Windows installer is downlo
 and the panel shows the install-and-confirm command, with Copy and Confirm install
 (which records the package once the package manager installed it, or the installer once
 you ran it, as not verified); gitnest never runs `sudo` or installers.
-Results and failures (with the kept download and the retry command) appear in the
-panel, and the app list then selects the app.
+Results (including `Verified FILE (SOURCE)` or that the file is unverified) and failures
+(a digest mismatch with both digests, or the kept download and the retry command) appear
+in the panel, and the app list then selects the app. Confirm install passes the verified
+digest, as the printed confirm command does.
 
 The interface needs stdin and stdout on a terminal, works in 80×24, and honors
 `NO_COLOR`. Without a terminal, or with `--yaml`, `gitnest` without a command stays

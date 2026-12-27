@@ -8,7 +8,13 @@ from __future__ import annotations
 
 import csv
 import sys
-from argparse import SUPPRESS, ArgumentParser, Namespace, RawDescriptionHelpFormatter
+from argparse import (
+    SUPPRESS,
+    ArgumentParser,
+    ArgumentTypeError,
+    Namespace,
+    RawDescriptionHelpFormatter,
+)
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
 from importlib.metadata import version as package_version
@@ -24,6 +30,7 @@ from rich.panel import Panel
 
 from . import YAML_SCHEMA, ui
 from .config import CONF
+from .digests import DIGEST_FORMAT, parse_sha256
 from .platforms import (
     SELECTION_HINT,
     Platform,
@@ -79,7 +86,10 @@ log = ui.cli_logger()
 
 @dataclass(frozen=True)
 class ConfigEditInfo:
-    """Result of ``gitnest config``: the user file that was opened and the system files below it."""
+    """Result of ``gitnest config``: the user file that was opened and the system files below it.
+
+    It reports paths only: ``CONF.edit_file()`` does not tell whether the edit was saved or cancelled.
+    """
 
     path: Path | None
     system_paths: tuple[Path, ...] = ()
@@ -141,6 +151,7 @@ def _download_summary(download: DownloadInfo) -> dict[str, Any]:
         "size": download.size,
         "reused": download.reused,
         "selection": download.selection,
+        "verification": download.verification,
     }
 
 
@@ -179,6 +190,19 @@ def _print_resolution(resolution: AssetResolution, *, yaml_output: bool) -> None
         ui.out(f"Result: ambiguous between {', '.join(report['candidates'])}. {SELECTION_HINT}")
     else:
         ui.out(f"Result: no matching asset. {SELECTION_HINT}")
+    digest = report.get("digest")
+    if digest is not None:
+        ui.out(_digest_line(digest))
+
+
+def _digest_line(digest: dict[str, Any]) -> str:
+    """Return the dry-run line naming the digest a download would be verified against."""
+    if digest["expected"] is not None:
+        source = f"{digest['source']} {digest['checksum_file']}" if digest["checksum_file"] else digest["source"]
+        return f"Digest: {digest['expected']} ({source})"
+    if digest["blocked"]:
+        return "Digest: none available; required verification would refuse the file (pass --sha256)"
+    return "Digest: none available; the file would be unverified"
 
 
 def _print_download_install(info: DownloadInstallInfo, *, yaml_output: bool) -> None:
@@ -390,6 +414,10 @@ def _list_item_line(item: ListItemInfo) -> str:
         parts.append("missing")
     if item.verified is not None:
         parts.append("verified" if item.verified else "unverified")
+    if item.verification is not None:
+        verification = item.verification
+        label = f"verified({verification.source})" if verification.verified else verification.status
+        parts.append(f"digest={escape(label)}")
     if item.programs:
         programs = ", ".join(f"{p.name} {p.version}" if p.version else p.name for p in item.programs)
         parts.append(f"program={escape(programs)}")
@@ -601,6 +629,7 @@ def _download(args: Namespace) -> None:
             pattern=pattern,
             prerelease=args.pre,
         )
+        resolution = remote.plan_digest(resolution, sha256=args.sha256, require_digest=args.require_digest)
         _print_resolution(resolution, yaml_output=args.yaml)
         return
     download = remote.download_asset(
@@ -613,6 +642,8 @@ def _download(args: Namespace) -> None:
         choose=_asset_chooser(),
         pattern=pattern,
         prerelease=args.pre,
+        sha256=args.sha256,
+        require_digest=args.require_digest,
     )
     _print_download(download, yaml_output=args.yaml)
 
@@ -665,6 +696,8 @@ def _install_download(args: Namespace) -> None:
             install_id=args.id,
             tag=args.tag,
             prerelease=args.pre,
+            sha256=args.sha256,
+            require_digest=args.require_digest,
         )
         _print_resolution(resolution, yaml_output=args.yaml)
         return
@@ -687,6 +720,8 @@ def _install_download(args: Namespace) -> None:
         tag=args.tag,
         prerelease=args.pre,
         icon=args.icon,
+        sha256=args.sha256,
+        require_digest=args.require_digest,
     )
     _print_download_install(info, yaml_output=args.yaml)
 
@@ -724,6 +759,8 @@ def _install_confirm(args: Namespace) -> None:
             repo=repo,
             tag=tag,
             origin=args.origin,
+            sha256=args.sha256,
+            require_digest=args.require_digest,
         )
         if args.yaml:
             _print_yaml(info)
@@ -749,6 +786,8 @@ def _install_confirm(args: Namespace) -> None:
         repo=repo,
         tag=tag,
         origin=args.origin,
+        sha256=args.sha256,
+        require_digest=args.require_digest,
     )
     if args.yaml:
         _print_yaml(info)
@@ -823,6 +862,8 @@ def _install(args: Namespace) -> None:
         install_id=args.id,
         origin=args.origin,
         icon=args.icon,
+        sha256=args.sha256,
+        require_digest=args.require_digest,
     )
     if isinstance(info, UpdateInfo):
         _print_update(info, yaml_output=args.yaml)
@@ -931,6 +972,41 @@ def _add_selection_args(parser: ArgumentParser, *, scope: str) -> None:
         help=f"without a tag, include pre-releases when choosing the latest release (default: newest stable; "
         f"GitLab tags such as -rc1, b2, .dev3 count as pre-releases){scope}",
     )
+
+
+def _sha256_argument(value: str) -> str:
+    """Parse ``--sha256`` with the library's rules; argparse reports a bad value as a usage error (exit 2)."""
+    try:
+        return parse_sha256(value)
+    except ValueError as exc:
+        raise ArgumentTypeError(str(exc)) from None
+
+
+def _add_digest_args(parser: ArgumentParser, *, scope: str) -> None:
+    parser.add_argument(
+        "--sha256",
+        metavar="HEX",
+        type=_sha256_argument,
+        help=f"SHA-256 digest the file must have ({DIGEST_FORMAT}); it replaces the forge digest and "
+        f"checksum files{scope}",
+    )
+    parser.add_argument(
+        "--require-digest",
+        action="store_true",
+        default=None,
+        help="fail instead of accepting a file without an expected digest (default: REQUIRE_DIGEST, false)",
+    )
+
+
+DIGEST_HELP = (
+    "Every file is verified against a SHA-256 digest before it is saved or installed:\n"
+    "--sha256 HEX, else the digest the forge publishes (GitHub, for assets uploaded since\n"
+    "June 2025), else a checksum file of the release (ASSET.sha256 or ASSET.sha256sum,\n"
+    "then SHA256SUMS, checksums.txt, *_checksums.txt). A mismatch fails and nothing is\n"
+    "installed; disagreeing or unreadable checksum files fail too. Without any digest the\n"
+    "file is unverified; --require-digest (or REQUIRE_DIGEST: true) refuses it instead.\n"
+    "Source archives and local files are verified only with --sha256."
+)
 
 
 def _parser() -> ArgumentParser:
@@ -1111,11 +1187,15 @@ def _parser() -> ArgumentParser:
             "PROVIDER is github, gitlab, or a configured custom provider. GitLab release links\n"
             "are selected by the file they deliver; --dry-run also shows their labels.\n"
             "direct (apps without a supported forge) has no downloads: download the file\n"
-            "manually and use gitnest install --untrusted --from direct/PUBLISHER/APP/VERSION PATH."
+            "manually and use gitnest install --untrusted --from direct/PUBLISHER/APP/VERSION PATH.\n\n"
+            + DIGEST_HELP
+            + "\n  gitnest download --sha256 HEX github/OWNER/REPO/v1.0.0\n"
+            "  gitnest download --dry-run --require-digest github/OWNER/REPO"
         ),
     )
     download.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
     _add_selection_args(download, scope="")
+    _add_digest_args(download, scope="")
     download.add_argument(
         "target",
         metavar="TARGET",
@@ -1225,7 +1305,14 @@ def _parser() -> ArgumentParser:
             "inactive. pipx updates replace the\n"
             "old version. --venv wheels, Windows installers, and system packages cannot be\n"
             "updated with --update PATH; install the new release with -D and confirm it.\n"
-            "APP_DIR defaults to ~/.gitnest and install records live in APP_DIR/installs.yaml."
+            "APP_DIR defaults to ~/.gitnest and install records live in APP_DIR/installs.yaml.\n\n"
+            + DIGEST_HELP
+            + "\nA reused download that fails is removed, unless an installed version uses it;\n"
+            "the error then suggests the same install -D command. A local file is always kept.\n"
+            "Handoff confirm commands carry the verified digest; records keep the file's digest\n"
+            "and verification (gitnest list). .app directories cannot be verified.\n"
+            "  gitnest install -D --require-digest github/OWNER/REPO\n"
+            "  gitnest install --untrusted --from direct/PUBLISHER/APP/1.0 --sha256 HEX ./app.AppImage"
         ),
     )
     install_parser.add_argument("--yaml", action="store_true", default=SUPPRESS, help="print structured YAML output")
@@ -1236,6 +1323,7 @@ def _parser() -> ArgumentParser:
         help="treat PATH as a release target or URL and download it into APP_DIR before installing",
     )
     _add_selection_args(install_parser, scope="; requires -D")
+    _add_digest_args(install_parser, scope="; for local files the only digest")
     install_parser.add_argument("-k", "--keep-source", action="store_true", help="keep sources; with --update also keep the directories of versions that retention removes")
     install_parser.add_argument("-u", "--untrusted", action="store_true", help="allow sources outside the downloaded layout; requires --from (not a sandbox)")
     install_parser.add_argument(
@@ -1490,6 +1578,7 @@ def _set_command_parsers(parser: ArgumentParser) -> None:
     """Record each command's own parser so unknown arguments are reported with its usage.
 
     Every command parser also accepts -q/--quiet and -v/--verbose, so they work after the command name.
+    Their default is ``SUPPRESS`` so that a command parser leaves a root-level ``-q``/``-v`` in place.
     """
     for action in parser._subparsers._group_actions if parser._subparsers else ():
         for command_parser in getattr(action, "choices", {}).values():
@@ -1527,7 +1616,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     the terminal UI (:func:`gitnest.tui.run`) and returns when the user quits it.
     """
     parser = _parser()
-    ui.configure(ui.NORMAL)
+    ui.configure(ui.NORMAL)  # errors raised before the verbosity is known are still reported
     try:
         args, extras = parser.parse_known_args(argv)
         if extras:
@@ -1538,6 +1627,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             return
         if args.command is None:
             if not args.yaml and _interactive_terminal():
+                # Lazy: commands never import Textual (a test checks that gitnest.__main__ does not).
                 from . import tui
 
                 tui.run()

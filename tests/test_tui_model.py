@@ -22,6 +22,7 @@ from tui_support import (
 )
 
 from gitnest import check_install_options, install
+from gitnest.digests import Verification, file_sha256
 from gitnest.tui import model
 from gitnest.tui.model import (
     ACTIVE,
@@ -363,3 +364,41 @@ def test_install_options_rejected_with_the_cli_messages(target, options, message
 def test_install_options_accepted() -> None:
     check_install_options("github/OWNER/REPO", ext=".zip", filters=("musl",), pipx=True, pipx_suffix="-dev")
     check_install_options("github/OWNER/REPO/v1/.zip")
+
+
+# --- verification ---------------------------------------------------------------------
+
+BLOCKED = {"source": None, "checksum_file": None, "expected": None, "required": True, "blocked": True}
+
+
+def test_required_digest_without_a_source_withholds_downloads_and_installs() -> None:
+    offer = offered_actions({**REPORT, "digest": BLOCKED}, _app(ACTIVE_V2, INSTALLED_V1), "fd.zip")
+
+    assert offer.actions == ()
+    assert "verification is required" in str(offer.notice)
+
+
+def test_required_digest_keeps_switch_available() -> None:
+    offer = offered_actions({**REPORT, "release": "v1", "digest": BLOCKED}, _app(ACTIVE_V2, INSTALLED_V1), "fd.zip")
+
+    assert offer.actions == (SWITCH,)
+    assert "installed but inactive" in str(offer.notice) and "Require digest" in str(offer.notice)
+
+
+def test_digest_line_names_the_source() -> None:
+    forge = {"source": "forge", "checksum_file": None, "expected": "a" * 64, "required": False, "blocked": False}
+    sums = {**forge, "source": "checksum-file", "checksum_file": "SHA256SUMS"}
+
+    assert model.digest_line(forge) == f"Digest: forge ({'a' * 64})"
+    assert model.digest_line(sums) == f"Digest: checksum-file SHA256SUMS ({'a' * 64})"
+    assert "would be unverified" in str(model.digest_line({**forge, "expected": None, "source": None}))
+    assert "blocks" in str(model.digest_line(BLOCKED))
+    assert model.digest_line(None) is None
+
+
+def test_versions_carry_their_verification(app_dir) -> None:
+    path = archive(app_dir, FD, "v1.0.0")
+    digest = file_sha256(path)
+    install(path, no_links=True, sha256=digest)
+
+    assert _version(_fd(app_dir), "v1.0.0").verification == Verification("verified", "user", None, digest)

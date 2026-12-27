@@ -22,11 +22,14 @@ Example::
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import logging
 import os
 import re
+import secrets
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar
 from urllib.parse import quote, unquote, urlsplit
@@ -37,6 +40,26 @@ from requests.auth import AuthBase
 from . import ui
 from .config import CONF
 from .config import app_dir as config_app_dir
+from .config import require_digest as config_require_digest
+from .digests import (
+    CHECKSUM_FILE_MAX_BYTES,
+    CHECKSUM_FILES_PER_RESOLUTION,
+    SOURCE_CHECKSUM_FILE,
+    SOURCE_FORGE,
+    SOURCE_USER,
+    ChecksumFileError,
+    DigestMismatchError,
+    DigestRequiredError,
+    ExpectedDigest,
+    Verification,
+    checksum_entries,
+    file_sha256,
+    is_release_checksum_name,
+    parse_sha256,
+    per_asset_checksum_names,
+    single_digest,
+)
+from .metadata import METADATA_FILENAME, installed_records, load_metadata
 from .platforms import (
     CHANNEL_PRERELEASE,
     CHANNEL_STABLE,
@@ -99,10 +122,12 @@ DOWNLOAD_SOURCE_ASSET = "asset"
 DOWNLOAD_SOURCE_ARCHIVE = "archive"
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 PARTIAL_SUFFIX = ".part"
-"""Suffix of a download in progress; the file is renamed to its final name once complete."""
+"""Suffix of a download in progress (``FILENAME.RANDOM.part``); the file gets its final name once verified."""
+CHECKSUM_READ_CHUNK = 64 * 1024
 ARCHIVE_EXTENSIONS = {".zip", ".tar.gz", ".tgz"}
 COMPOUND_EXTENSIONS = COMPOUND_ASSET_EXTENSIONS
-RESERVED_CONFIG_KEYS = {"APP_DIR", "BIN_DIR", "KEEP_VERSIONS", "assets", GITHUB, GITLAB, GITEA, DIRECT}
+RESERVED_CONFIG_KEYS = {"APP_DIR", "BIN_DIR", "KEEP_VERSIONS", "REQUIRE_DIGEST", "assets", GITHUB, GITLAB, GITEA, DIRECT}
+"""Top-level configuration keys that never define a custom provider, even with ``url`` and ``provider``."""
 
 
 @dataclass(frozen=True)
@@ -189,7 +214,9 @@ class AssetInfo:
 
     ``size`` is ``None`` when the provider does not report it (GitLab). ``label`` is the
     provider's display label (a GitLab link name) when it differs from ``name``.
-    ``download_url`` is the browser URL, recorded as the install origin.
+    ``download_url`` is the browser URL, recorded as the install origin. ``digest`` is the
+    lower-case SHA-256 hex digest the forge publishes for the file (GitHub, for assets
+    uploaded since June 2025), else ``None``.
     """
 
     id: int
@@ -201,6 +228,7 @@ class AssetInfo:
     updated_at: str | None
     raw: Mapping[str, Any]
     label: str | None = None
+    digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -227,6 +255,8 @@ class DownloadInfo:
 
     ``reused`` is true when an existing file was kept instead of downloaded.
     ``selection`` records the inputs used to choose the asset, when any.
+    ``verification`` is the file's SHA-256 outcome (``verified`` or ``unverified``, with its
+    computed digest); :func:`gitnest.utils.install` carries it into the install record.
     """
 
     path: Path
@@ -239,6 +269,35 @@ class DownloadInfo:
     asset: AssetInfo | None
     reused: bool = False
     selection: SelectionInputs | None = None
+    verification: Verification | None = None
+
+
+@dataclass(frozen=True)
+class DigestPlan:
+    """The digest a download would be verified against, as dry runs report it.
+
+    ``expected`` is ``None`` when the file would be unverified; ``required`` is whether
+    verification is required, so ``blocked`` means the download would fail for lack of a digest.
+    """
+
+    expected: ExpectedDigest | None
+    required: bool = False
+
+    @property
+    def blocked(self) -> bool:
+        """Whether required verification would refuse the file."""
+        return self.required and self.expected is None
+
+    def report(self) -> dict[str, Any]:
+        """Return the YAML ``digest`` mapping: ``source``, ``checksum_file``, ``expected``, ``required``, ``blocked``."""
+        expected = self.expected
+        return {
+            "source": expected.source if expected else None,
+            "checksum_file": expected.checksum_file if expected else None,
+            "expected": expected.sha256 if expected else None,
+            "required": self.required,
+            "blocked": self.blocked,
+        }
 
 
 @dataclass(frozen=True)
@@ -248,7 +307,8 @@ class AssetResolution:
     Exactly one of these describes the outcome: ``asset`` for an asset named by
     URL, ``source_url`` without ``asset`` for a source archive (requested or as a
     fallback), or ``selection`` for platform-based selection, whose candidates
-    may be zero, one, or several.
+    may be zero, one, or several. ``digest`` is the digest plan of the selected file, set by
+    :meth:`ReleaseRemote.plan_digest`; ``None`` before that and when no single file is selected.
     """
 
     release: ReleaseInfo
@@ -256,6 +316,16 @@ class AssetResolution:
     selection: SelectionResult[AssetInfo] | None = None
     asset: AssetInfo | None = None
     source_url: str | None = None
+    digest: DigestPlan | None = None
+
+    @property
+    def selected_asset(self) -> AssetInfo | None:
+        """The release asset a download would fetch without asking, ``None`` for source archives and ties."""
+        if self.asset is not None:
+            return self.asset
+        if self.source_url is None and self.selection is not None:
+            return self.selection.selected
+        return None
 
     @property
     def outcome(self) -> str:
@@ -321,6 +391,7 @@ class AssetResolution:
             "ignored_preferences": list(self.selection.ignored_preferences) if self.selection is not None else [],
             "preference_notes": list(self.selection.preference_notes) if self.selection is not None else [],
             "assets": assets,
+            "digest": self.digest.report() if self.digest is not None else None,
         }
 
 
@@ -343,6 +414,87 @@ def is_prerelease_tag(tag: str) -> bool:
     return _PRERELEASE_TAG.search(tag) is not None
 
 
+def log_verification(name: str, verification: Verification) -> None:
+    """Report ``verification`` of file ``name`` as a status line: success when verified, else a warning."""
+    if verification.verified:
+        source = f"{verification.source} {verification.checksum_file}" if verification.checksum_file else verification.source
+        log.log(ui.SUCCESS, "Verified %s (%s)", name, source)
+    elif verification.sha256 is not None:
+        log.warning("%s is unverified: no expected SHA-256 digest is available (pass --sha256 to verify it)", name)
+
+
+def _exclusive_partial(path: Path) -> tuple[Path, int]:
+    """Create a new temporary file ``PATH.RANDOM.part`` for one download; return it and its open descriptor."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    while True:
+        partial = path.with_name(f"{path.name}.{secrets.token_hex(4)}{PARTIAL_SUFFIX}")
+        try:
+            return partial, os.open(partial, flags, 0o666)
+        except FileExistsError:
+            continue
+
+
+def _publish(partial: Path, path: Path) -> None:
+    """Give the verified ``partial`` its final name ``path`` without ever replacing an existing file."""
+    try:
+        os.link(partial, path)
+    except FileExistsError:
+        raise FileExistsError(
+            errno.EEXIST,
+            f"Another download saved {path} first, so this download was discarded and that file was kept. "
+            "Rerun the command to verify and reuse it",
+            str(path),
+        ) from None
+    except OSError as exc:
+        raise OSError(
+            exc.errno,
+            f"Could not save {path}: gitnest publishes verified downloads with a hard link, which the file "
+            f"system of APP_DIR does not support ({exc.strerror or exc}). Set APP_DIR to a directory on another "
+            "file system",
+        ) from exc
+
+
+def _protected_reason(path: Path) -> str | None:
+    """Return why a reused download must be kept after a mismatch, or ``None`` when it is an unused cache entry.
+
+    Files inside the directory of an installed version (active or inactive) belong to that
+    version; unreadable install records keep every file.
+    """
+    try:
+        records = installed_records(load_metadata(config_app_dir(CONF) / METADATA_FILENAME))
+    except Exception:  # noqa: BLE001 - unknown ownership keeps the file
+        return "the install records could not be read, so gitnest cannot tell whether an installed version uses it"
+    resolved = path.resolve(strict=False)
+    for record in records:
+        if resolved.is_relative_to(record.destination.resolve(strict=False)):
+            return f"it is part of the installed version {record.repo_key} {record.tag}"
+    return None
+
+
+def _same_file(before: os.stat_result, path: Path) -> bool:
+    """Return whether ``path`` is still the file ``before`` describes (same inode, size, and modification time)."""
+    try:
+        after = path.stat()
+    except OSError:
+        return False
+    return (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) == (
+        after.st_dev,
+        after.st_ino,
+        after.st_size,
+        after.st_mtime_ns,
+    )
+
+
+def _forge_sha256(value: object) -> str | None:
+    """Return the hex digest of a forge ``digest`` field such as ``sha256:HEX``; ``None`` for other algorithms."""
+    if not isinstance(value, str) or not value.lower().startswith("sha256:"):
+        return None
+    try:
+        return parse_sha256(value)
+    except ValueError:
+        return None
+
+
 class NoReleaseError(ValueError):
     """No release fits the requested channel; ``only_prereleases`` when pre-releases exist."""
 
@@ -352,6 +504,11 @@ class NoReleaseError(ValueError):
 
 
 def _conf_roots() -> set[str]:
+    """Return the top-level configuration keys.
+
+    The ``get`` call loads the files first (``CONF`` defers loading). Confease has no public
+    listing of keys, so this reads ``_entries``; test fakes of ``CONF`` provide it too.
+    """
     CONF.get("APP_DIR")
     return {entry.key.split(".", maxsplit=1)[0] for entry in getattr(CONF, "_entries", ())}
 
@@ -660,9 +817,9 @@ class Remote:
     """A repository on a provider instance, and the parsers for URLs and release targets.
 
     Plain ``Remote`` objects name repositories on providers whose release operations gitnest
-    does not implement (``direct``, ``gitlab``, ``gitea``); :class:`ReleaseRemote`
-    subclasses add them. Build remotes with :func:`remote_for`, :meth:`parse_url`,
-    :meth:`parse_url_target`, or :meth:`parse_target`.
+    does not implement (``direct``, ``gitea``); their query methods raise
+    ``NotImplementedError``. :class:`ReleaseRemote` subclasses implement them. Build remotes
+    with :func:`remote_for`, :meth:`parse_url`, :meth:`parse_url_target`, or :meth:`parse_target`.
     """
 
     def __init__(
@@ -1099,6 +1256,7 @@ class ReleaseRemote(Remote):
         source: str,
         reuse: bool = False,
         selection: SelectionInputs | None = None,
+        expected: ExpectedDigest | None = None,
     ) -> DownloadInfo:
         owner, repo = self._repo_path()
         destination = release_dir(config_app_dir(CONF), self.name or GITHUB, owner, repo, release.tag_name)
@@ -1116,14 +1274,19 @@ class ReleaseRemote(Remote):
                     f"Existing download does not match the release asset size ({size} != {asset.size} bytes): "
                     f"{path}. Remove it and retry."
                 )
+            actual = self._verify_reused(path, expected)
             reused = True
         else:
             destination.mkdir(parents=True, exist_ok=True)
-            self._stream_to(fetch_url, path, size=asset.size if asset is not None else None, headers=fetch_headers)
+            actual = self._stream_to(
+                fetch_url, path, size=asset.size if asset is not None else None, headers=fetch_headers, expected=expected
+            )
         if reused:
             log.log(ui.SUCCESS, "Reusing downloaded %s at %s", filename, path)
         else:
             log.log(ui.SUCCESS, "Downloaded %s to %s", filename, path)
+        verification = Verification.checked(actual, expected)
+        log_verification(filename, verification)
         return DownloadInfo(
             path=path,
             source_url=source_url,
@@ -1135,34 +1298,217 @@ class ReleaseRemote(Remote):
             asset=asset,
             reused=reused,
             selection=selection,
+            verification=verification,
         )
 
-    def _stream_to(self, url: str, path: Path, *, size: int | None, headers: Mapping[str, str] | None = None) -> None:
-        """Download ``url`` to ``path`` with a progress bar; ``path`` appears only once complete.
+    def _verify_reused(self, path: Path, expected: ExpectedDigest | None) -> str:
+        """Hash a reused download and return its digest; on a mismatch remove it only when it is an unused cache entry.
 
-        Chunks go to ``path.part``, which replaces ``path`` at the end and is removed on any
-        failure or interruption, including :class:`gitnest.ui.Cancelled` when a reporter cancels the
-        download.
+        A file inside the directory of an installed version (active or inactive) is never removed,
+        and neither is a file that changed while it was hashed or whose ownership cannot be told
+        (unreadable install records); the error notes say what was kept and why.
+
+        :raises DigestMismatchError: when the file does not match ``expected``.
         """
-        partial = path.with_name(f"{path.name}{PARTIAL_SUFFIX}")
+        before = path.stat()
+        with ui.spinner(f"Verifying {path.name}"):
+            actual = file_sha256(path)
+        if expected is None or actual == expected.sha256:
+            return actual
+        error = DigestMismatchError(path.name, expected, actual)
+        reason = _protected_reason(path)
+        if reason is None and not _same_file(before, path):
+            reason = "it changed while it was verified"
+        if reason is None:
+            path.unlink(missing_ok=True)
+            error.add_note(f"Removed the cached download {path}; a rerun downloads it again.")
+        else:
+            error.add_note(f"Kept {path}: {reason}.")
+        raise error
+
+    def _stream_to(
+        self,
+        url: str,
+        path: Path,
+        *,
+        size: int | None,
+        headers: Mapping[str, str] | None = None,
+        expected: ExpectedDigest | None = None,
+    ) -> str:
+        """Download ``url`` to ``path`` with a progress bar and return the file's SHA-256 digest.
+
+        Chunks go to a temporary file of this attempt only (``FILENAME.RANDOM.part``, created
+        exclusively next to ``path``) and are hashed as they are written. The file appears at
+        ``path`` only after it matched ``expected`` (when given), through a hard link that never
+        replaces an existing file. The temporary file is removed on every exit, including
+        :class:`gitnest.ui.Cancelled` when a reporter cancels the download.
+
+        :raises DigestMismatchError: when the downloaded bytes do not match ``expected``.
+        :raises FileExistsError: when another download created ``path`` first; that file is kept.
+        :raises OSError: when the file system of ``APP_DIR`` has no hard links.
+        """
         log.debug("GET %s", url)
+        partial, descriptor = _exclusive_partial(path)
+        digest = hashlib.sha256()
         try:
-            with self._request(url, headers=headers, stream=True) as response:
+            with os.fdopen(descriptor, "wb") as file, self._request(url, headers=headers, stream=True) as response:
                 response.raise_for_status()
                 length = response.headers.get("Content-Length")
                 total = int(length) if length and length.isdigit() else size or None
-                with partial.open("wb") as file, ui.progress_bytes(path.name, total, cancellable=True) as advance:
+                with ui.progress_bytes(path.name, total, cancellable=True) as advance:
                     for chunk in response.iter_content(DOWNLOAD_CHUNK_SIZE):
                         file.write(chunk)
+                        digest.update(chunk)
                         advance(len(chunk))
-            os.replace(partial, path)
-        except BaseException:
+            actual = digest.hexdigest()
+            if expected is not None and actual != expected.sha256:
+                raise DigestMismatchError(path.name, expected, actual)
+            _publish(partial, path)
+        finally:
             partial.unlink(missing_ok=True)
-            raise
         log.debug("Wrote %s", path)
+        return actual
+
+    def _read_checksum_file(self, asset: AssetInfo) -> str:
+        """Return the text of checksum file ``asset``, read into memory (never saved).
+
+        It is requested like any asset (same credentials rules) and read up to
+        :data:`~gitnest.digests.CHECKSUM_FILE_MAX_BYTES` decoded bytes.
+
+        :raises requests.RequestException: for HTTP, connection, and timeout errors, with a note
+            naming the checksum file.
+        :raises ChecksumFileError: when it is larger than the limit or not UTF-8 text.
+        """
+        url, headers = self._asset_request(asset)
+        log.debug("GET %s", url)
+        data = bytearray()
+        try:
+            with ui.spinner(f"Reading {asset.name}"), self._request(url, headers=headers, stream=True) as response:
+                response.raise_for_status()
+                for chunk in response.iter_content(CHECKSUM_READ_CHUNK):
+                    data.extend(chunk)
+                    if len(data) > CHECKSUM_FILE_MAX_BYTES:
+                        raise ChecksumFileError(
+                            f"Checksum file {asset.name} is larger than {CHECKSUM_FILE_MAX_BYTES // 1024 // 1024} MiB, "
+                            "so gitnest does not read it. Pass --sha256 with the digest you trust."
+                        )
+        except requests.RequestException as exc:
+            exc.add_note(
+                f"Could not read the checksum file {asset.name} of this release. Retry later, or pass --sha256 "
+                "with the digest you trust."
+            )
+            raise
+        try:
+            return bytes(data).decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ChecksumFileError(
+                f"Checksum file {asset.name} is not UTF-8 text. Pass --sha256 with the digest you trust."
+            ) from exc
+
+    def _checksum_digest(self, release: ReleaseInfo, target: AssetInfo) -> ExpectedDigest | None:
+        """Return the digest the release's checksum files list for ``target``, or ``None``.
+
+        Per-asset files come first; release-wide files are read only when no per-asset file
+        lists ``target``. Every file of the consulted group is read before a digest is accepted.
+
+        :raises DigestConflictError: when the files of one group list different digests.
+        :raises ChecksumFileError: when the files to read exceed the per-resolution budget, or one
+            cannot be used.
+        """
+        by_name = {item.name: item for item in release.assets}
+        per_asset_names = per_asset_checksum_names(target.name)
+        per_asset = [by_name[name] for name in per_asset_names if name in by_name]
+        release_wide = [
+            item
+            for item in release.assets
+            if item.name != target.name and item.name not in per_asset_names and is_release_checksum_name(item.name)
+        ]
+        read = 0
+        for group, is_per_asset in ((per_asset, True), (release_wide, False)):
+            if not group:
+                continue
+            if read + len(group) > CHECKSUM_FILES_PER_RESOLUTION:
+                names = ", ".join(item.name for item in group)
+                raise ChecksumFileError(
+                    f"Verifying {target.name} would read {read + len(group)} checksum files ({names}), more than the "
+                    f"{CHECKSUM_FILES_PER_RESOLUTION} gitnest reads for one file. Pass --sha256 with the digest you trust."
+                )
+            read += len(group)
+            entries = [
+                (item.name, digest)
+                for item in group
+                for digest in checksum_entries(self._read_checksum_file(item), target.name, per_asset=is_per_asset)
+            ]
+            found = single_digest(target.name, entries)
+            if found is not None:
+                return ExpectedDigest(found[1], SOURCE_CHECKSUM_FILE, found[0])
+        return None
+
+    def expected_digest(
+        self, resolution: AssetResolution, asset: AssetInfo | None = None, *, sha256: str | None = None
+    ) -> ExpectedDigest | None:
+        """Return the SHA-256 digest a download of ``resolution`` must match, or ``None`` when it would be unverified.
+
+        Sources, first available wins: ``sha256`` (``--sha256``; a warning notes when the forge
+        publishes another digest), the forge digest of the asset (:attr:`AssetInfo.digest`), the
+        per-asset checksum files ``ASSET.sha256`` and ``ASSET.sha256sum``, then the release-wide
+        checksum files (see :func:`gitnest.digests.is_release_checksum_name`). Checksum files are
+        read into memory, at most :data:`~gitnest.digests.CHECKSUM_FILES_PER_RESOLUTION` files of
+        up to 1 MiB. Source archives have only ``sha256``.
+
+        :param asset: the asset to verify; ``None`` uses the resolution's selected asset (none for
+            source archives and unresolved ties).
+        :param sha256: a digest the caller trusts (:func:`gitnest.digests.parse_sha256` format).
+        :raises ValueError: for a malformed ``sha256``.
+        :raises DigestConflictError: when checksum files disagree.
+        :raises ChecksumFileError: when a checksum file is too large or not UTF-8, or too many apply.
+        :raises requests.RequestException: when a checksum file cannot be fetched, also without
+            required verification.
+        """
+        user = parse_sha256(sha256) if sha256 is not None else None
+        target = asset if asset is not None else resolution.selected_asset
+        if user is not None:
+            if target is not None and target.digest is not None and target.digest != user:
+                log.warning(
+                    "The forge publishes another digest for %s (%s); verifying against --sha256 %s.",
+                    target.name,
+                    target.digest,
+                    user,
+                )
+            return ExpectedDigest(user, SOURCE_USER)
+        if target is None:
+            return None
+        if target.digest is not None:
+            return ExpectedDigest(target.digest, SOURCE_FORGE)
+        return self._checksum_digest(resolution.release, target)
+
+    def plan_digest(
+        self,
+        resolution: AssetResolution,
+        asset: AssetInfo | None = None,
+        *,
+        sha256: str | None = None,
+        require_digest: bool | None = None,
+    ) -> AssetResolution:
+        """Return ``resolution`` with :attr:`AssetResolution.digest` set, as dry runs report it.
+
+        Reads checksum files into memory like :meth:`expected_digest`, never the file itself.
+        ``asset`` picks one of tied candidates; without it, ties and no-match results are
+        returned unchanged (no single file to verify). ``require_digest`` ``None`` reads
+        ``REQUIRE_DIGEST``.
+        """
+        required = config_require_digest(CONF) if require_digest is None else require_digest
+        if asset is None and resolution.selected_asset is None and resolution.source_url is None:
+            return resolution
+        expected = self.expected_digest(resolution, asset, sha256=sha256)
+        return replace(resolution, digest=DigestPlan(expected, required))
 
     def _release_for(self, tag: str | None, prerelease: bool = False) -> ReleaseInfo:
-        """Return release ``tag``, else the latest release of the channel (see :meth:`get_latest_release`)."""
+        """Return release ``tag``, else the latest release of the channel (see :meth:`get_latest_release`).
+
+        GitHub's ``/releases/latest`` answers 404 both without releases and when every release is
+        a pre-release, so a 404 costs one release listing to tell the two apart in the message.
+        """
         if tag is not None:
             return self.get_release(tag)
         try:
@@ -1225,6 +1571,7 @@ class ReleaseRemote(Remote):
             target,
             ext=normalized_ext,
             filters=filters,
+            # The running Python can only judge wheels for this machine.
             check_interpreter=is_host,
             preferences=preferences if preferences is not None else load_preferences(target.os, CONF),
             package_kinds=host_package_kinds() if is_host or install_packages else None,
@@ -1267,8 +1614,17 @@ class ReleaseRemote(Remote):
         install_packages: bool = False,
         pattern: str | None = None,
         prerelease: bool = False,
+        sha256: str | None = None,
+        require_digest: bool | None = None,
     ) -> DownloadInfo:
         """Download a release asset or source archive into ``APP_DIR/provider/owner/repo/tag/filename``.
+
+        The file is verified against the expected SHA-256 digest (see :meth:`expected_digest`),
+        which is resolved after selection and before anything is downloaded. A new download
+        appears under its final name only once it matched; a reused file is hashed again and, on
+        a mismatch, removed only when no installed version uses its directory. Without an
+        expected digest the file is unverified. :attr:`DownloadInfo.verification` reports the
+        outcome.
 
         :param tag: exact release tag; ``None`` uses the latest release.
         :param ext: asset kind such as ``.tar.gz``, ``.zip``, or ``.whl``; narrows selection.
@@ -1292,7 +1648,16 @@ class ReleaseRemote(Remote):
             combined with ``filename`` or ``source_archive``.
         :param prerelease: without ``tag``, include pre-releases when choosing the latest
             release (the ``prerelease`` channel); explicit tags ignore it.
+        :param sha256: digest the file must have (``--sha256``); it replaces the forge digest
+            and checksum files. Validated before any request.
+        :param require_digest: fail when no expected digest exists; ``None`` reads ``REQUIRE_DIGEST``.
+        :raises ValueError: for a malformed ``sha256`` or an invalid ``REQUIRE_DIGEST``.
+        :raises DigestRequiredError: when verification is required and no digest exists; nothing is downloaded.
+        :raises DigestConflictError: when checksum files disagree; nothing is downloaded.
+        :raises DigestMismatchError: when the file does not match; a reused file that no installed version uses is removed.
         """
+        user = parse_sha256(sha256) if sha256 is not None else None
+        required = config_require_digest(CONF) if require_digest is None else require_digest
         resolution = self.resolve_asset(
             tag,
             ext,
@@ -1309,17 +1674,22 @@ class ReleaseRemote(Remote):
         if resolution.asset is None and resolution.source_url is not None:
             if resolution.inputs.ext is None:
                 raise RuntimeError("Source archive resolution has no extension")
+            archive_name = self._filename_from_url(resolution.source_url)
+            archive_digest = ExpectedDigest(user, SOURCE_USER) if user is not None else None
+            if required and archive_digest is None:
+                raise DigestRequiredError(archive_name, "source archives have no published digest")
             fetch_url, fetch_headers = self._source_archive_request(resolution.release, resolution.inputs.ext)
             return self._download_to_app_dir(
                 source_url=resolution.source_url,
                 fetch_url=fetch_url,
                 fetch_headers=fetch_headers,
-                filename=self._filename_from_url(resolution.source_url),
+                filename=archive_name,
                 release=resolution.release,
                 asset=None,
                 source=DOWNLOAD_SOURCE_ARCHIVE,
                 reuse=reuse,
                 selection=resolution.inputs,
+                expected=archive_digest,
             )
 
         if resolution.asset is not None:
@@ -1332,6 +1702,9 @@ class ReleaseRemote(Remote):
                 log.info("Selected %s for %s", asset.name, target)
         else:
             raise RuntimeError("Asset resolution produced no outcome")
+        expected = self.expected_digest(resolution, asset, sha256=user)
+        if required and expected is None:
+            raise DigestRequiredError(asset.name)
         fetch_url, fetch_headers = self._asset_request(asset)
         return self._download_to_app_dir(
             source_url=asset.download_url,
@@ -1343,6 +1716,7 @@ class ReleaseRemote(Remote):
             source=DOWNLOAD_SOURCE_ASSET,
             reuse=reuse,
             selection=resolution.inputs,
+            expected=expected,
         )
 
 
@@ -1452,6 +1826,7 @@ class Github(ReleaseRemote):
             created_at=str(asset["created_at"]) if asset.get("created_at") is not None else None,
             updated_at=str(asset["updated_at"]) if asset.get("updated_at") is not None else None,
             raw=asset,
+            digest=_forge_sha256(asset.get("digest")),
         )
 
     @classmethod
@@ -1490,6 +1865,10 @@ class Github(ReleaseRemote):
         return f"{self._repo_api()}/{kind}/refs/tags/{tag}", {"Accept": self.API_ACCEPT or "*/*"}
 
     def _asset_request(self, asset: AssetInfo) -> tuple[str, Mapping[str, str]]:
+        """Fetch through the API asset URL (raw ``url``), which takes the token, unlike ``browser_download_url``.
+
+        ``Accept: application/octet-stream`` makes the API serve the file instead of its metadata.
+        """
         return str(asset.raw["url"]), {"Accept": "application/octet-stream"}
 
     def track_commit(self, *commit_ids: str) -> list[CommitInfo]:

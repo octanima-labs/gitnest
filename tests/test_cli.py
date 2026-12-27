@@ -1,25 +1,54 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import subprocess
-import zipfile
 import sys
+import zipfile
 from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import requests
+import responses
 import yaml
 
-from gitnest import YAML_SCHEMA
+from gitnest import YAML_SCHEMA, platforms
 from gitnest import __main__ as cli
-from gitnest import platforms
+from gitnest.digests import (
+    DigestConflictError,
+    DigestMismatchError,
+    DigestRequiredError,
+    ExpectedDigest,
+    Verification,
+)
 from gitnest.platforms import Platform, SelectionInputs, select_assets
-from gitnest.remotes import AssetInfo, AssetResolution, CommitInfo, DownloadInfo, Github, ReleaseInfo, TagInfo
-from gitnest.utils import DownloadInstallInfo, EnsurePathInfo, HandoffInfo, InstallInfo, UninstallInfo, UpdateInfo
-from gitnest.utils import RemovedVersionInfo, SwitchInfo
-from gitnest.utils import AppListInfo, ListItemInfo, OwnerListInfo, ProviderListInfo, RepoListInfo, TagListInfo
+from gitnest.remotes import (
+    AssetInfo,
+    AssetResolution,
+    CommitInfo,
+    DownloadInfo,
+    Github,
+    ReleaseInfo,
+    TagInfo,
+)
+from gitnest.utils import (
+    AppListInfo,
+    DownloadInstallInfo,
+    EnsurePathInfo,
+    HandoffInfo,
+    InstallInfo,
+    ListItemInfo,
+    OwnerListInfo,
+    ProviderListInfo,
+    RemovedVersionInfo,
+    RepoListInfo,
+    SwitchInfo,
+    TagListInfo,
+    UninstallInfo,
+    UpdateInfo,
+)
 
 # Level prefixes of status messages on stderr (tuning's default symbols).
 INFO = "[*]"
@@ -616,6 +645,7 @@ def test_download_dry_run_prints_report_without_downloading(monkeypatch, capsys)
         "  selected   tool.tar.gz\n"
         "  excluded   tool-darwin-arm64.tar.gz (built for macos)\n"
         "Result: selected tool.tar.gz\n"
+        "Digest: none available; the file would be unverified\n"
     )
 
 
@@ -661,6 +691,8 @@ def test_install_command_uses_keep_source(monkeypatch, capsys, tmp_path) -> None
         install_id: str | None,
         origin: str | None = None,
         icon: str | None = None,
+        sha256: str | None = None,
+        require_digest: bool | None = None,
     ) -> InstallInfo:
         called["path"] = path
         called["keep_source"] = keep_source
@@ -737,6 +769,8 @@ def test_install_command_passes_untrusted_context(monkeypatch, tmp_path) -> None
         install_id: str | None,
         origin: str | None = None,
         icon: str | None = None,
+        sha256: str | None = None,
+        require_digest: bool | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -820,6 +854,8 @@ def test_install_command_passes_link_specs(monkeypatch, tmp_path) -> None:
         install_id: str | None,
         origin: str | None = None,
         icon: str | None = None,
+        sha256: str | None = None,
+        require_digest: bool | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -893,6 +929,8 @@ def test_install_command_passes_no_links(monkeypatch, tmp_path) -> None:
         install_id: str | None,
         origin: str | None = None,
         icon: str | None = None,
+        sha256: str | None = None,
+        require_digest: bool | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -957,6 +995,8 @@ def test_install_command_passes_venv(monkeypatch, tmp_path) -> None:
         install_id: str | None,
         origin: str | None = None,
         icon: str | None = None,
+        sha256: str | None = None,
+        require_digest: bool | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -1017,6 +1057,8 @@ def test_install_command_passes_pipx_options(monkeypatch, tmp_path) -> None:
         install_id: str | None,
         origin: str | None = None,
         icon: str | None = None,
+        sha256: str | None = None,
+        require_digest: bool | None = None,
     ) -> InstallInfo:
         called.update(
             {
@@ -1182,6 +1224,8 @@ def test_install_update_command_passes_update_options(monkeypatch, capsys, tmp_p
         install_id: str | None,
         origin: str | None = None,
         icon: str | None = None,
+        sha256: str | None = None,
+        require_digest: bool | None = None,
     ) -> UpdateInfo:
         called.update(
             {
@@ -1499,6 +1543,7 @@ def test_list_command_prints_grouped_yaml(monkeypatch, capsys, tmp_path) -> None
                                                 "active": False,
                                                 "verified": None,
                                                 "programs": [],
+                                                "verification": None,
                                             }
                                         ],
                                     }
@@ -1880,6 +1925,7 @@ def test_install_confirm_prints_result(monkeypatch, capsys, tmp_path) -> None:
     assert called == {
         "path": "app_1.2.0_amd64.deb", "keep_source": True, "untrusted": False,
         "provider": None, "owner": None, "repo": None, "tag": None, "origin": None,
+        "sha256": None, "require_digest": None,
     }
     assert capsys.readouterr().err == f"{SUCCESS} Confirmed apt package app 1.2.0 into {tmp_path / 'dest'}\n"
 
@@ -2835,3 +2881,158 @@ def test_switch_help_describes_bare_executables(capsys) -> None:
     out = " ".join(capsys.readouterr().out.split())
     assert "AppImages, bare executables, and standalone .exe files can switch" in out
     assert "switching to one removes the app's shortcuts" in out
+
+
+# --- SHA-256 verification --------------------------------------------------------------
+
+
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["download", "--sha256", "1234", "github/apple/swift-protobuf"],
+        ["install", "-D", "--sha256", "zz" * 32, "github/apple/swift-protobuf"],
+        ["install", "--sha256", "sha512:" + "a" * 64, "app.tar.gz"],
+        ["install", "--confirm", "--sha256", "1234", "app_1.2.0_amd64.deb"],
+    ],
+)
+@responses.activate
+def test_malformed_sha256_is_a_usage_error_before_any_request(argv, capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "argument --sha256: Invalid SHA-256 digest" in err
+    assert "64 hexadecimal characters, optionally prefixed with sha256:" in err
+    assert len(responses.calls) == 0
+
+
+def test_digest_options_are_passed_and_require_digest_needs_no_download_flag(monkeypatch, capsys, tmp_path) -> None:
+    called: dict[str, object] = {}
+
+    def fake_install(path, **kwargs):
+        called.update(kwargs)
+        return InstallInfo(source_path=Path(path), destination=tmp_path, extracted_paths=(), kind="archive")
+
+    monkeypatch.setattr(cli, "install", fake_install)
+    digest = "AB" * 32
+
+    cli.main(["install", "--require-digest", "--sha256", f"sha256:{digest}", "app.tar.gz"])
+
+    assert (called["sha256"], called["require_digest"]) == (digest.lower(), True)
+    cli.main(["install", "app.tar.gz"])
+    assert (called["sha256"], called["require_digest"]) == (None, None)  # None reads REQUIRE_DIGEST
+
+
+def test_download_and_install_help_describe_verification(capsys) -> None:
+    for command in ("download", "install"):
+        with pytest.raises(SystemExit):
+            cli.main([command, "--help"])
+        out = capsys.readouterr().out
+        assert "--sha256 HEX" in out and "--require-digest" in out
+        assert "June 2025" in out and "SHA256SUMS" in out and "REQUIRE_DIGEST" in out
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (
+            DigestRequiredError("tool.tar.gz"),
+            "No SHA-256 digest is available for tool.tar.gz",
+        ),
+        (
+            DigestConflictError("tool.tar.gz", [("SHA256SUMS", "a" * 64), ("checksums.txt", "b" * 64)]),
+            f"Checksum files disagree about tool.tar.gz (SHA256SUMS: {'a' * 64}, checksums.txt: {'b' * 64})",
+        ),
+        (
+            DigestMismatchError("tool.tar.gz", ExpectedDigest("a" * 64, "forge"), "b" * 64),
+            f"SHA-256 mismatch for tool.tar.gz: expected {'a' * 64} (forge), got {'b' * 64}",
+        ),
+    ],
+)
+def test_verification_failures_exit_1_with_empty_stdout(monkeypatch, capsys, error, message) -> None:
+    def failing(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(cli, "install_from_url", failing)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["install", "-D", "--yaml", "github/apple/swift-protobuf"])
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"{ERROR} {message}" in captured.err
+
+
+@responses.activate
+def test_download_reports_the_verification(monkeypatch, capsys, tmp_path) -> None:
+    monkeypatch.setattr("gitnest.remotes.CONF", _Conf({"APP_DIR": str(tmp_path)}))
+    api = "https://api.github.com/repos/apple/swift-protobuf"
+    asset = {
+        "id": 1, "name": "tool.tar.gz", "size": 4, "browser_download_url": "https://example.test/tool.tar.gz",
+        "url": f"{api}/releases/assets/1", "content_type": None, "created_at": None, "updated_at": None,
+        "digest": f"sha256:{hashlib.sha256(b'data').hexdigest()}",
+    }
+    release = {
+        "id": 1, "tag_name": "v1.0.0", "name": None, "html_url": "https://github.com/apple/swift-protobuf/releases/v1.0.0",
+        "created_at": None, "published_at": None, "draft": False, "prerelease": False, "assets": [asset],
+    }
+    responses.get(f"{api}/releases/tags/v1.0.0", json=release)
+    responses.get(f"{api}/releases/assets/1", body=b"data")
+
+    cli.main(["download", "--yaml", "https://github.com/apple/swift-protobuf/releases/download/v1.0.0/tool.tar.gz"])
+
+    captured = capsys.readouterr()
+    document = yaml.safe_load(captured.out)
+    assert document["verification"] == {
+        "status": "verified", "source": "forge", "checksum_file": None, "sha256": hashlib.sha256(b"data").hexdigest(),
+    }
+    assert document["asset"]["digest"] == hashlib.sha256(b"data").hexdigest()
+    assert f"{SUCCESS} Verified tool.tar.gz (forge)" in captured.err
+
+
+def test_dry_run_reports_the_digest_line(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(Github, "resolve_asset", lambda self, *args, **kwargs: _resolution())
+
+    cli.main(["download", "--dry-run", "--sha256", "c" * 64, "github/apple/swift-protobuf"])
+
+    assert f"Digest: {'c' * 64} (user)" in capsys.readouterr().out
+    cli.main(["download", "--dry-run", "--yaml", "--require-digest", "github/apple/swift-protobuf"])
+    assert yaml.safe_load(capsys.readouterr().out)["digest"] == {
+        "source": None, "checksum_file": None, "expected": None, "required": True, "blocked": True,
+    }
+
+
+def test_list_shows_the_verification_of_installed_versions(monkeypatch, capsys, tmp_path) -> None:
+    def item(install_id: str, verification: Verification | None) -> ListItemInfo:
+        return ListItemInfo(
+            name="1.2", kind="archive", path=tmp_path, installed=True, install_id=install_id, verification=verification
+        )
+
+    tag = TagListInfo(
+        name="1.2",
+        path=tmp_path,
+        items=(
+            item("a", Verification("verified", "checksum-file", "SHA256SUMS", "a" * 64)),
+            item("b", Verification("unverified", sha256="b" * 64)),
+            item("c", Verification("unknown")),
+        ),
+    )
+    repos = (RepoListInfo(owner="acme", name="tool", tags=(tag,)),)
+    info = AppListInfo(
+        app_dir=tmp_path,
+        installed_only=True,
+        providers=(ProviderListInfo(name="github", owners=(OwnerListInfo(name="acme", repos=repos),)),),
+    )
+    monkeypatch.setattr(cli, "list_apps", lambda *, installed: info)
+    monkeypatch.setenv("COLUMNS", "200")
+
+    cli.main(["list", "--installed"])
+
+    out = capsys.readouterr().out
+    assert "digest=verified(checksum-file)" in out
+    assert "digest=unverified" in out
+    assert "digest=unknown" in out

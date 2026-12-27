@@ -4,6 +4,9 @@ gitnest never installs or removes system packages itself. It builds copy-paste
 commands that pair the privileged package manager step with a gitnest
 confirmation, and it reads package state through the distribution's own
 read-only tools (``dpkg-deb``/``dpkg-query`` or ``rpm``).
+
+Handoffs exist only on Linux, so commands are POSIX shell lines quoted with
+:func:`shlex.quote` (Windows installer handoffs in :mod:`gitnest.installers` are PowerShell).
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ MANAGER_ZYPPER = "zypper"
 FAMILY_MANAGERS = {FAMILY_DEBIAN: MANAGER_APT, FAMILY_FEDORA: MANAGER_DNF, FAMILY_SUSE: MANAGER_ZYPPER}
 MANAGER_KINDS = {MANAGER_APT: ".deb", MANAGER_DNF: ".rpm", MANAGER_ZYPPER: ".rpm"}
 _RPM_VERSION_FORMAT = "%{EPOCHNUM}:%{VERSION}-%{RELEASE}"
+"""Includes the epoch so file and database versions compare as exact strings, as ``dpkg`` ``Version`` fields do."""
 
 
 @dataclass(frozen=True)
@@ -42,6 +46,10 @@ class PackageInfo:
 
 
 def _run(command: list[str]) -> tuple[int, str, str]:
+    """Run a read-only package query; every subprocess of this module goes through here.
+
+    :raises ValueError: when the tool cannot start (for example ``dpkg-deb`` is not installed).
+    """
     try:
         result = subprocess.run(command, capture_output=True, text=True, check=False)
     except OSError as exc:
@@ -119,26 +127,33 @@ def remove_command(manager: str, name: str) -> str:
     return f"sudo {manager} remove {shlex.quote(name)}"
 
 
-def confirm_install_command(path: str | Path, context: str | None = None, *, origin: str | None = None) -> str:
+def confirm_install_command(
+    path: str | Path, context: str | None = None, *, origin: str | None = None, sha256: str | None = None
+) -> str:
     """Return the ``gitnest install --confirm`` command for ``path``.
 
     ``context`` is the ``PROVIDER/OWNER/REPO/TAG`` release target for sources outside
     the downloaded layout; it is passed with ``--untrusted --from``. ``origin`` (the
     download URL) is passed with ``--origin`` so the confirmed record keeps it.
+    ``sha256`` (the verified digest) is passed with ``--sha256``, so the confirmation
+    hashes the file again and records it as verified.
     """
     options = ["--confirm"]
     if context is not None:
         options += ["--untrusted", "--from", shlex.quote(context)]
     if origin is not None:
         options += ["--origin", shlex.quote(origin)]
+    if sha256 is not None:
+        options += ["--sha256", sha256]
     return f"gitnest install {' '.join(options)} {shlex.quote(str(Path(path).absolute()))}"
 
 
 def install_handoff_command(
-    manager: str, path: str | Path, context: str | None = None, *, origin: str | None = None
+    manager: str, path: str | Path, context: str | None = None, *, origin: str | None = None, sha256: str | None = None
 ) -> str:
     """Return ``<install> && <confirm>`` so the confirmation runs only if the install succeeds."""
-    return f"{install_command(manager, path)} && {confirm_install_command(path, context, origin=origin)}"
+    confirm = confirm_install_command(path, context, origin=origin, sha256=sha256)
+    return f"{install_command(manager, path)} && {confirm}"
 
 
 def confirm_uninstall_command(repo_key: str, install_id: str) -> str:

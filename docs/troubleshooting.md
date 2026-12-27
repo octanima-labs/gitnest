@@ -30,6 +30,37 @@ download is kept. Pick another asset with `--ext`, `--asset-name`, or a pattern;
 program built for another architecture that runs here through emulation, pass
 `--ignore-platform`.
 
+**"SHA-256 mismatch for FILE: expected ... (SOURCE), got ...".** The file differs from the
+digest named in parentheses (`user`, `forge`, or `checksum-file NAME`), so nothing was
+installed. A new download is discarded; a reused one is removed unless an installed
+version uses it (the error says which). Rerun the suggested `gitnest install -D` command:
+a corrupted or truncated download is fetched again. If it fails again, the published
+file and its digest disagree; report it to the publisher. For a local file, check the
+digest you passed with `--sha256`; your file is kept. See
+[Verifying downloads](installing.md#verifying-downloads).
+
+**"Checksum files disagree about FILE".** Two checksum files of the release (or one file
+listing it twice) give different hashes, so gitnest cannot tell which one is right and
+downloads nothing. Compare them on the release page and pass the digest you trust with
+`--sha256`.
+
+**"No SHA-256 digest is available for FILE ... verification is required".**
+`--require-digest` or `REQUIRE_DIGEST: true` is in effect, and the release publishes no
+forge digest (assets uploaded before June 2025) and no checksum file listing the file, or
+the file is a source archive or a local file. Pass `--sha256` with a digest from a source
+you trust, or run once without required verification.
+
+**"Could not read the checksum file ..." or "Checksum file ... is larger than 1 MiB".**
+The release publishes checksum files, but one could not be used, so gitnest refuses to
+install unverified even without `--require-digest`. Retry later, or pass `--sha256`.
+
+**"Another download saved FILE first".** Two gitnest runs downloaded the same file at
+once. The first one's file was kept; rerun the command to verify and reuse it.
+
+**"Could not save FILE: gitnest publishes verified downloads with a hard link".** `APP_DIR`
+is on a file system without hard links (FAT, exFAT, some network shares). Set `APP_DIR` to a
+directory on another file system with `gitnest config`.
+
 **"no matches found" from zsh.** Quote release targets that contain `*`, `?`, or `[`
 so the shell passes them to gitnest unchanged.
 

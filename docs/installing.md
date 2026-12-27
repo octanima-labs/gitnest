@@ -24,11 +24,88 @@ gitnest install --update -D github/OWNER/REPO                          # upgrade
 
 `-D` cannot be combined with `--untrusted` or `--from`, and `--tag` is accepted only with `--update` (to pick the installed version whose settings carry over): the version comes from the target. Selection options and `--dry-run` require `-D`. Passing a URL, or a release target that is not an existing local path, without `-D` fails with a hint. Commit URLs are rejected. "Latest" means the newest stable release, or with `--pre` the newest release including pre-releases (see [Release channels](downloads.md#release-channels)); repositories without releases fail with a message suggesting a target with a tag, and repositories with only pre-releases suggest `--pre`.
 
-An already downloaded file is reused when its size matches the release asset; a size mismatch fails and names the file. If the install fails after the download, the file is kept and the error shows the `gitnest install PATH` command to retry (repeating `--pipx`, `--suffix`, and `--venv`).
+An already downloaded file is reused when its size matches the release asset and it passes [verification](#verifying-downloads) again; a size mismatch fails and names the file. If the install fails after the download, the file is kept and the error shows the `gitnest install PATH` command to retry (repeating `--pipx`, `--suffix`, and `--venv`, and `--sha256` with the verified digest when the download was verified).
 
 An install that records nothing fails: when pip or pipx exits with an error (or cannot start), gitnest exits `1`, prints no `--yaml` document, names the command and its exit code, keeps the source, and writes no record. A failed pipx update also says that the previous version was already removed. Handoffs of system packages and Windows installers are not failures: they exit `0`.
 
 `--update -D` resolves the target release first and fails without downloading when that tag is already installed (when that version is installed but inactive, the error suggests `gitnest switch NAME TAG`). The new version is installed beside the old one and becomes active (see [Installed versions](#installed-versions)). It reuses the OS, architecture, libc, extension, `--asset-name` filters, and pattern recorded by the active version's `-D` install (or the version given with `--tag`/`--id`) unless you pass new selection options or a selector, which replace the recorded set. It also keeps the kind of the installed file (for example an AppImage stays an AppImage), even if your preferences changed since; pass `--ext`, an extension selector, or a pattern ending in an extension to switch kinds. A pattern that contains the version (`*1.2.0*`) will not match the next release, so prefer version-free patterns. If the new release no longer has that kind, the update fails before downloading. Install records created by `-D` store these selection inputs and the source URL or target; they appear in `gitnest list --installed --yaml`.
+
+## Verifying downloads
+
+gitnest checks that every file it saves or installs is byte for byte the file the
+publisher released. It computes the file's SHA-256 digest and compares it with the
+first expected digest available, in this order:
+
+1. **`--sha256 HEX`** (`user`): a digest you trust, 64 hexadecimal characters in any
+   case, optionally prefixed with `sha256:`. It replaces every other source; when the
+   forge publishes another digest, gitnest warns and still uses yours.
+2. **The forge digest** (`forge`): GitHub publishes a SHA-256 digest for every release
+   asset uploaded since June 2025. GitLab release links have none.
+3. **Checksum files of the release** (`checksum-file`): first the per-asset files
+   `ASSET.sha256` and `ASSET.sha256sum`, then release-wide files whose name contains
+   `sha256sums` or `checksums` in any case (`SHA256SUMS`, `sha256sums.txt`,
+   `checksums.txt`, goreleaser's `tool_1.0_checksums.txt`, HashiCorp's
+   `terraform_1.9.0_SHA256SUMS`). Signatures and certificates (`.sig`, `.asc`,
+   `.minisig`, `.pem`, `.crt`, `.cert`, `.sigstore`, `.sigstore.json`) are never read
+   as checksum files. gitnest reads GNU lines (`HASH  NAME`, `HASH *NAME`), BSD lines
+   (`SHA256 (NAME) = HASH`), and per-asset files that hold only the hash; names match
+   exactly after a leading `*` or `./`, and SHA-512 or MD5 lines are ignored.
+
+Without any of them the file is **unverified**: gitnest installs it, warns, and records
+that. `--require-digest`, or `REQUIRE_DIGEST: true` in the
+[configuration](configuration.md), refuses such a file before anything is downloaded
+or installed. Source archives (`/archive/refs/tags/TAG.zip`, `.tar.gz` fallbacks) have
+no published digest: only `--sha256` verifies them.
+
+```sh
+gitnest install -D github/OWNER/REPO                          # forge digest or checksum file
+gitnest install -D --require-digest github/OWNER/REPO         # refuse unverifiable files
+gitnest download --sha256 HEX github/OWNER/REPO/v1.0.0/.zip   # a source archive you checked
+gitnest install --untrusted --from direct/PUBLISHER/APP/1.0 --sha256 HEX ./app.AppImage
+```
+
+- **Checksum files are read, not saved.** gitnest fetches them into memory with the same
+  credentials as assets, at most 1 MiB each and 8 per file it verifies. A conflict fails
+  before the download: two per-asset files, or release-wide files, that list different
+  hashes for the file (including one file listing it twice). A per-asset file that lists
+  the file wins over release-wide files, which are then not read. A checksum file that
+  cannot be read (an HTTP error, a timeout, more than 1 MiB, not UTF-8 text), or more
+  than 8 applicable files, also fails, even without `--require-digest`: gitnest does not
+  silently install unverified when a release publishes checksums. A file that lists other
+  names only lets gitnest try the next group. Pass `--sha256` to go ahead.
+- **What checksum files protect against.** They come from the same release as the file,
+  so they catch corruption and tampering on mirrors and download hosts, not a compromised
+  release. The forge digest is computed by the forge at upload. Signatures and
+  attestations (Sigstore, GPG, SLSA) are not checked.
+- **Mismatches install nothing.** A new download is written to a temporary file of its
+  own (`FILENAME.RANDOM.part`), hashed while it downloads, and given its final name only
+  when it matches, with a hard link that never replaces an existing file. If another
+  download saved the same file first, this one fails and keeps that file; rerun to verify
+  and reuse it. `APP_DIR` must be on a file system with hard links (not FAT or exFAT).
+  A reused download is hashed again: on a mismatch it is removed when no installed
+  version uses its directory, so a rerun downloads it again, and kept otherwise (for
+  example an installed AppImage, whose launchers keep working); the error says which. A
+  mismatch of `install -D` suggests the same `gitnest install -D TARGET` command with
+  your options.
+- **Local files** (`gitnest install PATH`, `--update PATH`, `--confirm PATH`) are verified
+  only with `--sha256`, without network access, before anything changes. A mismatch
+  fails and keeps your file. Without `--sha256` they are recorded unverified, or refused
+  when verification is required. `.app` directories are not files: they are recorded with
+  an unknown verification, and `--sha256` or required verification refuses them.
+- **Handoffs** of `.deb`/`.rpm` packages and Windows installers are verified before the
+  command is printed, and its `gitnest install --confirm` part carries `--sha256` with the
+  verified digest, so confirming hashes the file again and records it as verified by
+  `user`.
+- **Records.** Every install record keeps the file's digest (`sha256`), the source of the
+  expected digest (`digest_source`), and the checksum file name (`checksum_file`).
+  `gitnest list --installed` shows `digest=verified(SOURCE)`, `digest=unverified`, or
+  `digest=unknown` (records of earlier gitnest versions); the interactive interface shows
+  it in the version details, and `--yaml` reports a
+  [Verification](yaml-output.md#verification) mapping. Updates record the new file's own
+  verification; they never reuse an old digest or `--sha256`.
+- **Dry runs** (`--dry-run`) and checks in the interactive interface read the checksum
+  files they need into memory and report the digest that would be used, or that the file
+  would be unverified or refused; they never fetch the file itself and write nothing.
 
 ## System packages (.deb and .rpm)
 
@@ -196,6 +273,7 @@ Use `gitnest ensurepath` or `gitnest.ensure_path()` to ensure the launcher direc
 Check what `-D` would pick with `--dry-run`.
 `--untrusted` permits sources outside the downloaded layout; it is not a sandbox.
 Only install assets you trust: the executables you install run as you when you start them.
+[Verification](#verifying-downloads) proves a file is the one the release published, not that the release is safe.
 gitnest never runs `sudo` or Windows installers; `.deb`/`.rpm` and installer installs happen only when you run
 the printed command, and package scripts and installers then run with the rights you give them.
 Updates of archives, AppImages, and standalone `.exe` files keep the old version until the new one is active,

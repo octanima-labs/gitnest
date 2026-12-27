@@ -6,7 +6,9 @@ records render above a live progress bar instead of breaking it.
 
 Library modules log through ``logging.getLogger(__name__)`` and call :func:`progress_bytes`,
 :func:`spinner`, :func:`choose`, and :func:`ask` freely: until :func:`configure` runs (the CLI calls
-it once per command), indicators do nothing and questions use a plain console prompt.
+it once per command), indicators do nothing and questions use a plain console prompt. Library modules
+avoid ``tuning.getLogger``: its ``isEnabledFor`` configures a stdout handler on first use, which
+would put status text into command data.
 
 A front end that owns the terminal (such as the terminal UI) installs a :class:`Reporter` with
 :func:`use_reporter`: progress, spinners, and the output of processes gitnest starts then go to it
@@ -186,7 +188,8 @@ def progress_bytes(
     """Show a byte progress bar while the block runs and yield its ``advance(count)`` callable.
 
     ``total`` may be ``None`` when the size is unknown. The bar disappears when the block ends.
-    Without indicators (or inside another indicator) the yielded callable does nothing. With a
+    Without indicators (or inside another indicator, since Rich allows one live display at a time)
+    the yielded callable does nothing. With a
     reporter installed (see :func:`use_reporter`) the reporter shows the progress; when
     ``cancellable`` and the reporter's handle reports a cancel request, ``advance()`` raises
     :class:`Cancelled`.
